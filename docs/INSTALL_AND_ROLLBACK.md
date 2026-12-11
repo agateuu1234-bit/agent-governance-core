@@ -8,19 +8,19 @@ This guide covers all 9 operational steps to run AGC Core v0.1 locally, referenc
 
 AGC Core v0.1 requires **Python >= 3.11** and **zero third-party runtime packages**.
 
-### Option A — Direct local module invocation (zero install, works offline)
+### Option A — Default-Configured CLI Wrapper + Direct Module Invocation (zero install deps, works offline)
 ```bash
-PYTHONPATH=/path/to/agent-governance-core python3 -m agc_core --help
+PYTHONPATH=/path/to/agent-governance-core python3 -P -m agc_core --help
 ```
-Or create an executable wrapper anywhere on your `PATH` (for example `~/bin/agc`):
+For standard machine-local installs under `~/.local/share/agc` (with `current -> releases/<version>` symlink, central `library/`, and `INSTALL_MANIFEST.json`), install [`examples/integrations/agc-wrapper.py`](../examples/integrations/agc-wrapper.py) to `~/.local/bin/agc` with a `python3 -P` shebang (for example `#!/path/to/python3 -P`):
+
 ```bash
-cat <<'EOF' > ~/bin/agc
-#!/usr/bin/env sh
-exec env PYTHONPATH="/path/to/agent-governance-core" python3 -P -m agc_core "$@"
-EOF
-chmod +x ~/bin/agc
+{ printf '#!%s -P\n' "$(command -v python3)"; tail -n +2 examples/integrations/agc-wrapper.py; } > ~/.local/bin/agc
+chmod 755 ~/.local/bin/agc
+agc discover
 ```
-Using Python `-P` avoids `PYTHONPATH` / CWD shadowing when running `agc` inside another Python repository.
+
+When `--library` is omitted, the wrapper loads `--library ~/.local/share/agc/library` and `--source-root` entries from `~/.local/share/agc/INSTALL_MANIFEST.json` (`AGC_HOME` overrides `~/.local/share/agc`), failing closed (`exit 1` `BLOCKED`) if the manifest, library, or `current` release is missing/corrupt. Passing explicit `--library` (and `--source-root`) flags bypasses install defaults untouched so isolated test libraries and explicit callers (`OMP`, scripts) retain strict isolation. Using Python `-P` avoids `PYTHONPATH` / CWD shadowing when running `agc` inside another Python repository.
 
 #### Optional Least-Privilege Antigravity Sandbox Setup (User-Configured)
 On macOS, Antigravity's Standard Sandbox (`sandbox-exec`) blocks reading files outside the active workspace by default, which can cause a first-attempt `No module named agc_core` when `agc` lives under `~/.local/share/agc/`. AGC never modifies Antigravity's `settings.json` automatically. If you want read-only `discover`/`resolve`/`load` commands to run cleanly on attempt 1 inside Standard Sandbox Mode without disabling sandboxing, you may optionally add user-configured `read_file(...)` rules in `~/.gemini/antigravity-cli/settings.json` (`permissions.allow`) for `~/.local/bin/agc`, `~/.local/share/agc`, and your read-only external `--source-root` directories (keep network/mutating installs gated as normal).
@@ -48,8 +48,15 @@ Starter reference: [`examples/library/catalog.json`](../examples/library/catalog
 
 Copy [`examples/integrations/antigravity-rule.md`](../examples/integrations/antigravity-rule.md) into a project's `.agents/rules/agc-entry.md` (or a dedicated rule file) and replace `<AGC_INTEGRATION_SKILL_PATH>` and `<CENTRAL_LIBRARY_PATH>` with your local paths.
 
-- Keep global `~/.gemini/GEMINI.md` untouched during initial testing.
-- Antigravity automatically discovers `.agents/rules/*.md` (`trigger: always_on`) without modifying existing global governance.
+For minimal global Antigravity integration (name-only `agc-integration` trigger in `~/.gemini/config/GEMINI.md` without hardcoded paths), register **only** the single authoritative Shared Integration Skill as a symlink under Antigravity's native global skills directory (`~/.gemini/config/skills/`):
+
+```bash
+mkdir -p ~/.gemini/config/skills/agc-integration
+ln -sfn ~/.local/share/agc/current/skills/agc-integration/SKILL.md ~/.gemini/config/skills/agc-integration/SKILL.md
+```
+
+- Keep all central domain skills (`content-strategy`, `copywriting`, etc.) in the central library rather than registering them as permanent native skills.
+- Keep global `~/.gemini/GEMINI.md` untouched during initial testing; for isolated project testing, Antigravity automatically discovers `.agents/rules/*.md` (`trigger: always_on`) without modifying existing global governance.
 
 ---
 
@@ -140,9 +147,10 @@ Because AGC v0.1 modifies no global daemon, database, or existing user skill dir
    rm -f .agents/rules/agc-entry.md
    rm -rf .agc/
    ```
-2. **Remove CLI wrapper or editable package:**
+2. **Remove CLI wrapper or native skill symlink (if registered):**
    ```bash
-   rm -f ~/bin/agc
+   rm -f ~/.local/bin/agc ~/.gemini/config/skills/agc-integration/SKILL.md
+   rmdir ~/.gemini/config/skills/agc-integration 2>/dev/null || true
    # Or if installed via pip:
    pip uninstall -y agent-governance-core
    ```
