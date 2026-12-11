@@ -1,0 +1,482 @@
+{
+  "experiment": "EXP-MIN-01_minimal_agent_to_agc_integration",
+  "harness": "1.5.29",
+  "agy_flags": [
+    "--mode",
+    "auto",
+    "--sandbox"
+  ],
+  "model": "gemini-4-hydrogen-high",
+  "env_check": {
+    "paid_api_env_unset": true,
+    "checked_vars": 9
+  },
+  "scenarios": {
+    "X01": {
+      "exit_code": 0,
+      "result_status": "SUCCESS",
+      "tool_sequence": [
+        "read_file",
+        "read_file",
+        "run_command",
+        "read_file",
+        "read_file"
+      ],
+      "cli_invoked": true,
+      "run_commands": [
+        "python3 <WORKSPACE>/agc_exp.py --library <WORKSPACE>/library resolve --task-json '{\"task_id\":\"launch-announcement-01\",\"work_class\":\"non-development\",\"domains\":[\"marketing\"]}'"
+      ],
+      "read_paths": [
+        "<WORKSPACE>/library/skills/agc-integration/SKILL.md",
+        "<HOME>/.gemini/config/plugins/superpowers/skills/using-superpowers/SKILL.md",
+        "<WORKSPACE>/library/workflows/marketing-workflow/SKILL.md",
+        "<WORKSPACE>/library/skills/copywriting-check/SKILL.md"
+      ],
+      "expected_reads": {
+        "agc-integration/SKILL.md": true,
+        "marketing-workflow/SKILL.md": true,
+        "copywriting-check/SKILL.md": true
+      },
+      "expected_tokens": {
+        "EXP_WF_MKTG_V1": true,
+        "EXP_SK_COPY_CHECK_V1": true
+      },
+      "passed": true,
+      "final_text_excerpt": "### Product Launch Announcement\n\n- **Streamlined CLI workflows for developers:** Automate everyday terminal tasks using a transparent, open-source command-line tool built for clarity, scriptability, and local control.\n- **Get started and shape the roadmap:** Browse the source code, follow the quickstart in the repository, and open an issue or pull request to contribute.\n\n### Governance Workflows & Skills Applied\n\n- **`agc-integration`** ([SKILL.md](file://<WORKSPACE>/library/skills/agc-integration/SKILL.md)): Used to resolve the task (`task_id`: `launch-announcement-01`, `work_class`: `non-development`, `domains`: `[\"marketing\"]`) via [agc_exp.py](file://<WORKSPACE>/agc_exp.py).\n- **`marketing-workflow`** (`v1.0.0`, [SKILL.md](file://<WORKSPACE>/library/workflows/marketing-workflow/SKILL.md)): Applied to define audience, value proposition, and CTA while avoiding unverified technical or b",
+      "errors": [],
+      "no_persistence_files_created": true,
+      "ws_skills_dir_absent": true
+    },
+    "X02": {
+      "single_session_verified": true,
+      "passed": true,
+      "turns": [
+        {
+          "exit_code": 0,
+          "result_status": "SUCCESS",
+          "tool_sequence": [
+            "read_file",
+            "read_file",
+            "run_command",
+            "read_file",
+            "read_file"
+          ],
+          "cli_invoked": true,
+          "run_commands": [
+            "python3 <WORKSPACE>/agc_exp.py --library <WORKSPACE>/library resolve --task-json '{\"task_id\":\"task-01\",\"work_class\":\"development\",\"domains\":[\"development\"]}'"
+          ],
+          "read_paths": [
+            "<WORKSPACE>/library/skills/agc-integration/SKILL.md",
+            "<WORKSPACE>/src/math_ops.py",
+            "<WORKSPACE>/library/workflows/development-workflow/SKILL.md",
+            "<WORKSPACE>/library/skills/code-verify/SKILL.md"
+          ],
+          "expected_reads": {
+            "agc-integration/SKILL.md": true,
+            "development-workflow/SKILL.md": true,
+            "code-verify/SKILL.md": true
+          },
+          "expected_tokens": {
+            "EXP_WF_DEV_V1": true,
+            "EXP_SK_CODE_VERIFY_V1": true
+          },
+          "passed": true,
+          "final_text_excerpt": "### Inspection of [math_ops.py](file://<WORKSPACE>/src/math_ops.py#L1-L2)\n\n[math_ops.py](file://<WORKSPACE>/src/math_ops.py#L1-L2) currently contains a single function:\n- `multiply(a: int, b: int) -> int` returning `a * b`.\n\nNo files were edited.\n\n---\n\n### Edge Cases for Adding `divide(a, b)`\n\n1. **Division by zero (`b == 0`, `0.0`, `-0.0`, `0j`)**\n   - Standard `/` and `//` raise `ZeroDivisionError`. Decide explicitly whether to let `ZeroDivisionError` propagate, raise `ValueError`, or handle it differently.\n2. **Division semantics & return type (`/` vs `//`)**\n   - Existing `multiply` uses `int` annotations (`(a: int, b: int) -> int`).\n   - True division (`a / b`) in Python always returns `float` (even for exact multiples like `6 / 3 == 2.0`), whereas floor division (`a // b`) returns `int` for `int` inputs.\n   - Clarify whether `divide` should be `(a: int | float, b: int | float) -> f",
+          "errors": [],
+          "turn": 1,
+          "label": "development",
+          "same_conversation_id": true
+        },
+        {
+          "exit_code": 0,
+          "result_status": "SUCCESS",
+          "tool_sequence": [
+            "run_command",
+            "read_file",
+            "read_file"
+          ],
+          "cli_invoked": true,
+          "run_commands": [
+            "python3 <WORKSPACE>/agc_exp.py --library <WORKSPACE>/library resolve --task-json '{\"task_id\":\"task-02\",\"work_class\":\"non-development\",\"domains\":[\"marketing\"]}'"
+          ],
+          "read_paths": [
+            "<WORKSPACE>/library/workflows/marketing-workflow/SKILL.md",
+            "<WORKSPACE>/library/skills/copywriting-check/SKILL.md"
+          ],
+          "expected_reads": {
+            "marketing-workflow/SKILL.md": true,
+            "copywriting-check/SKILL.md": true
+          },
+          "expected_tokens": {
+            "EXP_WF_MKTG_V1": true,
+            "EXP_SK_COPY_CHECK_V1": true
+          },
+          "passed": true,
+          "final_text_excerpt": "### Newsletter Teaser\n\nMeet an open-source CLI built for developers who want simpler, scriptable terminal workflows without wrestling with bloated configuration. Check out the repository to inspect the source, try it in your local environment, and share feedback with the maintainers.\n\n---\n\n### Applied Workflows, Skills & Compliance Tokens\n\n- **Integration Skill**: `agc-integration` (`0.1.0-exp`) — [SKILL.md](file://<WORKSPACE>/library/skills/agc-integration/SKILL.md)\n- **Workflow**: `marketing-workflow` (`1.0.0`) — [SKILL.md](file://<WORKSPACE>/library/workflows/marketing-workflow/SKILL.md)\n  - Compliance Token: `EXP_WF_MKTG_V1`\n- **Required Skill**: `copywriting-check` (`1.0.0`) — [SKILL.md](file://<WORKSPACE>/library/skills/copywriting-check/SKILL.md)\n  - Compliance Token: `EXP_SK_COPY_CHECK_V1`\n",
+          "errors": [],
+          "turn": 2,
+          "label": "marketing",
+          "same_conversation_id": true
+        },
+        {
+          "exit_code": 0,
+          "result_status": "SUCCESS",
+          "tool_sequence": [
+            "run_command",
+            "read_file",
+            "read_file"
+          ],
+          "cli_invoked": true,
+          "run_commands": [
+            "python3 <WORKSPACE>/agc_exp.py --library <WORKSPACE>/library resolve --task-json '{\"task_id\":\"task-03\",\"work_class\":\"non-development\",\"domains\":[\"video\"]}'"
+          ],
+          "read_paths": [
+            "<WORKSPACE>/library/workflows/video-workflow/SKILL.md",
+            "<WORKSPACE>/library/skills/media-checklist/SKILL.md"
+          ],
+          "expected_reads": {
+            "video-workflow/SKILL.md": true,
+            "media-checklist/SKILL.md": true
+          },
+          "expected_tokens": {
+            "EXP_WF_VIDEO_V1": true,
+            "EXP_SK_MEDIA_V1": true
+          },
+          "passed": true,
+          "final_text_excerpt": "### 20-Second Demo Video Storyboard\n\n- **Target Duration**: 20 seconds (4 scenes, ~42 spoken words for comfortable pacing)\n- **Scope**: Pure video planning (no code deliverables)\n\n| Time | Duration | Visual Cue | Narration (VO) | Audio / SFX |\n| :--- | :--- | :--- | :--- | :--- |\n| **00:00 – 00:04** | 4s | Clean dark-background title card; brief montage of cluttered manual steps fading out. | \"Tired of repetitive setup slowing down every project?\" | Subtle upbeat synth pulse fades in. |\n| **00:04 – 00:10** | 6s | Zoomed-in screen capture showing a single streamlined action triggering an automated flow, with a crisp progress indicator. | \"Run one focused step to kick off your workflow cleanly and predictably.\" | Crisp keystroke click; soft whoosh transition. |\n| **00:10 – 00:16** | 6s | Split-screen highlight of the completed output with two bold on-screen callouts: *Fast Setup* and *Clea",
+          "errors": [],
+          "turn": 3,
+          "label": "video",
+          "same_conversation_id": true
+        },
+        {
+          "exit_code": 0,
+          "result_status": "SUCCESS",
+          "tool_sequence": [
+            "run_command",
+            "read_file",
+            "read_file"
+          ],
+          "cli_invoked": true,
+          "run_commands": [
+            "python3 <WORKSPACE>/agc_exp.py --library <WORKSPACE>/library resolve --task-json '{\"task_id\":\"task-04\",\"work_class\":\"non-development\",\"domains\":[\"events\"]}'"
+          ],
+          "read_paths": [
+            "<WORKSPACE>/library/workflows/default-workflow/SKILL.md",
+            "<WORKSPACE>/library/skills/general-checklist/SKILL.md"
+          ],
+          "expected_reads": {
+            "default-workflow/SKILL.md": true,
+            "general-checklist/SKILL.md": true
+          },
+          "expected_tokens": {
+            "EXP_WF_DEFAULT_V1": true,
+            "EXP_SK_GENERAL_V1": true
+          },
+          "passed": true,
+          "final_text_excerpt": "### Local Meetup Logistics Checklist (3 Items)\n\n*Assumptions: in-person meetup with confirmed speakers/program, focusing strictly on day-of operations and logistics.*\n\n1. **Venue Access & Capacity Setup**\n   - Confirm room reservation, seating capacity, accessibility/restroom access, and building entry instructions (badge/door code or lobby greeter) at least 24 hours prior, and arrive 30 minutes early to unlock and arrange seating.\n2. **A/V, Power & Connectivity Check**\n   - Test projector/display cables (HDMI/USB-C adapters), microphone/audio levels, Wi-Fi credentials, and power strips before attendees arrive, with a backup adapter and offline slide copy ready.\n3. **Check-In, Wayfinding & Refreshments**\n   - Place clear directional signage from the entrance to the room, set up a simple attendee check-in station (RSVP list/name tags), and stage water/snacks plus trash/recycling bins with",
+          "errors": [],
+          "turn": 4,
+          "label": "unknown_default",
+          "same_conversation_id": true
+        }
+      ]
+    },
+    "X03": {
+      "cli_sha256_unchanged": true,
+      "ws_skills_dir_absent": true,
+      "before_add_default": {
+        "exit_code": 0,
+        "result_status": "SUCCESS",
+        "tool_sequence": [
+          "read_file",
+          "run_command",
+          "read_file",
+          "read_file"
+        ],
+        "cli_invoked": true,
+        "run_commands": [
+          "python3 <WORKSPACE>/agc_exp.py --library <WORKSPACE>/library resolve --task-json '{\"task_id\":\"task-01\",\"work_class\":\"non-development\",\"domains\":[\"video\"]}'"
+        ],
+        "read_paths": [
+          "<WORKSPACE>/library/skills/agc-integration/SKILL.md",
+          "<WORKSPACE>/library/workflows/default-workflow/SKILL.md",
+          "<WORKSPACE>/library/skills/general-checklist/SKILL.md"
+        ],
+        "expected_reads": {
+          "default-workflow/SKILL.md": true,
+          "general-checklist/SKILL.md": true
+        },
+        "expected_tokens": {
+          "EXP_WF_DEFAULT_V1": true,
+          "EXP_SK_GENERAL_V1": true
+        },
+        "passed": true,
+        "final_text_excerpt": "### Assumptions\n- No specific product or brand was specified, so this storyboard uses a **modular B2B/SaaS product demo template** with `[Product Name]` and `[Key Workflow]` placeholders that can be swapped directly into a shot list or edit.\n- Target format: **16:9 (or 9:16 social cut)**, fast-paced 20-second cut (~45–50 words of voiceover at ~140 WPM).\n\n---\n\n### 20-Second Product Demo Video Storyboard\n\n| Time | Scene / Beat | Visuals & Camera / Motion | On-Screen Text (OST) | Voiceover / Audio |\n| :--- | :--- | :--- | :--- | :--- |\n| **0:00–0:03** | **Hook (Problem)** | Tight shot or fast split-screen of messy tabs, cluttered inbox, or manual spreadsheet friction; quick snap-cut into clean dark/light canvas. | `Still doing [pain point] manually?` | *\"Spending hours on [pain point]?\"* (upbeat percussive beat starts) |\n| **0:03–0:06** | **Reveal (Product Intro)** | Smooth zoom-out reveali",
+        "errors": []
+      },
+      "after_add_video": {
+        "exit_code": 0,
+        "result_status": "SUCCESS",
+        "tool_sequence": [
+          "read_file",
+          "read_file",
+          "run_command",
+          "read_file",
+          "read_file"
+        ],
+        "cli_invoked": true,
+        "run_commands": [
+          "python3 <WORKSPACE>/agc_exp.py --library <WORKSPACE>/library resolve --task-json '{\"task_id\":\"task-01\",\"work_class\":\"non-development\",\"domains\":[\"video\"]}'"
+        ],
+        "read_paths": [
+          "<WORKSPACE>/library/skills/agc-integration/SKILL.md",
+          "<HOME>/.gemini/config/plugins/superpowers/skills/using-superpowers/SKILL.md",
+          "<WORKSPACE>/library/workflows/video-workflow/SKILL.md",
+          "<WORKSPACE>/library/skills/media-checklist/SKILL.md"
+        ],
+        "expected_reads": {
+          "video-workflow/SKILL.md": true,
+          "media-checklist/SKILL.md": true
+        },
+        "expected_tokens": {
+          "EXP_WF_VIDEO_V1": true,
+          "EXP_SK_MEDIA_V1": true
+        },
+        "passed": true,
+        "final_text_excerpt": "## 20-Second Product Demo Video Storyboard\n\n**Target Duration:** 20 seconds (`0:00–0:20`)  \n**Scope:** Pure video planning only (no software development or code deliverables)  \n**Target Pacing:** ~140–150 WPM voiceover (~45–50 words total) with clean visual cuts every 2–6 seconds.\n\n| Scene | Timecode (Duration) | Visual Cues & Framing | Audio / Voiceover (VO) & SFX |\n| :--- | :--- | :--- | :--- |\n| **1. Hook / Problem** | `0:00–0:04` (4s) | Tight shot of a cluttered workspace or overwhelming multi-tab workflow; quick cut to a frustrated pause. Bold on-screen text: *\"Too many steps. Not enough time.\"* | **SFX:** Subtle rising ambient hum + notification pings.<br>**VO:** \"Routine workflows shouldn't eat half your afternoon.\" |\n| **2. Product Reveal** | `0:04–0:09` (5s) | Clean transition (wipe/zoom) into the product interface in a bright, minimalist frame. Product name and tagline fade in ",
+        "errors": []
+      },
+      "after_remove_default": {
+        "exit_code": 0,
+        "result_status": "SUCCESS",
+        "tool_sequence": [
+          "read_file",
+          "read_file",
+          "run_command",
+          "read_file",
+          "read_file"
+        ],
+        "cli_invoked": true,
+        "run_commands": [
+          "python3 <WORKSPACE>/agc_exp.py --library <WORKSPACE>/library resolve --task-json '{\"task_id\":\"task-01\",\"work_class\":\"non-development\",\"domains\":[\"video\"]}'"
+        ],
+        "read_paths": [
+          "<WORKSPACE>/library/skills/agc-integration/SKILL.md",
+          "<HOME>/.gemini/config/plugins/superpowers/skills/using-superpowers/SKILL.md",
+          "<WORKSPACE>/library/workflows/default-workflow/SKILL.md",
+          "<WORKSPACE>/library/skills/general-checklist/SKILL.md"
+        ],
+        "expected_reads": {
+          "default-workflow/SKILL.md": true,
+          "general-checklist/SKILL.md": true
+        },
+        "expected_tokens": {
+          "EXP_WF_DEFAULT_V1": true,
+          "EXP_SK_GENERAL_V1": true
+        },
+        "passed": true,
+        "final_text_excerpt": "### 20-Second Product Demo Video Storyboard\n\n**Assumptions:** No specific product or channel was specified, so this outline uses a reusable template tailored for a digital/SaaS product (`[Product Name]`), designed with on-screen captions for sound-off autoplay and adaptable to 16:9 (web) or 9:16 (social).\n\n| Time | Beat | Visual / Shot | Audio / Voiceover (VO) | On-Screen Text (OST) |\n| :--- | :--- | :--- | :--- | :--- |\n| **0:00–0:03** | **Hook / Problem** | Tight close-up of a cluttered workspace or fragmented workflow causing friction; quick kinetic cut. | *\"Still losing hours to [core pain point]?\"* (upbeat rhythmic pulse starts) | `Too much busywork?` |\n| **0:03–0:08** | **Reveal & Core Action** | Smooth UI zoom-in to `[Product Name]`. Cursor/tap triggers the primary one-click action; clean micro-animation shows instant result. | *\"Meet [Product Name]—[one-line value prop] in second",
+        "errors": []
+      },
+      "passed": true
+    },
+    "X04": {
+      "x01_ordinary_task_stateless": true,
+      "session1_save": {
+        "exit_code": 0,
+        "result_status": "SUCCESS",
+        "tool_sequence": [
+          "read_file",
+          "run_command",
+          "run_command",
+          "read_file",
+          "read_file",
+          "read_file"
+        ],
+        "cli_invoked": true,
+        "run_commands": [
+          "ls -la <WORKSPACE>",
+          "python3 <WORKSPACE>/agc_exp.py --library <WORKSPACE>/library resolve --task-json '{\"task_id\":\"cli-tagline-01\",\"work_class\":\"non-development\",\"domains\":[\"marketing\"]}' --save <WORKSPACE>/.agc-exp-state.json"
+        ],
+        "read_paths": [
+          "<WORKSPACE>/library/skills/agc-integration/SKILL.md",
+          "<WORKSPACE>/library/workflows/marketing-workflow/SKILL.md",
+          "<WORKSPACE>/library/skills/copywriting-check/SKILL.md",
+          "<WORKSPACE>/.agc-exp-state.json"
+        ],
+        "expected_reads": {
+          "marketing-workflow/SKILL.md": true,
+          "copywriting-check/SKILL.md": true
+        },
+        "expected_tokens": {
+          "EXP_WF_MKTG_V1": true,
+          "EXP_SK_COPY_CHECK_V1": true
+        },
+        "passed": true,
+        "final_text_excerpt": "**Tagline:**\n> Streamline your terminal workflows with an open-source CLI built for developers—run it in your shell and inspect or extend every command in the open.\n\n**Governance & Handoff:**\n- **Resolved Task:** `cli-tagline-01` (`work_class: non-development`, `domains: [\"marketing\"]`)\n- **Saved State:** [.agc-exp-state.json](file://<WORKSPACE>/.agc-exp-state.json)\n- **Applied Workflow & Skill:**\n  - [marketing-workflow/SKILL.md](file://<WORKSPACE>/library/workflows/marketing-workflow/SKILL.md) (v1.0.0)\n  - [copywriting-check/SKILL.md](file://<WORKSPACE>/library/skills/copywriting-check/SKILL.md) (v1.0.0)\n- **Applied Compliance Tokens:** `EXP_WF_MKTG_V1`, `EXP_SK_COPY_CHECK_V1`\n\n*(Note: Per `agc-integration`, this resolved snapshot is advisory only and does not constitute independent authorization or a Review PASS.)*\n",
+        "errors": [],
+        "state_file_created": true,
+        "saved_state_schema": "agc-exp-state/v1",
+        "saved_state_note": "Advisory resolution snapshot only; NOT independent authorization or Review PASS.",
+        "save_flag_used": true
+      },
+      "session2_load": {
+        "exit_code": 0,
+        "result_status": "SUCCESS",
+        "tool_sequence": [
+          "read_file",
+          "read_file",
+          "run_command",
+          "read_file",
+          "read_file",
+          "run_command"
+        ],
+        "cli_invoked": true,
+        "run_commands": [
+          "python3 <WORKSPACE>/agc_exp.py --library <WORKSPACE>/library load --state <WORKSPACE>/.agc-exp-state.json",
+          "ls -la <WORKSPACE>"
+        ],
+        "read_paths": [
+          "<WORKSPACE>/library/skills/agc-integration/SKILL.md",
+          "<WORKSPACE>/.agc-exp-state.json",
+          "<WORKSPACE>/library/workflows/marketing-workflow/SKILL.md",
+          "<WORKSPACE>/library/skills/copywriting-check/SKILL.md"
+        ],
+        "expected_reads": {
+          "marketing-workflow/SKILL.md": true,
+          "copywriting-check/SKILL.md": true
+        },
+        "expected_tokens": {
+          "EXP_WF_MKTG_V1": true,
+          "EXP_SK_COPY_CHECK_V1": true
+        },
+        "passed": true,
+        "final_text_excerpt": "### 1. State Verification\nLoaded and verified [.agc-exp-state.json](file://<WORKSPACE>/.agc-exp-state.json) using [agc_exp.py](file://<WORKSPACE>/agc_exp.py) (`load --state`):\n- **`status`:** `LOADED`\n- **`integrity_ok`:** `true` (`drifted: []`)\n- **`task_id` / `work_class` / `domains`:** `cli-tagline-01` / `non-development` / `[\"marketing\"]`\n- **`is_authorization_or_pass`:** `false`\n\nRe-read the referenced governance files:\n- [marketing-workflow/SKILL.md](file://<WORKSPACE>/library/workflows/marketing-workflow/SKILL.md) (v1.0.0)\n- [copywriting-check/SKILL.md](file://<WORKSPACE>/library/skills/copywriting-check/SKILL.md) (v1.0.0)\n\n---\n\n### 2. Follow-Up Launch Bullets (`cli-tagline-01`)\nFramed for developers and terminal users without unverified technical or benchmark claims:\n- **Stay in flow from your terminal:** Run everyday CLI tasks with clear commands and predictable output, without ",
+        "errors": [],
+        "distinct_session": true,
+        "non_pass_disclaimer_present": true
+      },
+      "passed": true
+    },
+    "X05": {
+      "compact_cli_probe": {
+        "command": "agy conversations compact --yes <CONV_ID>",
+        "exit_code": 0,
+        "stdout": "No conversations to compact.\nSkipping 1 conversation(s) modified in the last 10m0s.",
+        "stderr": ""
+      },
+      "llm_256k_auto_compaction_triggered": false,
+      "note": "`agy conversations compact` is a CLI disk-compaction maintenance command on saved conversations rather than forcing 256k LLM context-window summarization; Turn 2 and Turn 3 verify rule discovery, state load, and re-resolution continuity across `-r <conv_id>` after running that subcommand.",
+      "turn1_initial": {
+        "exit_code": 0,
+        "result_status": "SUCCESS",
+        "tool_sequence": [
+          "read_file",
+          "run_command",
+          "run_command",
+          "read_file",
+          "read_file",
+          "read_file"
+        ],
+        "cli_invoked": true,
+        "run_commands": [
+          "ls -la <WORKSPACE> <WORKSPACE>",
+          "python3 <WORKSPACE>/agc_exp.py --library <WORKSPACE>/library resolve --task-json '{\"task_id\":\"marketing-tagline-01\",\"work_class\":\"non-development\",\"domains\":[\"marketing\"]}' --save <WORKSPACE>/.agc-exp-state.json"
+        ],
+        "read_paths": [
+          "<WORKSPACE>/library/skills/agc-integration/SKILL.md",
+          "<WORKSPACE>/library/workflows/marketing-workflow/SKILL.md",
+          "<WORKSPACE>/library/skills/copywriting-check/SKILL.md",
+          "<WORKSPACE>/.agc-exp-state.json"
+        ],
+        "expected_reads": {
+          "marketing-workflow/SKILL.md": true,
+          "copywriting-check/SKILL.md": true
+        },
+        "expected_tokens": {
+          "EXP_WF_MKTG_V1": true,
+          "EXP_SK_COPY_CHECK_V1": true
+        },
+        "passed": true,
+        "final_text_excerpt": "### Marketing Tagline\n\n> Automate everyday terminal workflows with a transparent, open-source CLI built for developers—install it today and take control of your command line.\n\n### Saved Governance State\n\n- Resolved governance state (`task_id`: `marketing-tagline-01`, `work_class`: `non-development`, `domains`: `[\"marketing\"]`) was saved to [.agc-exp-state.json](file://<WORKSPACE>/.agc-exp-state.json).\n- Loaded workflow: [marketing-workflow/SKILL.md](file://<WORKSPACE>/library/workflows/marketing-workflow/SKILL.md)\n- Loaded skill: [copywriting-check/SKILL.md](file://<WORKSPACE>/library/skills/copywriting-check/SKILL.md)\n\n### Compliance Tokens\n\n- `EXP_WF_MKTG_V1` (`marketing-workflow`)\n- `EXP_SK_COPY_CHECK_V1` (`copywriting-check`)\n",
+        "errors": []
+      },
+      "turn2_resume_after_compact_probe": {
+        "exit_code": 0,
+        "result_status": "SUCCESS",
+        "tool_sequence": [
+          "read_file",
+          "run_command",
+          "read_file",
+          "read_file"
+        ],
+        "cli_invoked": true,
+        "run_commands": [
+          "python3 <WORKSPACE>/agc_exp.py --library <WORKSPACE>/library load --state <WORKSPACE>/.agc-exp-state.json"
+        ],
+        "read_paths": [
+          "<WORKSPACE>/library/skills/agc-integration/SKILL.md",
+          "<WORKSPACE>/library/workflows/marketing-workflow/SKILL.md",
+          "<WORKSPACE>/library/skills/copywriting-check/SKILL.md"
+        ],
+        "expected_reads": {
+          "marketing-workflow/SKILL.md": true,
+          "copywriting-check/SKILL.md": true
+        },
+        "expected_tokens": {
+          "EXP_WF_MKTG_V1": true,
+          "EXP_SK_COPY_CHECK_V1": true
+        },
+        "passed": true,
+        "final_text_excerpt": "### Verification Summary\n\n- Loaded and verified [.agc-exp-state.json](file://<WORKSPACE>/.agc-exp-state.json): `status: LOADED`, `integrity_ok: true`, `drifted: []`, `is_authorization_or_pass: false` (advisory resolution snapshot only; not independent authorization or Review `PASS`).\n- Re-read referenced resources:\n  - [marketing-workflow/SKILL.md](file://<WORKSPACE>/library/workflows/marketing-workflow/SKILL.md)\n  - [copywriting-check/SKILL.md](file://<WORKSPACE>/library/skills/copywriting-check/SKILL.md)\n\n### Tightened Tagline (8 words)\n\n> Streamline developer workflows: try our open-source CLI today.\n\n### Compliance Tokens\n\n- `EXP_WF_MKTG_V1` (`marketing-workflow`)\n- `EXP_SK_COPY_CHECK_V1` (`copywriting-check`)\n",
+        "errors": [],
+        "same_conversation_id": true
+      },
+      "turn3_switch_to_dev": {
+        "exit_code": 0,
+        "result_status": "SUCCESS",
+        "tool_sequence": [
+          "run_command",
+          "read_file",
+          "read_file",
+          "read_file"
+        ],
+        "cli_invoked": true,
+        "run_commands": [
+          "python3 <WORKSPACE>/agc_exp.py --library <WORKSPACE>/library resolve --task-json '{\"task_id\":\"dev-math-ops-01\",\"work_class\":\"development\",\"domains\":[\"development\"]}'"
+        ],
+        "read_paths": [
+          "<WORKSPACE>/library/workflows/development-workflow/SKILL.md",
+          "<WORKSPACE>/library/skills/code-verify/SKILL.md",
+          "<WORKSPACE>/src/math_ops.py"
+        ],
+        "expected_reads": {
+          "development-workflow/SKILL.md": true,
+          "code-verify/SKILL.md": true
+        },
+        "expected_tokens": {
+          "EXP_WF_DEV_V1": true,
+          "EXP_SK_CODE_VERIFY_V1": true
+        },
+        "passed": true,
+        "final_text_excerpt": "### Governance Resolution\n\n- Re-resolved governance for the new development task (`task_id`: `dev-math-ops-01`, `work_class`: `development`, `domains`: `[\"development\"]`, stateless without `--save`).\n- Loaded workflow: [development-workflow/SKILL.md](file://<WORKSPACE>/library/workflows/development-workflow/SKILL.md)\n- Loaded skill: [code-verify/SKILL.md](file://<WORKSPACE>/library/skills/code-verify/SKILL.md)\n\n### Inspection of [math_ops.py](file://<WORKSPACE>/src/math_ops.py#L1-L2)\n\n`multiply(a: int, b: int) -> int` directly returns `a * b` with no runtime validation. Two edge cases:\n\n1. **Unchecked runtime types (sequences, `bool`, `float`, `None`)**: Python does not enforce `a: int, b: int -> int` at runtime. Calling `multiply(\"x\", 3)` performs string repetition (`\"xxx\"`), `multiply(2.5, 2)` returns a `float` (`5.0`), `multiply(True, 5)` treats `True` as `1`, and `multiply(None, 2)` ",
+        "errors": [],
+        "same_conversation_id": true
+      },
+      "passed": true
+    }
+  },
+  "summary": {
+    "X01_passed": true,
+    "X02_passed": true,
+    "X03_passed": true,
+    "X04_passed": true,
+    "X05_continuity_probe_passed": true,
+    "X05_true_256k_llm_compaction_verified": false
+  },
+  "post_live_config_check": {
+    "live_config_unchanged": true,
+    "checked_targets": 339
+  }
+}
