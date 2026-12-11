@@ -1,10 +1,10 @@
 # Project Status — Agent Governance Core (AGC)
 
 - **Last Updated:** 2026-12-11
-- **Current Phase:** `Exploratory Minimal Integration Experiment` (`EXP-MIN-01` on `research/minimal-integration`; `WP-03` closed/blocked, Phase 4 & Phase 5 on `HOLD`)
+- **Current Phase:** `Real Governance Integration Experiment` (`EXP-MIN-02` on `research/exp-min-02`; `WP-03` closed/blocked, Phase 4 & Phase 5 on `HOLD`)
 - **Repository:** `agateuu1234-bit/agent-governance-core` (Public, `Apache-2.0`)
-- **Active Branch:** `research/minimal-integration` (branched from `phase3/architecture` @ `7d921aad13ea0b1b94be230cbf14d3ae459e5b7f`)
-- **PR / Review State:** Open PRs: `0` | **`WP-03` (Preserved):** `8/8` (`BLOCKED_AT_EXTENDED_CAP_8_OF_8`, `Last independent verdict: CHANGES_REQUIRED`, no Round 9 / no budget reset) | **`EXP-MIN-01` (`L2`, separate new experiment gate):** `PASS` (`1/6` rounds used; `go_glm53` / `opencode-go/glm-5.3`, `0` Critical / `0` Major / `3` Minor / `4` Suggestions)
+- **Active Branch:** `research/exp-min-02` (branched from `research/minimal-integration` @ `b8fb5f6b413d668ae6edb35ae83fbfcc86d589b1`)
+- **PR / Review State:** Open PRs: `0` | **`WP-03` (Preserved):** `8/8` (`BLOCKED_AT_EXTENDED_CAP_8_OF_8`, `Last independent verdict: CHANGES_REQUIRED`, no Round 9 / no budget reset) | **`EXP-MIN-01`:** `PASS` (`1/6`) | **`EXP-MIN-02` (`L2`, separate new experiment gate):** `PASS` (`1/6` rounds used; `go_glm53` / `opencode-go/glm-5.3`, `0` Critical / `0` Major / `3` Minor / `3` Suggestions)
 
 ---
 
@@ -17,6 +17,7 @@
 | **WP-02** | Phase 2 — Harness Experiments | `DONE` | Executed `P0` + `E01`–`E08` across `agy 1.5.28`, `omp/19.1.1`, `codex-cli 0.171.0`; upgraded `HARNESS_CAPABILITY_MATRIX.md` to `E3`/`E4`, authored `docs/EXPERIMENT_REPORT.md` & `experiments/README.md` (`live_config_unchanged: true`, `$0.00` incremental cash). |
 | **WP-03** | Phase 3 — Architecture & Closure | `BLOCKED_AT_EXTENDED_CAP_8_OF_8` | Adopted `Apache-2.0` ([`LICENSE`](LICENSE)); simplified architecture to `0.3.0`; `Rounds used: 8/8`, `Last independent verdict: CHANGES_REQUIRED`. Under targeted residual-closure authorization, `R8-P1-01`–`R8-P1-04` were corrected and deterministically verified ([`docs/PHASE3_REVIEW_AND_CHECKPOINT.md`](docs/PHASE3_REVIEW_AND_CHECKPOINT.md) §11.5); independent closure remains unavailable within exhausted review budget. Formal Phase 4 (`P01`–`P09`) & Phase 5 remain on `HOLD`. |
 | **EXP-MIN-01** | Minimal Integration Experiment (`research/minimal-integration`) | `DONE (PASS)` | Narrowly scoped exploratory `agy 1.5.29` single-agent closed-loop verification (`X01`–`X05`, `7/7` unit tests `OK`, live `X01`–`X05` `PASS` on continuity & zero-edit pluggability, true 256k LLM compaction `UNVERIFIED`, `339` live configs untouched; independent `L2` review `PASS` on `1/6` via `opencode-go/glm-5.3`, `3` Minor + `4` Suggestions noted for future hardening). Does NOT review or lift `WP-03` block or authorize Phase 4/5. |
+| **EXP-MIN-02** | Real Governance Integration (`research/exp-min-02`) | `DONE (PASS)` | Hardened `agc_exp.py` (`catalog.json`, `--source-root`, canonical path rebinding, exit `3` drift, `8/8` unit tests `OK`), live `M01`–`M05` via real `workflow-routing`/`engineering-quality`/`review-routing` (`M01a/b/c`, `M01e t2`, `M02` auto-save/load, `M03a` read-only `omp` Reviewer `PASS`, `M03b` `omp` worker, `M04` rule conflict `PASS`; `M01d` trivial-task skip & `M05` true 256k compaction `UNVERIFIED` recorded honestly; `339` live configs & real governance SHA256 unchanged; independent `L2` review `PASS` on `1/6` via `opencode-go/glm-5.3`, `3` Minor + `3` Suggestions recorded for future hardening). |
 
 ---
 
@@ -81,4 +82,4 @@ Observed locally during `WP-00` initialization (exact CLI versions):
   - Native harness gaps confirmed in `WP-02`: `agy --mode plan --sandbox` terminates turns cleanly-empty on denied `run_command`; `agy ro-reviewer` rejects relative paths; `codex` still reads `~/.codex/plugins/cache/` under `--ignore-user-config`; NL rule precedence is probabilistic (`E07`).
   - `verify_spec_vector_v03.py` and `test_spec_vector_v03.py` are deterministic normative specification probes only — not an implemented production `agc` CLI or Phase 4 runtime PoC (`P01`–`P09` untested in live agent loops until Phase 4 is explicitly authorized).
 - **Next Directly Actionable Step:**
-  1. **STOP and Await Explicit User Decision:** Deliver the 14-point `EXP-MIN-01` report on `research/minimal-integration` (`L2` `PASS`, `1/6` on separate gate) while preserving `WP-03` `BLOCKED_AT_EXTENDED_CAP_8_OF_8` (`8/8`) and formal Phase 4 / Phase 5 `HOLD`.
+  1. **STOP and Await Explicit User Decision:** Deliver the 13-point `EXP-MIN-02` report on `research/exp-min-02` (`L2` `PASS`, `1/6` on separate gate) while preserving `WP-03` `BLOCKED_AT_EXTENDED_CAP_8_OF_8` (`8/8`) and formal Phase 4 / Phase 5 `HOLD`.

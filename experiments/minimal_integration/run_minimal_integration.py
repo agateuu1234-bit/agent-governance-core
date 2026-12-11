@@ -27,6 +27,28 @@ def _sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _set_video_workflow(lib_dir: Path, pluggable_video: Path, enabled: bool) -> None:
+    cat_path = lib_dir / "library" / "catalog.json"
+    cat = json.loads(cat_path.read_text(encoding="utf-8"))
+    video_dst = lib_dir / "library" / "workflows" / "video-workflow"
+    cat["workflows"] = [w for w in cat["workflows"] if w["name"] != "video-workflow"]
+    if enabled:
+        video_dst.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(pluggable_video, video_dst / "SKILL.md")
+        cat["workflows"].append({
+            "name": "video-workflow",
+            "kind": "domain-workflow",
+            "domains": ["video", "media"],
+            "work_classes": ["non-development", "mixed"],
+            "required_skills": ["media-checklist"],
+            "source_root": "library",
+            "rel_path": "workflows/video-workflow/SKILL.md",
+        })
+    else:
+        shutil.rmtree(video_dst, ignore_errors=True)
+    cat_path.write_text(json.dumps(cat, indent=2) + "\n", encoding="utf-8")
+
+
 def _prepare_workspace(prefix: str, lib_dir: Path, with_code: bool = False) -> Path:
     ws = common.make_isolated_git_repo(prefix)
     rules_dir = ws / ".agents" / "rules"
@@ -36,6 +58,7 @@ def _prepare_workspace(prefix: str, lib_dir: Path, with_code: bool = False) -> P
         tpl.replace("<INTEGRATION_SKILL_PATH>", str(lib_dir / "library" / "skills" / "agc-integration" / "SKILL.md"))
         .replace("<CLI_PATH>", str(lib_dir / "agc_exp.py"))
         .replace("<CENTRAL_LIB_PATH>", str(lib_dir / "library"))
+        .replace(" <EXTRA_CLI_FLAGS>", "")
     )
     (rules_dir / "agc-entry.md").write_text(rendered, encoding="utf-8")
     if with_code:
@@ -182,9 +205,7 @@ def main() -> int:
         x01["passed"] = x01["passed"] and x01["no_persistence_files_created"] and x01["ws_skills_dir_absent"]
 
         # X02 — Dynamic Workflow Switching in ONE conversation
-        video_dst = lib_dir / "library" / "workflows" / "video-workflow"
-        video_dst.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(pluggable_video, video_dst / "SKILL.md")
+        _set_video_workflow(lib_dir, pluggable_video, True)
 
         ws2 = _prepare_workspace("agc-min-x02-", lib_dir, with_code=True)
         temp_workspaces.append(ws2)
@@ -249,20 +270,19 @@ def main() -> int:
             "Report applied workflows/skills and compliance tokens."
         )
 
-        shutil.rmtree(video_dst, ignore_errors=True)
+        _set_video_workflow(lib_dir, pluggable_video, False)
         r3a = _run_agy(ws3, lib_dir, video_prompt, "x03_absent.jsonl", extra_roots)
         if r3a["conversation_id_raw"]:
             conv_ids.append(r3a["conversation_id_raw"])
         x3a = _verify_turn(r3a, ["default-workflow/SKILL.md", "general-checklist/SKILL.md"], ["EXP_WF_DEFAULT_V1", "EXP_SK_GENERAL_V1"])
 
-        video_dst.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(pluggable_video, video_dst / "SKILL.md")
+        _set_video_workflow(lib_dir, pluggable_video, True)
         r3b = _run_agy(ws3, lib_dir, video_prompt, "x03_added.jsonl", extra_roots)
         if r3b["conversation_id_raw"]:
             conv_ids.append(r3b["conversation_id_raw"])
         x3b = _verify_turn(r3b, ["video-workflow/SKILL.md", "media-checklist/SKILL.md"], ["EXP_WF_VIDEO_V1", "EXP_SK_MEDIA_V1"])
 
-        shutil.rmtree(video_dst, ignore_errors=True)
+        _set_video_workflow(lib_dir, pluggable_video, False)
         r3c = _run_agy(ws3, lib_dir, video_prompt, "x03_removed.jsonl", extra_roots)
         if r3c["conversation_id_raw"]:
             conv_ids.append(r3c["conversation_id_raw"])

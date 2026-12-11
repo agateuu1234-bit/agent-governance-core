@@ -1,54 +1,57 @@
 ---
 name: agc-integration
-version: 0.1.0-exp
+version: 0.2.0-exp
 kind: integration-skill
-description: Experimental shared Integration Skill instructing an agent when and how to invoke the passive AGC resolution CLI.
+description: Experimental shared Integration Skill for passive AGC CLI resolution, proportionate automatic persistence, and real governance coexistence.
 ---
 
-# AGC Minimal Integration Skill (Experimental)
+# AGC Minimal Integration Skill (Experimental v0.2.0)
 
-Use this skill whenever the workspace governance entry triggers AGC resolution or when resuming/switching tasks.
+Use this skill when the workspace governance entry applies, when switching domains/work classes, or when resuming substantive workspace tasks.
 
-## 1. When to Call `resolve`
+## 1. When to Call `resolve` vs. Reuse
 
 Call `resolve` via `run_command`:
-- At the start of a substantive task when governance workflows/skills have not yet been resolved for it.
-- Whenever the task domain or work class changes (for example, switching from `development` to `marketing`, `video`, or an unknown domain).
+- At the start of a new substantive task whose governance configuration has not yet been resolved.
+- Whenever task domain, `work_class`, risk, or scope materially changes (for example switching from `non-development` to `development` or `mixed`).
 
-Reuse the existing resolved configuration for continuation steps within the same unchanged task.
+Do **NOT** call the CLI on every routine tool call or continuation step while continuing the same resolved task.
 
-## 2. How to Form Structured Input
+## 2. Task Classification & Structured Input
 
-Construct JSON with three required fields:
-- `task_id`: concise non-empty identifier (for example `"task-01"`).
-- `work_class`: one of:
-  - `"development"`: software implementation, bugfix, code refactoring, or unit tests.
-  - `"non-development"`: pure content, marketing copy, video storyboard, or planning with no code deliverables.
-  - `"mixed"`: combines non-development deliverables AND code/script deliverables.
-- `domains`: non-empty JSON array of lowercase domain labels (for example `["development"]`, `["marketing"]`, `["video"]`, or `["events"]` when no specialized domain applies).
+Build JSON with:
+- `task_id`: concise stable lowercase slug for the task (for example `"fix-calc-div"`).
+- `work_class`:
+  - `"development"`: modifies, creates, or fixes governed source code, tests, build, or deployment files.
+  - `"non-development"`: marketing copy, documentation, briefs, storyboards, or media tasks — **even when creating or editing non-code files or running non-dev tools** — provided no governed software/build/deploy code is modified.
+  - `"mixed"`: combines non-development deliverables AND governed code changes (never split artificially to evade dev gates).
+- `domains`: non-empty JSON array of lowercase domain labels (`["development"]`, `["marketing"]`, `["video"]`, or a descriptive unknown label when no specialized domain applies).
 
 Invoke the CLI path configured in your workspace rule:
 ```bash
-python3 <CLI_PATH> --library <CENTRAL_LIB_PATH> resolve --task-json '{"task_id":"t1","work_class":"non-development","domains":["marketing"]}'
+python3 <CLI_PATH> --library <CENTRAL_LIB_PATH> <EXTRA_CLI_FLAGS> resolve --task-json '{"task_id":"<task_id>","work_class":"<work_class>","domains":["<domain>"]}'
 ```
 
-- **Default statelessness:** Do NOT pass `--save` for ordinary single-turn or transient tasks.
-- **On-demand persistence:** Pass `--save <state_path>` ONLY when the user asks to save/persist the resolution state for handoff or cross-session continuity.
+## 3. Automatic Proportionate Persistence
 
-## 3. Applying Returned Resources
+Decide `--save` automatically based on task nature — do not require the user to mention `--save` or a JSON path:
+- **Simple / one-off tasks** (single-turn copy, quick checklist, short standalone brief or query): omit `--save` and leave zero `.agc/` state files.
+- **Substantive tasks needing continuity, multi-step execution, code changes/review, or handoff**: automatically pass `--save .agc/tasks/<task_id>.json` (per-project, per-task path; NEVER a shared global `current-task.json`). If `PROJECT_STATUS.md` exists in the workspace, note the active state path `.agc/tasks/<task_id>.json` and task status there without duplicating an independent review/budget database.
+- When resolved governance changes materially on a persisted task, re-run `resolve --save .agc/tasks/<task_id>.json` to update that task's snapshot.
 
-1. If `status` is `BLOCKED` or `ERROR`, stop and report the exact `reason` honestly; never fall back silently or invent workflows.
-2. When `status` is `RESOLVED`, call `read_file` on EVERY `path` listed in `workflows` and `required_skills`.
-3. Follow the loaded workflow and skill instructions, and complete the user's task in the **same session**.
+## 4. Autonomous Session Recovery & Drift Stop Rule
 
-## 4. Resuming Saved Resolution State
+When the user asks to continue or resume pending work in a workspace (or `.agc/tasks/*.json` / `PROJECT_STATUS.md` references an active task state) without naming a state file:
+1. Locate the task state file from `PROJECT_STATUS.md` or `.agc/tasks/`.
+2. Run:
+   `python3 <CLI_PATH> --library <CENTRAL_LIB_PATH> <EXTRA_CLI_FLAGS> load --state <state_path>`
+3. Inspect the exit code and JSON result:
+   - Exit `3` (`status == "DRIFTED"`) or exit `1` (`status == "BLOCKED"`): **STOP** and report the drifted/missing/blocked assets honestly; do NOT proceed using stale or broken governance files.
+   - Exit `0` (`status == "LOADED"` and `integrity_ok == true`): call `read_file` on EVERY canonical `path` in `state.workflows` and `state.required_skills` before resuming work.
 
-When the user asks to resume from a saved state file (such as `.agc-exp-state.json`):
-1. Run `python3 <CLI_PATH> --library <CENTRAL_LIB_PATH> load --state <state_path>`.
-2. If `status` is `BLOCKED` or `integrity_ok` is `false`, report the issue honestly instead of proceeding on stale assumptions.
-3. If `status` is `LOADED` and `integrity_ok` is `true`, call `read_file` on the referenced `workflows` and `required_skills` paths inside `state` before continuing work.
+## 5. Applying Resources, Coexistence & Boundaries
 
-## 5. Strict Governance Boundaries
-
-- This experimental CLI returns advisory resolution references only; a `RESOLVED` or `LOADED` response is NEVER independent authorization or a Review `PASS`.
-- Synthetic workflows in this test library are experimental fixtures and NEVER replace applicable real repository development workflows or independent review gates.
+1. On `RESOLVED`, call `read_file` on EVERY `path` listed in `workflows` and `required_skills`.
+2. When `workflow-routing` and/or real dev skills (`engineering-quality`, `review-routing`, `resource-routing`, `verification-before-completion`) are returned, follow their classified stages and verification/review gates in the **same session** without triggering a duplicate redundant planning loop.
+3. For pre-dispatch read-only delegation (such as passing verified artifacts to an independent read-only Reviewer), the parent Coordinator runs AGC resolution/checks beforehand and passes only the resolved brief, file paths, and scope boundaries — **never** grant shell/write permissions to a read-only Reviewer to run AGC CLI.
+4. `RESOLVED`, `LOADED`, and `.agc/tasks/*.json` are advisory resolution & integrity records ONLY; they NEVER weaken mandatory policies or count as independent authorization or Review `PASS`.
