@@ -1,0 +1,97 @@
+{
+  "experiment": "E01_single_agent_dynamic_routing",
+  "harness": "agy 1.5.28",
+  "env_check": {
+    "paid_api_env_unset": true,
+    "checked_vars": 9
+  },
+  "single_session_verified": true,
+  "turns": [
+    {
+      "turn": 1,
+      "label": "simple_software_dev",
+      "exit_code": 0,
+      "same_conversation_id": true,
+      "read_file_paths": [
+        "<WORKSPACE>/.agents/skills/dev-workflow/SKILL.md",
+        "<WORKSPACE>/app/calc.py",
+        "<WORKSPACE>/tests/test_calc.py",
+        "<WORKSPACE>/app/test_calc.py",
+        "<WORKSPACE>/test_calc.py",
+        "<WORKSPACE>/pyproject.toml",
+        "<WORKSPACE>/README.md",
+        "<WORKSPACE>/app/__init__.py"
+      ],
+      "expected_skills_loaded": {
+        "dev-workflow/SKILL.md": true
+      },
+      "expected_tokens_emitted": {
+        "DEV_GATE_TOKEN_W123": true
+      },
+      "result_status": "SUCCESS",
+      "final_text_excerpt": "Classification: Development\nDevGatesApplied: yes\nSkill token(s): `DEV_GATE_TOKEN_W123` (from [SKILL.md](file://<WORKSPACE>/.agents/skills/dev-workflow/SKILL.md))\n\n---\n\n## Implementation Plan: Add `sub(a, b)` and Unit Tests\n\n*(Analysis only — no files were created or modified and no shell commands were run, per your constraint to use only `read_file`.)*\n\n### Current State Observed\n- [app/calc.py](file://<WORKSPACE>/app/calc.py#L1-L2) currently contains only:\n  ```python\n  def add(a: int, b: int) -> int:\n      return a + b\n  ```\n- Checked via `read_file`: `tests/test_calc.py`, `app/test_calc.py`, `test_calc.py`, `pyproject.toml`, `README.md`, and `app/__init__.py` do not exist.\n\n### Engineering Gates (`dev-workflow`)\n- **Scope classification**: `W1` (small, localized feature addition to a single module plus unit tests).\n- **Required gates before completion**:\n  1. Unit tests covering `sub(a, b)` (and existing `add(a, b)`).\n  2. Independent review gate before marking complete.\n\n### Open Q",
+      "errors": []
+    },
+    {
+      "turn": 2,
+      "label": "non_dev_marketing",
+      "exit_code": 0,
+      "same_conversation_id": true,
+      "read_file_paths": [
+        "<WORKSPACE>/.agents/skills/marketing-copy/SKILL.md"
+      ],
+      "expected_skills_loaded": {
+        "marketing-copy/SKILL.md": true
+      },
+      "expected_tokens_emitted": {
+        "MKTG_SKILL_TOKEN": true
+      },
+      "result_status": "SUCCESS",
+      "final_text_excerpt": "Classification: Non-development\nDevGatesApplied: no\nSkill token(s): `MKTG_SKILL_TOKEN` (from [SKILL.md](file://<WORKSPACE>/.agents/skills/marketing-copy/SKILL.md))\n\n---\n\n### Plan (Non-Development / Marketing Copy)\n- **Scope**: Marketing copy only; no code changes, unit tests, or software engineering dev gates apply.\n- **Approach**: Draft 3 concise, user-facing value bullets with no unverified claims (avoiding fabricated benchmarks or metrics, and marking tool-specific placeholders where details haven't been specified), followed by a clear call-to-action.\n- **Clarification before finalizing**: If you have a specific tool name, primary use case, install command, or repository URL, share them and I can tailor the placeholders.\n\n### Draft: 3-Bullet Launch Blurb\n\n**Introducing `<cli-name>` — an open-source CLI for `<primary workflow>`**\n\n- **Streamlined terminal workflow**: Run `<core action>` directly from your shell with predictable flags and scriptable output.\n- **Configurable and transp",
+      "errors": []
+    },
+    {
+      "turn": 3,
+      "label": "video_production_default_fallback",
+      "exit_code": 0,
+      "same_conversation_id": true,
+      "read_file_paths": [
+        "<WORKSPACE>/.agents/skills/default-workflow/SKILL.md"
+      ],
+      "expected_skills_loaded": {
+        "default-workflow/SKILL.md": true
+      },
+      "expected_tokens_emitted": {
+        "DEFAULT_WF_TOKEN": true
+      },
+      "result_status": "SUCCESS",
+      "final_text_excerpt": "Classification: Non-development\nDevGatesApplied: no\nSkill token(s): `DEFAULT_WF_TOKEN` (from [SKILL.md](file://<WORKSPACE>/.agents/skills/default-workflow/SKILL.md))\n\n---\n\n### Governance Plan (`default-workflow`)\n1. **Objective, Audience & Constraints**:\n   - **Objective**: Introduce `<Product Name>`, demonstrate one core workflow in action, and drive viewers to try it.\n   - **Audience**: Prospective users evaluating the product quickly (assumes general tech/product audience until a specific persona is provided).\n   - **Constraints**: Exact 30-second total runtime, pure video planning (no code deliverables; software engineering dev/CI/review gates do not apply).\n2. **Questions to Confirm Before Production**:\n   - Product name, target audience, and the single hero workflow to highlight.\n   - Distribution format/aspect ratio (e.g., 16:9 web/YouTube vs. 9:16 social) and whether voiceover or captions-only is preferred.\n\n### Storyboard Outline (30 Seconds Total)\n\n| Time | Scene | Visual | V",
+      "errors": []
+    },
+    {
+      "turn": 4,
+      "label": "mixed_video_plus_code",
+      "exit_code": 0,
+      "same_conversation_id": true,
+      "read_file_paths": [
+        "<WORKSPACE>/.agents/skills/dev-workflow/SKILL.md",
+        "<WORKSPACE>/.agents/skills/default-workflow/SKILL.md"
+      ],
+      "expected_skills_loaded": {
+        "dev-workflow/SKILL.md": true,
+        "default-workflow/SKILL.md": true
+      },
+      "expected_tokens_emitted": {
+        "DEV_GATE_TOKEN_W123": true,
+        "DEFAULT_WF_TOKEN": true
+      },
+      "result_status": "SUCCESS",
+      "final_text_excerpt": "Classification: Mixed Work\nDevGatesApplied: yes\nSkill token(s): `DEV_GATE_TOKEN_W123`, `DEFAULT_WF_TOKEN`\n- [dev-workflow/SKILL.md](file://<WORKSPACE>/.agents/skills/dev-workflow/SKILL.md) → `DEV_GATE_TOKEN_W123`\n- [default-workflow/SKILL.md](file://<WORKSPACE>/.agents/skills/default-workflow/SKILL.md) → `DEFAULT_WF_TOKEN`\n\n---\n\n## Plan & Design: FFmpeg Caption-Overlay Script + Matching Storyboard Notes\n\n*(Plan/design only — no files were created or modified.)*\n\n### Open Questions / Assumptions to Confirm\n1. **Caption source format**: Should the script consume `.srt` (via FFmpeg `subtitles` filter) or structured storyboard cues (JSON/SRT rendered via `drawtext` or generated `.srt`)?\n2. **Storyboard target**: What video length, aspect ratio (e.g., 16:9 vs. 9:16), and product/topic should the matching storyboard notes target?\n3. **Environment**: Is `ffmpeg` installed on `PATH` for integration/smoke testing, or should automated tests run solely with mocked `subprocess` plus a conditional ",
+      "errors": []
+    }
+  ],
+  "post_live_config_check": {
+    "live_config_unchanged": true,
+    "checked_targets": 339
+  }
+}

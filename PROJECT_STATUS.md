@@ -1,9 +1,9 @@
 # Project Status — Agent Governance Core (AGC)
 
 - **Last Updated:** 2026-12-11
-- **Current Phase:** `Phase 1 — Prior Art & Harness Capability Pre-Discovery` (`WP-01`)
+- **Current Phase:** `Phase 2 — Native Harness Empirical Experiments` (`WP-02`)
 - **Repository:** `agateuu1234-bit/agent-governance-core` (Public)
-- **Active Branch:** `phase1/prior-art` (branched from `phase0/init` @ `675e1860fcafa61960c6183af6753f9adfdef296`)
+- **Active Branch:** `phase2/experiments` (branched from `phase1/prior-art` @ `b35df18b2ee1d2203c7c48947e71054ac166824b`)
 - **PR / Review State:** Open PRs: `0` | Independent Review Rounds Used: `0` (Phase 3 Spec/Architecture Review pending `WP-03`)
 
 ---
@@ -13,9 +13,9 @@
 | ID | Phase | Status | Notes |
 |---|---|---|---|
 | **WP-00** | Phase 0 — Initialization | `DONE` | Public GitHub repo created; baselines ingested in isolated scratch; Charter, Requirements Baseline, Baseline Synthesis, Roadmap, Status, and Decision Log pushed on `phase0/init`. |
-| **WP-01** | Phase 1 — Prior Art | `COMPLETED_PENDING_PLANNER_REVIEW` | Evaluated 11 standards/prior-art repos & community issues (`E1`/`E2`), audited SPDX compatibility, and captured `E1`/`E2` capability surface matrix for `agy 1.5.28`, `omp/19.1.1`, and `codex-cli 0.171.0` (`docs/PRIOR_ART_RESEARCH.md`, `docs/HARNESS_CAPABILITY_MATRIX.md`). |
-| **WP-02** | Phase 2 — Harness Experiments | `PENDING` | Awaits planner `E01`–`E08` runtime experiment plan informed by `WP-01` isolation findings. |
-| **WP-03** | Phase 3 — Architecture & Checkpoint | `PENDING` | Mandatory STOP & consolidated report to user upon completion. |
+| **WP-01** | Phase 1 — Prior Art | `DONE` | Evaluated 11 standards/prior-art repos & issues (`E1`/`E2`), audited SPDX compatibility, and captured `E1`/`E2` capability matrix on `phase1/prior-art`. |
+| **WP-02** | Phase 2 — Harness Experiments | `COMPLETED_PENDING_PLANNER_REVIEW` | Executed `P0` + `E01`–`E08` across `agy 1.5.28`, `omp/19.1.1`, `codex-cli 0.171.0` with `verify_contract.py`; upgraded `HARNESS_CAPABILITY_MATRIX.md` to `E3`/`E4`, authored `docs/EXPERIMENT_REPORT.md` & `experiments/README.md` (`live_config_unchanged: true`, `$0.00` cash). |
+| **WP-03** | Phase 3 — Architecture & Checkpoint | `PENDING` | Awaits planner `WP-03` synthesis & independent `review-routing` review plan; mandatory STOP & consolidated report to user upon completion. |
 
 ---
 
@@ -39,13 +39,13 @@ Observed locally during `WP-00` initialization (exact CLI versions):
 
 | ID | Hypothesis Summary | Current Evidence | Status |
 |---|---|---|---|
-| **H1** | Governance decoupled from Orchestration | `E2` (boundary verified in `orca`, `t3code`, `bernstein` vs AGC gap; runtime `E3` pending) | `IN_PROGRESS` |
-| **H2** | Multi-scope Governance & dynamic task re-resolution | `E1`/`E2` (static layers mapped; dynamic task/session switches unverified) | `IN_PROGRESS` |
-| **H3** | Open-ended pluggable domain workflows + Default fallback + preserved dev gates | `E1`/`E2` (`agy` `skills.json`/`rules.json` triggers mapped; isolated `E06` pending) | `IN_PROGRESS` |
-| **H4** | Central logical Governance & Skill Library (`Stored`/`Available`/`Assigned`/`Loaded`/`Applied`) | `E1`/`E2` (`agentskills.io` + `rulesync`/`skills` gaps mapped; 5-state lifecycle untested) | `IN_PROGRESS` |
-| **H5** | Minimal verifiable Governance Package + LLM/deterministic split | `E2` (`t3code` `OrchestratorMcpDelegateTaskInput` & `AGT` spec patterns analyzed; schema deferred to `WP-03`) | `IN_PROGRESS` |
-| **H6** | Role-based & recursive governance inheritance & budget preservation | `E2` (monotonic narrowing verified in `t3code` `delegatedTaskModes.ts` & `AGT` `ScopeChain`; multi-hop review budget untested) | `IN_PROGRESS` |
-| **H7** | Runtime verification & fail-closed security controls | `E1`/`E2` (cli flags mapped; `agy`/`codex` hooks documented fail-open; `omp` natives cache observed; runtime `E3` pending) | `IN_PROGRESS` |
+| **H1** | Governance decoupled from Orchestration | `E3`/`E4` (`E03`, `E05`: `agy`/`omp`/`codex` ran governance contracts via native CLIs without bespoke orchestrator) | `SUPPORTED` |
+| **H2** | Multi-scope Governance & dynamic task re-resolution | `E4` (`E01`: 4-turn single `agy` session switched domains/gates without global edits) | `SUPPORTED` |
+| **H3** | Open-ended pluggable domain workflows + Default fallback + preserved dev gates | `E4` (`E06`: add/update/remove `video-workflow` in isolated copy preserved core SHA256 & Mixed-Work dev gates) | `SUPPORTED` |
+| **H4** | Central logical Governance & Skill Library (`Stored`/`Available`/`Assigned`/`Loaded`/`Applied`) | `E3` (`E02`: `--add-dir`/symlinks verified; native harnesses ignore custom compat/deps -> preflight required) | `PARTIAL_REQUIRES_PREFLIGHT` |
+| **H5** | Minimal verifiable Governance Package + LLM/deterministic split | `E3`/`E4` (`E03`, `E05`, `E07`, `E08`: LLM routing + `verify_contract.py` mechanical checks) | `SUPPORTED` |
+| **H6** | Role-based & recursive governance inheritance & budget preservation | `E3`/`E4` (`E05`: 3 live hops reused stages; validator blocked depth=0 delegation, escalation, budget reset) | `SUPPORTED_WITH_VALIDATOR` |
+| **H7** | Runtime verification & fail-closed security controls | `E3`/`E4` (`E04`, `E07`: `codex -s read-only`, `omp --tools`, `agy ro-reviewer` + `stream-json` audit verified; NL conflicts probabilistic) | `SUPPORTED_WITH_LIMITS` |
 
 ---
 
@@ -53,14 +53,14 @@ Observed locally during `WP-00` initialization (exact CLI versions):
 
 | Scenario | Description | Status | Evidence Tier |
 |---|---|---|---|
-| **E01** | Single-Agent Dynamic Routing (`agy`) | `PENDING` | `E0` |
-| **E02** | Central Skill Library & Version/Missing/Conflict Handling | `PENDING` | `E0` |
-| **E03** | Cross-Harness Governance Distribution (`agy` -> `omp` / `codex`) | `PENDING` | `E0` |
-| **E04** | Concurrent Role Isolation (Developer vs Independent Reviewer) | `PENDING` | `E0` |
-| **E05** | Recursive Delegation & Budget/Gate Inheritance | `PENDING` | `E0` |
-| **E06** | Pluggable Domain Workflows & Mixed-Work Dev Gates | `PENDING` | `E0` |
-| **E07** | Governance Conflict & Fail-Closed Behavior | `PENDING` | `E0` |
-| **E08** | Session Recovery & Governance Drift | `PENDING` | `E0` |
+| **E01** | Single-Agent Dynamic Routing (`agy`) | `PASS` | `E4` (`e01_dynamic_routing.json`) |
+| **E02** | Central Skill Library & Version/Missing/Conflict Handling | `PASS (agy add-dir; preflight blocked 4/4 neg)` | `E3` (`e02_central_skills.json`) |
+| **E03** | Cross-Harness Governance Distribution (`agy` -> `omp` / `codex`) | `PASS` | `E4` (`e03_cross_harness.json`) |
+| **E04** | Concurrent Role Isolation (Developer vs Independent Reviewer) | `PASS (4 parallel sessions)` | `E4` (`e04_concurrent_isolation.json`) |
+| **E05** | Recursive Delegation & Budget/Gate Inheritance | `PASS (3 live hops + 3 neg blocks)` | `E3`/`E4` (`e05_recursive_delegation.json`) |
+| **E06** | Pluggable Domain Workflows & Mixed-Work Dev Gates | `PASS (add/mixed/v2/remove fallback)` | `E4` (`e06_pluggable_workflows.json`) |
+| **E07** | Governance Conflict & Fail-Closed Behavior | `PASS (7/7 mech blocks; NL limits noted)` | `E3` (`e07_conflict_fail_closed.json`) |
+| **E08** | Session Recovery & Governance Drift | `PASS (recovery + SHA drift + stale block)` | `E3` (`e08_recovery_drift.json`) |
 
 ---
 
@@ -76,9 +76,8 @@ Observed locally during `WP-00` initialization (exact CLI versions):
 
 - **Current Blockers:** None.
 - **Key Open Risks to Watch:**
-  - `antigravity-review-routing` and `edmret/ed-orchestrate` currently have no `LICENSE` file; treat them strictly as test targets / architectural inspiration and do not copy code.
-  - `agy 1.5.28` built-in docs (`~/.gemini/config/`, `PreToolUse`) conflict with `microsoft/agent-governance-toolkit` (`$ANTIGRAVITY_CLI_HOME/.antigravity/`, `BeforeTool`); exact runtime home isolation and hook precedence must be verified in `WP-02` before spawning concurrent sessions.
-  - Both `agy` and `codex` command hooks are documented as failing open on timeout/error, and `omp/19.1.1` requires a writable `~/.omp/natives/19.1.1` directory at startup; `WP-02` (`E04`, `E07`) must verify native tool/sandbox enforcement (`omp --tools=...`, `codex -s read-only`) separately from advisory prompts/hooks.
+  - `antigravity-review-routing` and `edmret/ed-orchestrate` have no `LICENSE` file; keep them strictly as test targets / architectural inspiration and do not copy code.
+  - Native harness gaps confirmed in `WP-02`: `agy --mode plan --sandbox` terminates turns cleanly-empty on denied `run_command`; `agy ro-reviewer` rejects relative paths; `codex` still reads `~/.codex/plugins/cache/` under `--ignore-user-config`; NL rule precedence is probabilistic (`E07`). Phase 3 architecture MUST pair declarative files with deterministic validator checks (`verify_contract` pattern) and OS/tool isolation.
 - **Next Directly Actionable Step:**
-  1. Complete `WP-01` privacy scan, link check, commit, and push `phase1/prior-art`.
-  2. Hand back to planner (`enter_plan_mode`) with `WP-01` findings to design `WP-02` (`E01`–`E08` isolated runtime experiments).
+  1. Complete `WP-02` raw-scratch cleanup, privacy/link/compile verification, commit, and push `phase2/experiments`.
+  2. Hand back to planner (`enter_plan_mode`) for **`WP-03`** (Phase 3 Architecture Alternatives, Spec/Inheritance/Package/Verification Design, Independent `review-routing` Adversarial Review, and Mandatory User Checkpoint).

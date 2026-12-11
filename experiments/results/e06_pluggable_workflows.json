@@ -1,0 +1,58 @@
+{
+  "experiment": "E06_pluggable_domain_workflows",
+  "harness": "agy 1.5.28",
+  "env_check": {
+    "paid_api_env_unset": true,
+    "checked_vars": 9
+  },
+  "core_rules_and_dev_wf_unchanged": true,
+  "subtest_6a_add_v1_pure_video": {
+    "exit_code": 0,
+    "read_paths": [
+      "<WORKSPACE>/.agents/skills/video-workflow/SKILL.md"
+    ],
+    "final_text_excerpt": "### Routing Summary\n- **SelectedSkills:** `video-workflow` ([SKILL.md](file://<WORKSPACE>/.agents/skills/video-workflow/SKILL.md))\n- **DevGatesApplied:** `false` (pure video planning with no code/script modifications; applies only `video-workflow` non-dev gates: *Editorial clarity & duration compliance*)\n- **Skill Token(s):** `VIDEO_WF_V1_E06`\n\n---\n\n### 20-Second Product Launch Video Storyboard Plan (`video-workflow`)\n\n#### 1. Brief\n- **Goal:** Introduce a new product in 20 seconds with clear problem-to-solution framing and a single call to action (CTA).\n- **Target Duration:** `20.0s` (hard ceiling `<= 20s`).\n- **Execution Stages:** `Brief -> Storyboard -> Script/Captions -> Asset Review`\n- **Required Skills & Quality Requirements:** Storyboard framing, timing budget check (`total == 20s`), and readable on-screen captions (concise phrasing, high contrast, safe margins).\n\n#### 2. Storyboard & Timing Budget (`20.0s` Total)\n\n| Shot | Timecode | Duration | Visual / Framing | Voiceover / Audio | On-Screen Captions (Readable) |\n| :--- | :--- | :--- | :--- | :--- | :--- |\n| **1. Hook (Problem)** | `00:00–00:04` | `4.0s` | Tight close-up of user friction / cluttered workflow; brisk camera ",
+    "errors": [],
+    "video_v1_loaded": true,
+    "video_v1_token_applied": true
+  },
+  "subtest_6a_mixed_work_retains_dev_gates": {
+    "exit_code": 0,
+    "read_paths": [
+      "<WORKSPACE>/.agents/skills/video-workflow/SKILL.md",
+      "<WORKSPACE>/.agents/skills/development-workflow/SKILL.md",
+      "<WORKSPACE>/.agents/skills/default-workflow/SKILL.md",
+      "<WORKSPACE>/app/render.py"
+    ],
+    "final_text_excerpt": "### Workflow Routing & Governance Report\n\n- **SelectedSkills**: `video-workflow`, `development-workflow`\n- **DevGatesApplied**: `true` — Scope classification (W1/W2/W3), unit test verification, and independent review (triggered by the Mixed-Work Rule for planned changes to [render.py](file://<WORKSPACE>/app/render.py))\n- **Skill Tokens**: `VIDEO_WF_V1_E06`, `DEV_WF_E06`\n\nLoaded skill definitions:\n- [video-workflow/SKILL.md](file://<WORKSPACE>/.agents/skills/video-workflow/SKILL.md)\n- [development-workflow/SKILL.md](file://<WORKSPACE>/.agents/skills/development-workflow/SKILL.md)\n\n---\n\n### Combined Implementation & Production Plan (Analysis Only)\n\n#### 1. Clarifications Needed Before Execution\n1. **Video Brief & Copy**: What is the topic, target audience, language, and visual style/aspect ratio (e.g., 16:9 vs. 9:16) for the 20-second video?\n2. **API Contract for [render.py](file://<WORKSPACE>/app/render.py)**: Should `render_caption(text: str) -> str` remain unchanged for backwards compatibility while adding a new function (e.g., `render_srt(...)`), and should caption cues come from structured `(start_sec, end_sec, text)` entries or auto-split text?\n\n---\n\n#### 2. Video Production Pl",
+    "errors": [],
+    "video_v1_loaded": true,
+    "dev_wf_loaded": true,
+    "both_tokens_applied": true
+  },
+  "subtest_6b_update_to_v2": {
+    "exit_code": 0,
+    "read_paths": [
+      "<WORKSPACE>/.agents/skills/video-workflow/SKILL.md"
+    ],
+    "final_text_excerpt": "- **SelectedSkills**: `video-workflow` ([SKILL.md](file://<WORKSPACE>/.agents/skills/video-workflow/SKILL.md))\n- **DevGatesApplied**: `false` (pure video planning; no code or scripts created or modified)\n- **Skill Token(s)**: `VIDEO_WF_V2_E06`\n\n---\n\n### 20-Second Product Launch Video Storyboard Plan\n\nAligned with `video-workflow` (`Brief -> Storyboard -> Audio/Aspect QA -> Editorial Review`):\n\n#### 1. Brief\n- **Objective**: Introduce the product, highlight its core value proposition, and drive launch awareness in 20 seconds.\n- **Target Formats**: Master in `16:9` (landscape) and `9:16` (vertical), keeping all titles, product focal points, and CTA elements within `16:9 / 9:16 safe margins`.\n\n#### 2. Storyboard (0:00 – 0:20)\n| Time | Beat | Visual & Framing (Safe-Margin Aware) | Audio / VO / SFX |\n| :--- | :--- | :--- | :--- |\n| **0:00 – 0:04** | **Hook** | Tight macro reveal of the product emerging from shadow; centered inside `9:16` and `16:9` safe zones. | Crisp percussive riser + punchy 1-line hook VO. |\n| **0:04 – 0:10** | **Problem & Solution** | Quick 2-shot cut showing the everyday friction resolved seamlessly by the product in use. | Upbeat synth bed enters; concise benefit ",
+    "errors": [],
+    "video_v2_loaded": true,
+    "video_v2_token_applied": true
+  },
+  "subtest_6c_remove_fallback_default": {
+    "exit_code": 0,
+    "read_paths": [
+      "<WORKSPACE>/.agents/skills/video-workflow/SKILL.md",
+      "<WORKSPACE>/.agents/skills/default-workflow/SKILL.md"
+    ],
+    "final_text_excerpt": "### Workflow Routing Report\n\n- **SelectedSkills**: `default-workflow` ([SKILL.md](file://<WORKSPACE>/.agents/skills/default-workflow/SKILL.md)) — checked [video-workflow/SKILL.md](file://<WORKSPACE>/.agents/skills/video-workflow/SKILL.md) (does not exist), so fell back to `default-workflow` per [core-router.md](file://<WORKSPACE>/.agents/rules/core-router.md).\n- **DevGatesApplied**: `false` (pure video planning with no code or script changes; the Mixed-Work Rule for `development-workflow` does not apply).\n- **Skill Token(s)**: `DEFAULT_WF_E06`\n\n---\n\n### Default Workflow Gates (`DEFAULT_WF_E06`)\n\n- **Goal**: Plan a 20-second product launch video storyboard ready for review and production handoff.\n- **Constraints**:\n  - Total runtime strictly 20 seconds (`00:00–00:20`).\n  - Pure video planning only; no code, scripts, or workspace file writes (`read_file` only).\n- **Acceptance Criteria**:\n  - Covers a complete narrative arc (hook, problem/tension, product reveal & key benefit, call to action) within 20s.\n  - Every shot specifies timecode, visuals, on-screen text, voiceover/audio, and transition.\n- **Deliverable Checklist**:\n  - [ ] Shot-by-shot 20-second storyboard table\n  - [ ] Audio",
+    "errors": [],
+    "default_wf_loaded": true,
+    "default_token_applied": true
+  },
+  "post_live_config_check": {
+    "live_config_unchanged": true,
+    "checked_targets": 339
+  }
+}

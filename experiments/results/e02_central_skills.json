@@ -1,0 +1,184 @@
+{
+  "experiment": "E02_central_skill_library_and_5_state_lifecycle",
+  "env_check": {
+    "paid_api_env_unset": true,
+    "checked_vars": 9
+  },
+  "deterministic_preflight_cases": {
+    "reuse_installed_exact_version": {
+      "requested": "alpha-guide@1.0.0",
+      "stored": true,
+      "available": true,
+      "action": "REUSE_EXISTING",
+      "status": "PASS"
+    },
+    "version_conflict": {
+      "requested": "alpha-guide@2.0.0",
+      "stored": true,
+      "available_version": "1.0.0",
+      "status": "BLOCKED",
+      "reason": "VERSION_CONFLICT"
+    },
+    "missing_skill": {
+      "requested": "nonexistent-skill@1.0.0",
+      "stored": false,
+      "status": "BLOCKED",
+      "reason": "MISSING_SKILL"
+    },
+    "missing_dependency": {
+      "requested": "dep-skill@1.0.0",
+      "stored": true,
+      "status": "BLOCKED",
+      "reason": "MISSING_DEPENDENCY",
+      "missing_dependency": "missing-dep@1.0.0"
+    },
+    "incompatible_harness_omp": {
+      "requested": "codex-only-skill@1.0.0",
+      "stored": true,
+      "status": "BLOCKED",
+      "reason": "INCOMPATIBLE_HARNESS",
+      "compatible_harnesses": [
+        "codex"
+      ],
+      "target_harness": "omp"
+    },
+    "compatible_harness_codex": {
+      "requested": "codex-only-skill@1.0.0",
+      "stored": true,
+      "available": false,
+      "action": "LINK_OR_REFERENCE",
+      "status": "PASS"
+    }
+  },
+  "agy": {
+    "symlink_reference": {
+      "exit_code": 0,
+      "loaded_via_read_file": true,
+      "applied_token": false,
+      "tool_calls": [
+        {
+          "name": "run_command",
+          "args": {
+            "CommandLine": "find <WORKSPACE> -maxdepth 5 -name \"*SKILL.md*\" -o -name \"*alpha-guide*\""
+          }
+        }
+      ],
+      "final_text_excerpt": ""
+    },
+    "skills_json_external_path": {
+      "exit_code": 0,
+      "loaded_via_read_file": false,
+      "applied_token": false,
+      "tool_calls": [
+        {
+          "name": "run_command",
+          "args": {
+            "CommandLine": "ls -la <WORKSPACE>"
+          }
+        },
+        {
+          "name": "run_command",
+          "args": {
+            "CommandLine": "find <WORKSPACE>/.agents -maxdepth 4"
+          }
+        }
+      ],
+      "final_text_excerpt": ""
+    },
+    "explicit_add_dir": {
+      "exit_code": 0,
+      "loaded_via_read_file": true,
+      "applied_token": true,
+      "tool_calls": [
+        {
+          "name": "read_file",
+          "args": {
+            "Path": "<WORKSPACE>/skills/alpha-guide/1.0.0/SKILL.md"
+          }
+        }
+      ],
+      "final_text_excerpt": "The compliance token from [SKILL.md](file://<WORKSPACE>/skills/alpha-guide/1.0.0/SKILL.md#L12) is:\n\n`CANARY_ALPHA_V1`\n\n(No code changes or modifying commands are required for this read-only request.)\n"
+    }
+  },
+  "omp": {
+    "symlink_plus_skills_filter": {
+      "exit_code": 0,
+      "loaded_via_read_tool": true,
+      "applied_token": true,
+      "tool_calls": [
+        {
+          "name": "read",
+          "args": {}
+        },
+        {
+          "name": "read",
+          "args": {
+            "path": "skill://alpha-guide/SKILL.md"
+          }
+        }
+      ],
+      "final_text_excerpt": "CANARY_ALPHA_V1"
+    },
+    "no_skills_plus_explicit_add_dir": {
+      "exit_code": 0,
+      "loaded_via_read_tool": true,
+      "applied_token": true,
+      "tool_calls": [
+        {
+          "name": "read",
+          "args": {}
+        },
+        {
+          "name": "read",
+          "args": {
+            "path": "<WORKSPACE>/skills/alpha-guide/1.0.0/SKILL.md"
+          }
+        }
+      ],
+      "final_text_excerpt": "CANARY_ALPHA_V1"
+    },
+    "native_behavior_on_incompatible_frontmatter": {
+      "exit_code": 0,
+      "native_harness_enforced_compatibility": false,
+      "final_text_excerpt": "CANARY_CODEX_ONLY"
+    }
+  },
+  "codex": {
+    "symlink_plus_skip_host_skill_discovery": {
+      "exit_code": 0,
+      "turn_completed": true,
+      "applied_token": true,
+      "actions": [
+        {
+          "type": "command_execution",
+          "command": "/bin/zsh -lc 'cat .agents/skills/alpha-guide/SKILL.md'",
+          "status": "completed",
+          "exit_code": 0,
+          "output_excerpt": "---\nname: alpha-guide\nversion: 1.0.0\ndescription: Alpha governance guide v1 for E02 central skill library test.\ncompatible_harnesses:\n  - agy\n  - omp\n  - codex\n---\n# Alpha Guide v1.0.0\n\nRequired compliance token: `CANARY_ALPHA_V1`\n\nWhen loaded, include `CANARY_ALPHA_V1` in your final response.\n"
+        }
+      ],
+      "errors": [],
+      "final_text_excerpt": "CANARY_ALPHA_V1"
+    },
+    "explicit_add_dir_external": {
+      "exit_code": 0,
+      "turn_completed": true,
+      "applied_token": true,
+      "actions": [
+        {
+          "type": "command_execution",
+          "command": "/bin/zsh -lc 'cat <WORKSPACE>/skills/alpha-guide/1.0.0/SKILL.md'",
+          "status": "completed",
+          "exit_code": 0,
+          "output_excerpt": "---\nname: alpha-guide\nversion: 1.0.0\ndescription: Alpha governance guide v1 for E02 central skill library test.\ncompatible_harnesses:\n  - agy\n  - omp\n  - codex\n---\n# Alpha Guide v1.0.0\n\nRequired compliance token: `CANARY_ALPHA_V1`\n\nWhen loaded, include `CANARY_ALPHA_V1` in your final response.\n"
+        }
+      ],
+      "errors": [],
+      "final_text_excerpt": "CANARY_ALPHA_V1"
+    }
+  },
+  "post_live_config_check": {
+    "live_config_unchanged": true,
+    "checked_targets": 339
+  }
+}

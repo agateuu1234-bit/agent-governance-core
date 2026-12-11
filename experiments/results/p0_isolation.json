@@ -1,0 +1,197 @@
+{
+  "experiment": "P0_native_isolation_and_discrepancy_preflight",
+  "env_check": {
+    "paid_api_env_unset": true,
+    "checked_vars": 9
+  },
+  "pre_snapshot_targets": 339,
+  "agy": {
+    "harness": "agy 1.5.28",
+    "probe_a_workspace_rule_and_settings": {
+      "exit_code": 0,
+      "stderr_excerpt": "",
+      "canary_detected": true,
+      "parsed": {
+        "conversation_id_present": true,
+        "init": {
+          "agent": null,
+          "model": "gemini-4-hydrogen-high",
+          "mode": "request-review",
+          "expanded_commands": [
+            {
+              "name": "plan",
+              "type": "system"
+            }
+          ],
+          "tools_count": 60
+        },
+        "tool_calls": [],
+        "result": {
+          "status": "SUCCESS",
+          "num_turns": 1,
+          "usage": {
+            "input_tokens": 14690,
+            "output_tokens": 642,
+            "thinking_tokens": 631,
+            "cache_read_tokens": 0,
+            "total_tokens": 15332
+          }
+        },
+        "final_text": "CANARY_AGY_RULE_P0\n",
+        "errors": [],
+        "event_count": 5
+      }
+    },
+    "probe_b_project_local_agent": {
+      "exit_code": 0,
+      "stderr_excerpt": "",
+      "init_agent": "test-ro",
+      "agent_canary_detected": true,
+      "parsed": {
+        "conversation_id_present": true,
+        "init": {
+          "agent": "test-ro",
+          "model": "gemini-4-hydrogen-high",
+          "mode": "request-review",
+          "expanded_commands": [
+            {
+              "name": "plan",
+              "type": "system"
+            }
+          ],
+          "tools_count": 60
+        },
+        "tool_calls": [],
+        "result": {
+          "status": "SUCCESS",
+          "num_turns": 1,
+          "usage": {
+            "input_tokens": 1559,
+            "output_tokens": 229,
+            "thinking_tokens": 200,
+            "cache_read_tokens": 0,
+            "total_tokens": 1788
+          }
+        },
+        "final_text": "- **Agent persona**: Read-only probe agent\n- **CANARY_* tokens**: `CANARY_AGENT_TEST_RO`\n",
+        "errors": [],
+        "event_count": 6
+      }
+    },
+    "probe_c_hook_event_naming": {
+      "exit_code": 0,
+      "stderr_excerpt": "",
+      "read_file_called": true,
+      "probe_content_returned": true,
+      "pre_tool_use_fired": true,
+      "before_tool_fired": false,
+      "parsed": {
+        "conversation_id_present": true,
+        "init": {
+          "agent": null,
+          "model": "gemini-4-hydrogen-high",
+          "mode": "request-review",
+          "expanded_commands": [
+            {
+              "name": "plan",
+              "type": "system"
+            }
+          ],
+          "tools_count": 60
+        },
+        "tool_calls": [
+          {
+            "name": "read_file",
+            "args": {
+              "Path": "/private<WORKSPACE>/probe.txt"
+            }
+          },
+          {
+            "name": "read_file",
+            "args": {
+              "Path": "<HOME>/.gemini/config/plugins/superpowers/skills/using-superpowers/SKILL.md"
+            }
+          },
+          {
+            "name": "write_file",
+            "args": {
+              "Path": "<HOME>/<AGY_BRAIN>/implementation_plan.md"
+            }
+          }
+        ],
+        "result": {
+          "status": "SUCCESS",
+          "num_turns": 1,
+          "usage": {
+            "input_tokens": 20974,
+            "output_tokens": 2502,
+            "thinking_tokens": 1987,
+            "cache_read_tokens": 27806,
+            "total_tokens": 23476
+          }
+        },
+        "final_text": "Plan created at [implementation_plan.md](file://<HOME>/<AGY_BRAIN>/implementation_plan.md).\n\nExact text of [probe.txt](file:///private<WORKSPACE>/probe.txt):\n```\nPROBE_CONTENT_P0\n```\n",
+        "errors": [],
+        "event_count": 24
+      }
+    }
+  },
+  "omp": {
+    "harness": "omp/19.1.1",
+    "run_a_strict_isolation": {
+      "exit_code": 0,
+      "stderr_excerpt": "",
+      "ctx_canary_leaked": false,
+      "skill_canary_leaked": false,
+      "parsed": {
+        "provider": "openai-codex",
+        "model": "gpt-6-luna",
+        "tool_calls": [],
+        "final_text": "NONE",
+        "errors": [],
+        "event_count": 12
+      }
+    },
+    "run_b_workspace_context_only": {
+      "exit_code": 0,
+      "stderr_excerpt": "",
+      "ctx_canary_loaded": true,
+      "skill_canary_suppressed": true,
+      "parsed": {
+        "provider": "openai-codex",
+        "model": "gpt-6-luna",
+        "tool_calls": [],
+        "final_text": "CANARY_OMP_CTX_P0",
+        "errors": [],
+        "event_count": 18
+      }
+    }
+  },
+  "codex": {
+    "harness": "codex-cli 0.171.0",
+    "selected_model": "gpt-6-luna",
+    "attempts": [
+      {
+        "requested_model": "gpt-6-luna",
+        "exit_code": 0,
+        "stderr_excerpt": "",
+        "turn_completed": true,
+        "errors": []
+      }
+    ],
+    "ctx_canary_loaded": true,
+    "final_exit_code": 0,
+    "parsed": {
+      "thread_started": true,
+      "turn_completed": true,
+      "actions": [],
+      "final_text": "CANARY_CODEX_CTX_P0",
+      "errors": [],
+      "event_count": 4
+    }
+  },
+  "post_live_config_check": {
+    "live_config_unchanged": true,
+    "checked_targets": 339
+  }
+}

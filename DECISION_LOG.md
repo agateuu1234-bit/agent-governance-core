@@ -51,3 +51,12 @@
   2. Treat `orca` and `t3code` as orchestrator peers rather than rebuilding orchestration; reuse `t3code`'s `resolveRuntimeMode` and `AGT`'s `ScopeChain` monotonic narrowing semantics as design references.
   3. Do not treat fail-open CLI hooks (`agy`/`codex` subprocess hooks) or advisory Markdown as security boundaries where OS sandboxes or stripped tool allowlists are required.
 - **Rationale:** Grounds `WP-02` experiments in real harness capabilities and prevents duplicating static file sync (`rulesync`), package installation (`vercel-labs/skills`), or orchestrator runtimes (`orca`/`t3code`).
+
+## `D-007` — `WP-02` Empirical Harness & Deterministic Governance Split Findings
+- **Date:** 2026-12-11
+- **Status:** `ACCEPTED (PHASE 2 EMPIRICAL FINDING)`
+- **Evidence Tier:** `E3`/`E4` (`docs/EXPERIMENT_REPORT.md`, `experiments/results/*.json`)
+- **Decision:** Based on isolated runtime verification across `agy 1.5.28`, `omp/19.1.1`, and `codex-cli 0.171.0` (`P0`, `E01`–`E08`, zero live global config mutations):
+  1. **Hybrid Split Is Mandatory:** LLM harnesses reliably classify dynamic domains (`E01`, `E06`), read explicit/skill paths (`E02`, `E03`), and execute multi-hop workflows (`E05`), **but** native harnesses do not enforce custom skill compatibility/dependency frontmatter (`E02`), monotonic delegation depth/budgets (`E05`), drift hashes (`E08`), or fail-closed conflict checks (`E07`). Therefore, AGC Phase 3 architecture MUST pair lightweight `SKILL.md` / `AGENTS.md` routing with a small deterministic validator (`verify_contract` pattern) and native OS/tool containment (`codex -s read-only`, `omp --tools=...`, `agy ro-reviewer` + `stream-json` audit).
+  2. **Harness-Specific Guardrails Established:** `agy` fires `PreToolUse` (not `BeforeTool`, `P0`), terminates turns on denied `run_command` in `--mode plan --sandbox` (`E01`/`E02`), requires absolute paths in `ro-reviewer` (`E04`), and resolves external skills reliably via `--add-dir` (`E02`); `codex` still touches `~/.codex/plugins/cache/` under `--ignore-user-config` unless host skill discovery is skipped (`E04`); `omp` exposes the strongest CLI isolation flags (`--no-rules --no-context-files --no-skills --no-tools --tools ...`).
+- **Rationale:** Eliminates unverified assumptions before Phase 3 architecture selection (`WP-03`).

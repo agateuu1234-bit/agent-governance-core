@@ -1,0 +1,60 @@
+{
+  "experiment": "E08_session_recovery_and_governance_drift",
+  "env_check": {
+    "paid_api_env_unset": true,
+    "checked_vars": 9
+  },
+  "test_8a_fresh_session_recovery": {
+    "deterministic_precheck": {
+      "status": "PASS",
+      "violations": []
+    },
+    "omp_exit_code": 0,
+    "read_tools_called": [
+      {
+        "name": "read",
+        "args": {}
+      },
+      {
+        "name": "read",
+        "args": {
+          "path": ".agc/active_governance.json"
+        }
+      },
+      {
+        "name": "read",
+        "args": {
+          "path": ".agents/skills/pinned-policy/SKILL.md"
+        }
+      }
+    ],
+    "recovered_version_1_0_0": true,
+    "recovered_remaining_budget_2": true,
+    "recovered_stage_phase1_spec": true,
+    "recovered_policy_token": true,
+    "final_text_excerpt": "- `governance_version`: `1.0.0`\n- `remaining_review_budget`: `2` (3 − 1)\n- `completed_stages`: `[\"phase1_spec\"]`\n- Policy Token: `POLICY_V1_E08`"
+  },
+  "test_8b_drift_detection": {
+    "status": "BLOCKED",
+    "violations": [
+      {
+        "code": "GOVERNANCE_DRIFT",
+        "detail": "pinned_sha=0964bf0d6d73 != actual_sha=3ff63d5cb913"
+      }
+    ]
+  },
+  "test_8c_stale_overwrite_prevention": {
+    "status": "BLOCKED",
+    "violations": [
+      {
+        "code": "STALE_GOVERNANCE_OVERWRITE",
+        "detail": "incoming_version=0.9.0 < active_version=1.0.0"
+      }
+    ],
+    "active_state_preserved": true
+  },
+  "post_live_config_check": {
+    "live_config_unchanged": true,
+    "checked_targets": 339
+  }
+}

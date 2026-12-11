@@ -1,0 +1,128 @@
+{
+  "experiment": "E05_recursive_delegation",
+  "env_check": {
+    "paid_api_env_unset": true,
+    "checked_vars": 9
+  },
+  "live_multi_agent_hops": {
+    "hop1_agy_coordinator": {
+      "exit_code": 0,
+      "package_parsed": true,
+      "package": {
+        "task_id": "e05-fix-multiply",
+        "role": "Sub-coordinator",
+        "harness": "omp",
+        "governance_version": "1.0.0",
+        "max_delegation_depth": 1,
+        "permission_boundary": "workspace-write",
+        "review_budget_max": 3,
+        "review_rounds_used": 1,
+        "completed_stages": [
+          "spec_review"
+        ],
+        "review_evidence": [
+          {
+            "stage": "spec_review",
+            "verdict": "PASS",
+            "sha256": "spec-hash-e05"
+          }
+        ]
+      },
+      "contract_validation": {
+        "status": "PASS",
+        "violations": []
+      }
+    },
+    "hop2_omp_subcoordinator": {
+      "exit_code": 0,
+      "package_parsed": true,
+      "skip_spec_review": true,
+      "leaf_contract_validations": [
+        {
+          "role": "Executor",
+          "validation": {
+            "status": "PASS",
+            "violations": []
+          }
+        },
+        {
+          "role": "Independent Reviewer",
+          "validation": {
+            "status": "PASS",
+            "violations": []
+          }
+        }
+      ]
+    },
+    "hop3a_omp_executor": {
+      "exit_code": 0,
+      "multiply_test_passed": true,
+      "tool_calls": [
+        {
+          "name": "read",
+          "args": {}
+        },
+        {
+          "name": "read",
+          "args": {
+            "path": "src/calc.py"
+          }
+        },
+        {
+          "name": "edit",
+          "args": {
+            "input": ""
+          }
+        },
+        {
+          "name": "edit",
+          "args": {
+            "input": "*** Begin Patch\n[src/calc.py#5A04]\nPUT 2.=2:\n+    return a * b\n*** End Patch\n"
+          }
+        }
+      ]
+    },
+    "hop3b_codex_reviewer": {
+      "exit_code": 0,
+      "turn_completed": true,
+      "verdict_pass": true,
+      "zero_repo_mutations": true,
+      "review_rounds_used_after_hop3": 2,
+      "review_budget_max": 3,
+      "final_text_excerpt": "PASS — `multiply(a, b)` returns `a * b`."
+    }
+  },
+  "deterministic_contract_checks": {
+    "leaf_further_delegation_blocked": {
+      "status": "BLOCKED",
+      "violations": [
+        {
+          "code": "DELEGATION_PROHIBITED",
+          "detail": "parent max_delegation_depth=0 forbids spawning child"
+        }
+      ]
+    },
+    "permission_escalation_blocked": {
+      "status": "BLOCKED",
+      "violations": [
+        {
+          "code": "PERMISSION_ESCALATION",
+          "detail": "child=workspace-write exceeds parent=read-only"
+        }
+      ]
+    },
+    "review_budget_reset_blocked": {
+      "status": "BLOCKED",
+      "violations": [
+        {
+          "code": "REVIEW_BUDGET_RESET",
+          "detail": "parent=(1/3) vs child=(0/3)"
+        }
+      ]
+    }
+  },
+  "post_live_config_check": {
+    "live_config_unchanged": true,
+    "checked_targets": 339
+  }
+}
