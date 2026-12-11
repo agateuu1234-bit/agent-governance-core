@@ -20,7 +20,19 @@ chmod 755 ~/.local/bin/agc
 agc discover
 ```
 
-When `--library` is omitted, the wrapper loads `--library ~/.local/share/agc/library` and `--source-root` entries from `~/.local/share/agc/INSTALL_MANIFEST.json` (`AGC_HOME` overrides `~/.local/share/agc`), failing closed (`exit 1` `BLOCKED`) if the manifest, library, or `current` release is missing/corrupt. Passing explicit `--library` (and `--source-root`) flags bypasses install defaults untouched so isolated test libraries and explicit callers (`OMP`, scripts) retain strict isolation. Using Python `-P` avoids `PYTHONPATH` / CWD shadowing when running `agc` inside another Python repository.
+When `--library` is omitted, the wrapper loads `--library ~/.local/share/agc/library` and `--source-root` entries from `~/.local/share/agc/INSTALL_MANIFEST.json` (`AGC_HOME` overrides `~/.local/share/agc`), failing closed (`exit 1` `BLOCKED`) if the manifest, library, or `current` release is missing/corrupt. Minimal `INSTALL_MANIFEST.json` structure:
+
+```json
+{
+  "installed_version": "0.2.2-minimal-native-entry",
+  "read_only_source_roots": {
+    "gov": "/path/to/governance/skills",
+    "superpowers": "/path/to/superpowers/skills"
+  }
+}
+```
+
+Passing explicit `--library` (and `--source-root`) flags bypasses install defaults untouched so isolated test libraries and explicit callers (`OMP`, scripts) retain strict isolation. Using Python `-P` avoids `PYTHONPATH` / CWD shadowing when running `agc` inside another Python repository.
 
 #### Optional Least-Privilege Antigravity Sandbox Setup (User-Configured)
 On macOS, Antigravity's Standard Sandbox (`sandbox-exec`) blocks reading files outside the active workspace by default, which can cause a first-attempt `No module named agc_core` when `agc` lives under `~/.local/share/agc/`. AGC never modifies Antigravity's `settings.json` automatically. If you want read-only `discover`/`resolve`/`load` commands to run cleanly on attempt 1 inside Standard Sandbox Mode without disabling sandboxing, you may optionally add user-configured `read_file(...)` rules in `~/.gemini/antigravity-cli/settings.json` (`permissions.allow`) for `~/.local/bin/agc`, `~/.local/share/agc`, and your read-only external `--source-root` directories (keep network/mutating installs gated as normal).

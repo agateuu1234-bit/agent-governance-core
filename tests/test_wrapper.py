@@ -136,18 +136,29 @@ class AgcWrapperTests(unittest.TestCase):
         roots = [eff[i + 1] for i, tok in enumerate(eff) if tok == "--source-root"]
         self.assertEqual(roots, [f"ext={alt_ext}"])
 
-    def test_cwd_decoy_isolated_by_python_minus_p(self) -> None:
+    def test_script_dir_decoy_isolated_by_python_minus_p(self) -> None:
+        # Place wrapper inside a directory that also contains a bogus agc_core/ package;
+        # without -P Python prepends script_dir to sys.path[0] and raises SHADOWED.
         decoy_dir = self.tmp / "decoy-proj"
         (decoy_dir / "agc_core").mkdir(parents=True)
         (decoy_dir / "agc_core" / "__init__.py").write_text("raise RuntimeError('SHADOWED')\n", encoding="utf-8")
         (decoy_dir / "agc_core" / "cli.py").write_text("raise RuntimeError('SHADOWED')\n", encoding="utf-8")
+        decoy_bin = decoy_dir / "agc"
+        shutil.copy2(self.bin_wrap, decoy_bin)
 
-        res = self._run_bin(["discover"], cwd=decoy_dir)
+        res = subprocess.run(
+            [str(decoy_bin), "discover"],
+            cwd=str(decoy_dir),
+            env={**{k: v for k, v in os.environ.items() if k != "PYTHONPATH"}, "AGC_HOME": str(self.home)},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(json.loads(res.stdout)["status"], "DISCOVERED")
 
     def test_help_and_fail_closed_error_and_exit_code_passthrough(self) -> None:
-        # Missing/corrupt manifest fails closed with exit 1 on bare invocation.
+        # Missing manifest fails closed with exit 1 on bare invocation.
         broken_home = self.tmp / "broken-home"
         broken_home.mkdir()
         (broken_home / "current" / "agc_core").mkdir(parents=True)
@@ -155,6 +166,31 @@ class AgcWrapperTests(unittest.TestCase):
         bad = self._run_bin(["discover"], agc_home=broken_home)
         self.assertEqual(bad.returncode, 1)
         self.assertEqual(json.loads(bad.stdout)["reason"], "MISSING_INSTALL_MANIFEST")
+
+        # Corrupt JSON manifest, non-dict manifest, bad source_roots, missing library, and missing current release fail closed.
+        (broken_home / "INSTALL_MANIFEST.json").write_text("{not json", encoding="utf-8")
+        corrupt = self._run_bin(["discover"], agc_home=broken_home)
+        self.assertEqual(corrupt.returncode, 1)
+        self.assertEqual(json.loads(corrupt.stdout)["reason"], "INVALID_INSTALL_MANIFEST")
+
+        (broken_home / "INSTALL_MANIFEST.json").write_text(json.dumps({"read_only_source_roots": {}}), encoding="utf-8")
+        no_lib = self._run_bin(["discover"], agc_home=broken_home)
+        self.assertEqual(no_lib.returncode, 1)
+        self.assertEqual(json.loads(no_lib.stdout)["reason"], "MISSING_DEFAULT_LIBRARY")
+
+        (broken_home / "library").mkdir()
+        (broken_home / "INSTALL_MANIFEST.json").write_text(json.dumps({"read_only_source_roots": ["bad"]}), encoding="utf-8")
+        bad_roots = self._run_bin(["discover"], agc_home=broken_home)
+        self.assertEqual(bad_roots.returncode, 1)
+        self.assertEqual(json.loads(bad_roots.stdout)["reason"], "INVALID_INSTALL_MANIFEST")
+
+        no_cur_home = self.tmp / "no-cur-home"
+        no_cur_home.mkdir()
+        shutil.copytree(self.lib, no_cur_home / "library")
+        (no_cur_home / "INSTALL_MANIFEST.json").write_text(json.dumps(self.manifest), encoding="utf-8")
+        no_cur = self._run_bin(["discover"], agc_home=no_cur_home)
+        self.assertEqual(no_cur.returncode, 1)
+        self.assertEqual(json.loads(no_cur.stdout)["reason"], "MISSING_AGC_CURRENT_RELEASE")
 
         # Top-level --help still passes through cleanly.
         hlp = self._run_bin(["--help"], agc_home=broken_home)

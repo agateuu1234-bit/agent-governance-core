@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S python3 -P
 """Default-configured CLI wrapper for installed AGC releases.
 
 Resolves default ``--library`` and ``--source-root`` values from
@@ -7,8 +7,8 @@ Resolves default ``--library`` and ``--source-root`` values from
 ``--library`` invocations pass through unmodified so custom/isolated test
 libraries and explicit callers retain identical behavior.
 
-Deploy to ``~/.local/bin/agc`` using a ``python3 -P`` shebang so the current
-working directory never shadows ``agc_core``.
+The ``-P`` flag prevents Python from prepending the script/CWD directory to
+``sys.path`` so CWD/sibling packages never shadow ``agc_core``.
 """
 from __future__ import annotations
 
@@ -175,7 +175,7 @@ def main(argv: list[str] | None = None, agc_home: Path | None = None) -> int:
 
     from agc_core import cli  # noqa: WPS433
 
-    return int(cli.main(effective))
+    return cli.main(effective)
 
 
 if __name__ == "__main__":
