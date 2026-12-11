@@ -11,8 +11,8 @@
 | **Phase 0 — Initialization** (`WP-00`) | Public GitHub repo creation, Charter, Requirements Baseline, Baseline Synthesis, Roadmap, Project Status, Decision Log | Clean privacy audit; branch `phase0/init` pushed; planner review | **DONE (`phase0/init`)** |
 | **Phase 1 — Prior Art & Technical Landscape** (`WP-01`) | Open-source standards & projects (`Agent Skills`, `AGENTS.md`, `AgentMakefile`, Orca, T3 Code, `ed-orchestrate`, `microsoft/agent-governance-toolkit`, etc.), reuse vs gap matrix, community demand/differentiation | Verifiable citations, license/maintenance audit, non-duplication evidence matrix | **DONE (`phase1/prior-art`)** |
 | **Phase 2 — Native Harness Experiments** (`WP-02`) | Isolated runtime experiments (`E01`–`E08`) across `agy`, `omp`, and `codex` with reproducible scripts, fixtures, sanitized logs, and diffs | Empirical `E3`/`E4` evidence for each hypothesis `H1`–`H7` and scenarios `E01`–`E08` | **DONE (`phase2/experiments`)** |
-| **Phase 3 — Architecture, Review & GO/NO-GO** (`WP-03`) | Simplified `0.3.0` Passive CLI + Integration Skill architecture, `Apache-2.0` [`LICENSE`](LICENSE), Round 6–8 independent adversarial review (`8/8` reached) | Independent `PASS` under user-extended `WP-03` budget (`8` max rounds) | **BLOCKED (`8/8` Cap Reached: `R8 CHANGES_REQUIRED` — Stopped Cleanly)** |
-| **Phase 4 — Minimal Proof of Concept** | Isolated runtime PoC (`P01`–`P09`, `<= 600` LOC core-only Python stdlib target; helpers/skills/tests tracked separately) with existing coordinator, no daemon/CAS/orchestrator | Conditional GO gated strictly upon Phase 3 `PASS` / user disposition | **BLOCKED (Awaiting User Disposition of `WP-03` `8/8` Stop)** |
+| **Phase 3 — Architecture, Review & GO/NO-GO** (`WP-03`) | Simplified `0.3.0` Passive CLI + Integration Skill architecture, `Apache-2.0` [`LICENSE`](LICENSE), Round 6–8 independent adversarial review (`8/8` reached) + targeted `R8-P1-01`–`R8-P1-04` fixes | Independent `PASS` under user-extended `WP-03` budget (`8` max rounds) | **`BLOCKED_AT_EXTENDED_CAP_8_OF_8`** *(Residual findings corrected and deterministically verified; independent closure unavailable within exhausted review budget)* |
+| **Phase 4 — Minimal Proof of Concept** | Isolated runtime PoC (`P01`–`P09`, `<= 600` LOC core-only Python stdlib target; helpers/skills/tests tracked separately) with existing coordinator, no daemon/CAS/orchestrator | Explicit user disposition required after `WP-03` `8/8` stop | **Unstarted / Unapproved (Pending User Disposition)** |
 | **Phase 5 — Minimal Viable Product (MVP)** | Bounded MVP docs, automated tests, rollback, Pre-PR Review & PR delivery | Separate future explicit user **GO** approval after Phase 4 | **HOLD (Requires Post-Phase-4 Authorization)** |
 
 ---
@@ -63,4 +63,22 @@
 - **Authorization & Resource Limits:** `$0` incremental cash; existing `review-routing` reviewer pools only (`review-models.yaml`); strict reviewer read-only isolation.
 - **Applicable Checks / Reviews:** Mandatory independent adversarial review under `review-routing` (L2/L3) before presenting final Phase 3 recommendation.
 - **Git / PR Strategy:** Dedicated branch (`phase3/architecture`); do not merge formal dev PRs without explicit user authorization.
-- **Handoff / Stop Criteria:** Pre-authorized conditional transition to isolated Phase 4 PoC (`P01`–`P09`) occurs upon formal `WP-03` independent `PASS` (without lifting `Phase 5 MVP` `HOLD`); if Round 8 also fails to `PASS`, stop cleanly as `BLOCKED` and report remaining blockers without exceeding 8 rounds.
+- **Handoff / Stop Criteria:** `WP-03` stopped cleanly at `BLOCKED_AT_EXTENDED_CAP_8_OF_8` (`8/8`, `CHANGES_REQUIRED`). Targeted residual findings (`R8-P1-01`–`R8-P1-04`) are corrected and deterministically verified via specification probe tests (`verify_spec_vector_v03.py`, `test_spec_vector_v03.py`), while independent closure remains unavailable within the exhausted budget. Phase 4 and Phase 5 remain unstarted pending user decision.
+
+---
+
+## Future Product Direction (Post-Phase-3 Backlog — Out of Current Closure Scope)
+
+> Recorded per user direction (`D-009`). These items capture future design expectations without expanding current Phase 3 closure scope or creating new review gates now:
+
+1. **Central Skill Library:**
+   - Install AGC-managed skills centrally in one unified library; do **not** require copying skills into every agent or making an `Agent x Skill` toggle matrix the primary UX.
+   - Compatible agents reference the shared library on demand while accounting for genuine harness compatibility/runtime dependency differences; never delete, overwrite, or take over pre-existing user skills.
+   - Future phases will evaluate unified install/update/uninstall, versioning, third-party skill review, and reusing mature existing skills tooling (`vercel-labs/skills` etc.).
+2. **Future AGC Studio (Long-Term Optional GUI):**
+   - Long-term GUI for central skill install/management, workflow viewing/editing/linking, governance policy management, agent integration/compatibility diagnostics, and version/diff/rollback/Git management.
+   - GUI and CLI MUST share the same governance library and operational logic without creating a second SSOT, and the GUI does **not** need to run for agents to use AGC (`0` GUI built now).
+3. **Lightweight Governance State Persistence:**
+   - Do **not** build an independent Memory System, database, AI-memory dependency, or distributed CAS; clearly separate: **(a)** static governance resources, **(b)** AGC-generated resolved governance output, and **(c)** dynamic task execution state.
+   - Future PoC evaluation: optional on-demand CLI persistence of resolved outputs for persistent/multi-step tasks (trivial tasks stay output-only with zero extra files); important/long-running tasks reuse existing `Project State` / `Work Package` for governance refs while dynamic stage/user authorization/review state stay owned by existing responsible owners.
+   - Isolate records per project and per task (no single global `current-task` file); on session resume or compaction, reload, verify against current reality, and restore applicable governance (explicitly remembering that reading a persisted record != verifying its authority, and verifying native compaction/lifecycle hooks only in future authorized experiments without assuming uniform cross-harness recovery).
