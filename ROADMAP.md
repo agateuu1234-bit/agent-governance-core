@@ -32,10 +32,10 @@
 - Implemented in `agc_core/skills_manager.py` + `agc skill <list|search|inspect|install|adopt|update|rollback|uninstall|verify>` with `<library>/skills-lock.json` (`agc-skills-lock/v1`), full-package `vercel-labs/skills` v2 `computedHash`, tri-state ownership (`managed` / `unmanaged_library` / `external`), license & fail-closed static security gates, atomic staging, symmetric `10`-revision rollback, and `agc load` full-package drift detection.
 - **Core invariant:** *One centrally managed Skill, available on demand to compatible Agents* — never duplicating an `Agent x Skill` physical copy matrix and never hijacking pre-existing external or unmanaged skills.
 
-### Track C — `AGC Studio` (Future Optional GUI — Not Built in v0.1)
-- Optional graphical management UI sharing the **exact same central library and core operations** as `agc_core` (zero second source of truth).
-- Manage central skills, inspect/edit/associate workflows, manage policies/roles, run harness compatibility diagnostics, and inspect Git diffs/rollbacks.
-- **Core invariant:** Agents use AGC passively via CLI without requiring `AGC Studio` to stay running.
+### Track C — `AGC Studio` (Future Optional GUI — Not Built in v0.1 / Track B)
+- Optional graphical management UI sharing the **exact same central library, `catalog.json`, `skills-lock.json`, and core `agc_core` logic** (`resolver` + `skills_manager`, zero second source of truth).
+- Planned capabilities: central skills browsing/install/update/rollback, workflow inspection/editing/association, governance policy management, agent integration & compatibility diagnostics, and version/diff/rollback/Git management.
+- **Core invariant:** Agents continue to use AGC passively via CLI without requiring `AGC Studio` to stay running.
 
 ### Track D — `Future Integration` (Deferred Pending Empirical Need)
 - Additional harnesses (`Claude Code`, `OpenCode`, `Kimi Code`) once empirically verified.

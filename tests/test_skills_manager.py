@@ -2,6 +2,7 @@
 """TDD unit and integration tests for Track B Central Skills Lifecycle Management."""
 from __future__ import annotations
 
+import fcntl
 import io
 import json
 import os
@@ -12,11 +13,12 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
-from agc_core import cli, resolver  # noqa: E402
+from agc_core import cli, resolver, skills_manager  # noqa: E402
 
 
 def _run_cli(args: list[str]) -> tuple[int, dict, str]:
@@ -408,6 +410,205 @@ class SkillsManagerTests(unittest.TestCase):
         self.assertEqual(owners["ext-tool"], "external")
         staging_dirs = list((self.lib / ".agc-staging").glob("*")) if (self.lib / ".agc-staging").exists() else []
         self.assertEqual(staging_dirs, [])
+
+    def test_managed_integrity_enforcement_resolve_load_discover_rollback(self) -> None:
+        repo = self.tmp / "promo_repo"
+        _init_git_skill_repo(repo, "promo-copy", "1.0.0", MIT_TEXT, "v1 guide\n")
+        c1, o1, _ = _run_cli(self._base_args() + ["skill", "install", "--source", str(repo), "--skill", "promo-copy"])
+        self.assertEqual(c1, 0, o1)
+
+        (repo / "skills" / "promo-copy" / "SKILL.md").write_text(
+            "---\nname: promo-copy\ndescription: Reusable promo-copy skill.\nmetadata:\n  version: 1.1.0\n---\n\n# promo-copy\n",
+            encoding="utf-8",
+        )
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-m", "v1.1", "-q")
+        c2, o2, _ = _run_cli(self._base_args() + ["skill", "update", "promo-copy"])
+        self.assertEqual(c2, 0, o2)
+
+        state_file = self.state_dir / "promo.json"
+        c_res_ok, o_res_ok, _ = _run_cli(
+            self._base_args()
+            + [
+                "resolve",
+                "--task-json",
+                json.dumps({"task_id": "promo", "work_class": "non-development", "domains": ["marketing"], "selected_skills": ["promo-copy"]}),
+                "--save",
+                str(state_file),
+            ]
+        )
+        self.assertEqual(c_res_ok, 0, o_res_ok)
+
+        # Tamper non-SKILL.md resource file -> resolve blocks, unrelated task passes, load drifts, discover/verify/rollback stay unblocked
+        guide = self.lib / "skills" / "promo-copy" / "references" / "guide.md"
+        orig_guide = guide.read_text(encoding="utf-8")
+        guide.write_text("tampered guide\n", encoding="utf-8")
+
+        c_disc, o_disc, _ = _run_cli(self._base_args() + ["discover", "--query", "promo-copy"])
+        self.assertEqual(c_disc, 0)
+        self.assertFalse(next(s for s in o_disc["skills"] if s["name"] == "promo-copy")["integrity_ok"])
+
+        c_blk, o_blk, _ = _run_cli(
+            self._base_args()
+            + ["resolve", "--task-json", json.dumps({"task_id": "promo2", "work_class": "non-development", "domains": ["marketing"], "selected_skills": ["promo-copy"]})]
+        )
+        self.assertEqual(c_blk, 1)
+        self.assertEqual(o_blk["reason"], "MANAGED_SKILL_DRIFTED")
+
+        c_unrel, _, _ = _run_cli(
+            self._base_args() + ["resolve", "--task-json", json.dumps({"task_id": "other", "work_class": "non-development", "domains": ["marketing"]})]
+        )
+        self.assertEqual(c_unrel, 0)
+
+        c_ld, o_ld, _ = _run_cli(self._base_args() + ["load", "--state", str(state_file), "--task-id", "promo"])
+        self.assertEqual(c_ld, 3)
+        self.assertEqual(o_ld["status"], "DRIFTED")
+        self.assertFalse(o_ld["integrity_ok"])
+
+        # Restore guide, tamper SKILL.md -> still blocked on resolve
+        guide.write_text(orig_guide, encoding="utf-8")
+        sk_md = self.lib / "skills" / "promo-copy" / "SKILL.md"
+        sk_md.write_text(sk_md.read_text(encoding="utf-8") + "\n# tampered\n", encoding="utf-8")
+        c_blk2, o_blk2, _ = _run_cli(
+            self._base_args()
+            + ["resolve", "--task-json", json.dumps({"task_id": "promo3", "work_class": "non-development", "domains": ["marketing"], "selected_skills": ["promo-copy"]})]
+        )
+        self.assertEqual(c_blk2, 1)
+        self.assertEqual(o_blk2["reason"], "MANAGED_SKILL_DRIFTED")
+
+        # Verify + rollback remain usable without deadlocking, and rollback restores resolve to exit 0
+        c_ver, _, _ = _run_cli(self._base_args() + ["skill", "verify", "promo-copy"])
+        self.assertEqual(c_ver, 3)
+        c_rb, o_rb, _ = _run_cli(self._base_args() + ["skill", "rollback", "promo-copy"])
+        self.assertEqual(c_rb, 0, o_rb)
+        c_res_after, _, _ = _run_cli(
+            self._base_args()
+            + ["resolve", "--task-json", json.dumps({"task_id": "promo4", "work_class": "non-development", "domains": ["marketing"], "selected_skills": ["promo-copy"]})]
+        )
+        self.assertEqual(c_res_after, 0)
+
+    def test_rollback_quarantines_unverified_and_restores_full_metadata(self) -> None:
+        repo = self.tmp / "brand_repo"
+        c1_sha = _init_git_skill_repo(repo, "brand-tone", "1.0.0", MIT_TEXT, "v1\n", script_body="#!/bin/sh\necho ok\n")
+        (repo / "skills" / "brand-tone" / "SKILL.md").write_text(
+            "---\nname: brand-tone\ndescription: Brand tone.\ncompatible_harnesses:\n  - agy\nmetadata:\n  version: 1.0.0\n---\n\n# brand-tone\n",
+            encoding="utf-8",
+        )
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-m", "v1 exact", "-q")
+        c1_sha = _git(repo, "rev-parse", "HEAD")
+
+        ci, oi, _ = _run_cli(self._base_args() + ["skill", "install", "--source", str(repo), "--skill", "brand-tone"])
+        self.assertEqual(ci, 0, oi)
+        v1_pkg = oi["skill"]["package_sha256"]
+
+        # Update to v2 with no script and different harness list
+        (repo / "skills" / "brand-tone" / "scripts" / "helper.sh").unlink()
+        (repo / "skills" / "brand-tone" / "SKILL.md").write_text(
+            "---\nname: brand-tone\ndescription: Brand tone.\ncompatible_harnesses:\n  - omp\nmetadata:\n  version: 2.0.0\n---\n\n# brand-tone v2\n",
+            encoding="utf-8",
+        )
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-m", "v2", "-q")
+        cu, ou, _ = _run_cli(self._base_args() + ["skill", "update", "brand-tone"])
+        self.assertEqual(cu, 0, ou)
+        self.assertFalse(ou["skill"]["has_scripts"])
+
+        # Tamper active v2 copy on disk before rollback
+        (self.lib / "skills" / "brand-tone" / "references" / "guide.md").write_text("unverified-tamper\n", encoding="utf-8")
+        crb, orb, _ = _run_cli(self._base_args() + ["skill", "rollback", "brand-tone"])
+        self.assertEqual(crb, 0, orb)
+
+        q_path = orb.get("quarantined_unverified_path")
+        self.assertTrue(q_path and Path(q_path).is_dir())
+        self.assertEqual((Path(q_path) / "references" / "guide.md").read_text(encoding="utf-8"), "unverified-tamper\n")
+        # Unverified tampered snapshot must NEVER be added to previous_revisions
+        self.assertEqual(len(orb["skill"]["previous_revisions"]), 1)
+        # Full v1 metadata restored cleanly
+        restored = orb["skill"]
+        self.assertEqual(restored["version"], "1.0.0")
+        self.assertEqual(restored["commit"], c1_sha)
+        self.assertEqual(restored["package_sha256"], v1_pkg)
+        self.assertTrue(restored["has_scripts"])
+        self.assertEqual(restored["script_files"], ["scripts/helper.sh"])
+        self.assertEqual(restored["compatible_harnesses"], ["agy"])
+
+    def test_uninstall_transitive_workflow_protection_and_atomic_io_failure(self) -> None:
+        dep_repo = self.tmp / "dep_repo"
+        _init_git_skill_repo(dep_repo, "dep-helper", "1.0.0", MIT_TEXT, "dep\n")
+        c1, o1, _ = _run_cli(self._base_args() + ["skill", "install", "--source", str(dep_repo), "--skill", "dep-helper"])
+        self.assertEqual(c1, 0, o1)
+
+        # Register unmanaged skill workflow-leaf requiring dep-helper, and bind workflow-leaf to development-workflow
+        leaf = self.lib / "skills" / "workflow-leaf"
+        leaf.mkdir(parents=True)
+        (leaf / "SKILL.md").write_text("---\nname: workflow-leaf\ndescription: Leaf.\nrequires:\n  - dep-helper\n---\n# Leaf\n", encoding="utf-8")
+        cat_path = self.lib / "catalog.json"
+        cat_data = json.loads(cat_path.read_text(encoding="utf-8"))
+        for wf_entry in cat_data["workflows"]:
+            if wf_entry["name"] == "development-workflow":
+                wf_entry["required_skills"].append("workflow-leaf")
+        cat_path.write_text(json.dumps(cat_data, indent=2) + "\n", encoding="utf-8")
+
+        cu, ou, _ = _run_cli(self._base_args() + ["skill", "uninstall", "dep-helper"])
+        self.assertEqual(cu, 1)
+        self.assertEqual(ou["reason"], "REQUIRED_BY_WORKFLOW")
+
+        # Standalone skill uninstall preserves active dir & lockfile if _save_lockfile fails
+        tmp_repo = self.tmp / "tmp_repo"
+        _init_git_skill_repo(tmp_repo, "temp-tool", "1.0.0", MIT_TEXT, "tmp\n")
+        ci, _, _ = _run_cli(self._base_args() + ["skill", "install", "--source", str(tmp_repo), "--skill", "temp-tool"])
+        self.assertEqual(ci, 0)
+        with mock.patch("agc_core.skills_manager._save_lockfile", side_effect=resolver.AgcBlockedError("STATE_IO_ERROR", detail="disk full")):
+            with self.assertRaises(resolver.AgcBlockedError) as ctx:
+                skills_manager.uninstall_skill(self.lib, {"library": self.lib, "ext": self.ext}, "temp-tool")
+            self.assertEqual(ctx.exception.reason, "STATE_IO_ERROR")
+        self.assertTrue((self.lib / "skills" / "temp-tool" / "SKILL.md").is_file())
+        self.assertIn("temp-tool", resolver.load_lockfile(self.lib))
+
+    def test_library_write_lock_busy_and_concurrent_installs(self) -> None:
+        lock_file = self.lib / ".agc-lock"
+        fd = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # Separate subprocess cannot acquire flock held by parent -> LIBRARY_LOCK_BUSY
+            probe_code = (
+                "from pathlib import Path\n"
+                "from agc_core.skills_manager import _library_write_lock\n"
+                "from agc_core.resolver import AgcBlockedError\n"
+                f"try:\n    with _library_write_lock(Path({repr(str(self.lib))}), timeout_s=0.1):\n        pass\n"
+                "except AgcBlockedError as e:\n    print(e.reason)\n"
+            )
+            env = dict(os.environ, PYTHONPATH=str(REPO_ROOT))
+            res = subprocess.run([sys.executable, "-c", probe_code], capture_output=True, text=True, env=env, check=True)
+            self.assertEqual(res.stdout.strip(), "LIBRARY_LOCK_BUSY")
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+        # Concurrent 2-process installs preserve BOTH skills in skills-lock.json
+        repo_a = self.tmp / "repo_a"
+        repo_b = self.tmp / "repo_b"
+        _init_git_skill_repo(repo_a, "skill-a", "1.0.0", MIT_TEXT, "a\n")
+        _init_git_skill_repo(repo_b, "skill-b", "1.0.0", MIT_TEXT, "b\n")
+        env = dict(os.environ, PYTHONPATH=str(REPO_ROOT))
+        p_a = subprocess.Popen(
+            [sys.executable, "-P", "-m", "agc_core", "--library", str(self.lib), "--source-root", f"ext={self.ext}", "skill", "install", "--source", str(repo_a), "--skill", "skill-a"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+        )
+        p_b = subprocess.Popen(
+            [sys.executable, "-P", "-m", "agc_core", "--library", str(self.lib), "--source-root", f"ext={self.ext}", "skill", "install", "--source", str(repo_b), "--skill", "skill-b"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+        )
+        out_a, err_a = p_a.communicate(timeout=15)
+        out_b, err_b = p_b.communicate(timeout=15)
+        self.assertEqual(p_a.returncode, 0, out_a + err_a)
+        self.assertEqual(p_b.returncode, 0, out_b + err_b)
+        lock = resolver.load_lockfile(self.lib)
+        self.assertIn("skill-a", lock)
+        self.assertIn("skill-b", lock)
+        leaked = [p.name for p in (self.lib / "skills").iterdir() if p.name.startswith(".")]
+        self.assertEqual(leaked, [])
 
 
 if __name__ == "__main__":

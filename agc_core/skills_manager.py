@@ -1,13 +1,17 @@
 """Central Skills Lifecycle Management for AGC Core (Track B)."""
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
+import fcntl
 import json
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
+import time
 from typing import Any
 import uuid
 
@@ -83,6 +87,44 @@ def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
 
 def _save_lockfile(lib_dir: Path, skills: dict[str, dict[str, Any]]) -> None:
     _write_json_atomic(lib_dir / "skills-lock.json", {"schema": LOCKFILE_SCHEMA, "skills": skills})
+
+
+@contextmanager
+def _library_write_lock(lib_dir: Path, timeout_s: float = 5.0) -> Iterator[None]:
+    """Acquire an exclusive POSIX lock on <library>/.agc-lock to prevent concurrent lockfile races."""
+    lib_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = lib_dir / ".agc-lock"
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    deadline = time.monotonic() + timeout_s
+    try:
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError as exc:
+                if time.monotonic() >= deadline:
+                    raise AgcBlockedError(
+                        "LIBRARY_LOCK_BUSY",
+                        lock_file=str(lock_path),
+                        timeout_seconds=timeout_s,
+                    ) from exc
+                time.sleep(0.05)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(fd)
+
+
+def _rmtree_collect_warnings(path: Path, warnings: list[str]) -> None:
+    if not path.exists():
+        return
+    try:
+        shutil.rmtree(path)
+    except OSError as exc:
+        warnings.append(f"{path}: {exc}")
 
 
 def _skill_version(fm: dict[str, Any]) -> str:
@@ -403,11 +445,20 @@ def _snapshot_dir_to_backup(lib_dir: Path, name: str, entry: dict[str, Any], ver
         "rev_id": rev_id,
         "commit": entry.get("commit"),
         "version": entry.get("version"),
-        "package_sha256": active_hash,
-        "skill_md_sha256": sha256_file(bak_dir / "SKILL.md"),
+        "source_type": entry.get("source_type"),
+        "source": entry.get("source"),
+        "subpath": entry.get("subpath"),
+        "ref": entry.get("ref"),
         "license": entry.get("license"),
         "license_source": entry.get("license_source", "none"),
         "allow_unlicensed": bool(entry.get("allow_unlicensed", False)),
+        "package_sha256": active_hash,
+        "skill_md_sha256": sha256_file(bak_dir / "SKILL.md"),
+        "file_count": entry.get("file_count"),
+        "has_scripts": bool(entry.get("has_scripts", False)),
+        "script_files": list(entry.get("script_files", [])),
+        "requires": list(entry.get("requires", [])),
+        "compatible_harnesses": list(entry.get("compatible_harnesses", [])),
         "backup_rel_path": f".agc-backups/{name}/{rev_id}",
         "backed_up_utc": _now_iso(),
     }
@@ -425,17 +476,24 @@ def _plan_pruned_backups(lib_dir: Path, name: str, revs: list[dict[str, Any]]) -
     return revs, prune_paths
 
 
-def _promote_dir_atomically(staging_src: Path, target_dir: Path) -> Path | None:
+def _promote_dir_atomically(staging_src: Path, target_dir: Path, stage_parent: Path | None = None) -> Path | None:
     target_dir.parent.mkdir(parents=True, exist_ok=True)
+    work_root = stage_parent if stage_parent is not None else target_dir.parent
+    work_root.mkdir(parents=True, exist_ok=True)
     undo_dir: Path | None = None
-    if target_dir.exists():
-        undo_dir = target_dir.parent / f".undo-{target_dir.name}-{uuid.uuid4().hex[:6]}"
-        os.replace(target_dir, undo_dir)
-    stage_copy = target_dir.parent / f".stage-{target_dir.name}-{uuid.uuid4().hex[:6]}"
+    stage_copy = work_root / f".stage-{target_dir.name}-{uuid.uuid4().hex[:6]}"
     try:
         shutil.copytree(staging_src, stage_copy, symlinks=False)
+        if target_dir.exists():
+            undo_dir = work_root / f".undo-{target_dir.name}-{uuid.uuid4().hex[:6]}"
+            os.replace(target_dir, undo_dir)
         os.replace(stage_copy, target_dir)
         return undo_dir
+    except OSError as exc:
+        shutil.rmtree(stage_copy, ignore_errors=True)
+        if undo_dir and undo_dir.exists() and not target_dir.exists():
+            os.replace(undo_dir, target_dir)
+        raise AgcBlockedError("STATE_IO_ERROR", detail=str(exc)) from exc
     except Exception:
         shutil.rmtree(stage_copy, ignore_errors=True)
         if undo_dir and undo_dir.exists() and not target_dir.exists():
@@ -558,50 +616,57 @@ def install_skill(
     allow_unlicensed: bool = False,
 ) -> dict[str, Any]:
     """Install one third-party skill atomically into <library>/skills/<name>/ and record in skills-lock.json."""
-    lock = load_lockfile(lib_dir)
-    stage_root = lib_dir / ".agc-staging" / f"install-{uuid.uuid4().hex}"
-    stage_root.mkdir(parents=True, exist_ok=True)
-    undo_dir: Path | None = None
-    target_dir: Path | None = None
-    try:
-        norm_src, src_type, commit = _fetch_source_to_dir(source, stage_root / "repo", ref)
-        repo_dir = stage_root / "repo"
-        sk_dir, rel, _ = _select_skill_from_tree(repo_dir, skill, subpath)
-        meta = _validate_candidate_package(sk_dir, repo_dir, allow_unlicensed, lock, roots, lib_dir, allow_overwrite=False)
-        target_dir = lib_dir / "skills" / meta["name"]
-        undo_dir = _promote_dir_atomically(sk_dir, target_dir)
-        entry = _build_lock_entry(meta, src_type, norm_src, rel, ref, commit, allow_unlicensed, _now_iso(), [])
-        lock[meta["name"]] = entry
-        _save_lockfile(lib_dir, lock)
+    with _library_write_lock(lib_dir):
+        lock = load_lockfile(lib_dir)
+        stage_root = lib_dir / ".agc-staging" / f"install-{uuid.uuid4().hex}"
+        stage_root.mkdir(parents=True, exist_ok=True)
+        undo_dir: Path | None = None
+        target_dir: Path | None = None
+        try:
+            norm_src, src_type, commit = _fetch_source_to_dir(source, stage_root / "repo", ref)
+            repo_dir = stage_root / "repo"
+            sk_dir, rel, _ = _select_skill_from_tree(repo_dir, skill, subpath)
+            meta = _validate_candidate_package(sk_dir, repo_dir, allow_unlicensed, lock, roots, lib_dir, allow_overwrite=False)
+            target_dir = lib_dir / "skills" / meta["name"]
+            undo_dir = _promote_dir_atomically(sk_dir, target_dir, stage_parent=lib_dir / ".agc-staging")
+            entry = _build_lock_entry(meta, src_type, norm_src, rel, ref, commit, allow_unlicensed, _now_iso(), [])
+            lock[meta["name"]] = entry
+            _save_lockfile(lib_dir, lock)
+        except Exception:
+            if target_dir is not None:
+                shutil.rmtree(target_dir, ignore_errors=True)
+                if undo_dir and undo_dir.exists():
+                    os.replace(undo_dir, target_dir)
+            raise
+        finally:
+            shutil.rmtree(stage_root, ignore_errors=True)
+
+        cleanup_warnings: list[str] = []
         if undo_dir:
-            shutil.rmtree(undo_dir, ignore_errors=True)
-        return {"status": "INSTALLED", "is_authorization_or_pass": False, "skill": entry}
-    except Exception:
-        if target_dir is not None:
-            shutil.rmtree(target_dir, ignore_errors=True)
-            if undo_dir and undo_dir.exists():
-                os.replace(undo_dir, target_dir)
-        raise
-    finally:
-        shutil.rmtree(stage_root, ignore_errors=True)
+            _rmtree_collect_warnings(undo_dir, cleanup_warnings)
+        out: dict[str, Any] = {"status": "INSTALLED", "is_authorization_or_pass": False, "skill": entry}
+        if cleanup_warnings:
+            out["cleanup_warnings"] = cleanup_warnings
+        return out
 
 
 def adopt_skill(
     lib_dir: Path, roots: dict[str, Path], skill: str, allow_unlicensed: bool = False
 ) -> dict[str, Any]:
     """Adopt an existing unmanaged_library skill under <library>/skills/<name>/ into skills-lock.json."""
-    lock = load_lockfile(lib_dir)
-    name = _validate_skill_name(skill)
-    if name in lock:
-        raise AgcBlockedError("ALREADY_MANAGED_SKILL", skill=name)
-    sk_dir = resolve_safe_path(lib_dir / "skills", name)
-    if not (sk_dir / "SKILL.md").is_file():
-        raise AgcBlockedError("SKILL_NOT_FOUND", skill=name)
-    meta = _validate_candidate_package(sk_dir, lib_dir / "skills", allow_unlicensed, lock, roots, lib_dir, allow_overwrite=True)
-    entry = _build_lock_entry(meta, "adopted", str(sk_dir), ".", None, None, allow_unlicensed, _now_iso(), [])
-    lock[name] = entry
-    _save_lockfile(lib_dir, lock)
-    return {"status": "ADOPTED", "is_authorization_or_pass": False, "skill": entry}
+    with _library_write_lock(lib_dir):
+        lock = load_lockfile(lib_dir)
+        name = _validate_skill_name(skill)
+        if name in lock:
+            raise AgcBlockedError("ALREADY_MANAGED_SKILL", skill=name)
+        sk_dir = resolve_safe_path(lib_dir / "skills", name)
+        if not (sk_dir / "SKILL.md").is_file():
+            raise AgcBlockedError("SKILL_NOT_FOUND", skill=name)
+        meta = _validate_candidate_package(sk_dir, lib_dir / "skills", allow_unlicensed, lock, roots, lib_dir, allow_overwrite=True)
+        entry = _build_lock_entry(meta, "adopted", str(sk_dir), ".", None, None, allow_unlicensed, _now_iso(), [])
+        lock[name] = entry
+        _save_lockfile(lib_dir, lock)
+        return {"status": "ADOPTED", "is_authorization_or_pass": False, "skill": entry}
 
 
 def _raise_unmanaged_or_external(lib_dir: Path, roots: dict[str, Path], name: str, missing_reason: str) -> None:
@@ -616,6 +681,26 @@ def _raise_unmanaged_or_external(lib_dir: Path, roots: dict[str, Path], name: st
     raise AgcBlockedError(missing_reason, skill=name)
 
 
+def _workflow_required_dependents(
+    workflows: dict[str, dict[str, Any]], skills: dict[str, dict[str, Any]], target_name: str
+) -> list[str]:
+    dependents: list[str] = []
+    for wf_id, wf in workflows.items():
+        stack = list(wf.get("required_skills", []))
+        seen: set[str] = set()
+        while stack:
+            cur_name = stack.pop()
+            if cur_name in seen:
+                continue
+            seen.add(cur_name)
+            if cur_name == target_name:
+                dependents.append(wf_id)
+                break
+            if cur_name in skills:
+                stack.extend(skills[cur_name].get("requires", []))
+    return sorted(dependents)
+
+
 def update_skill(
     lib_dir: Path,
     roots: dict[str, Path],
@@ -625,126 +710,220 @@ def update_skill(
     allow_unlicensed: bool | None = None,
 ) -> dict[str, Any]:
     """Update a managed skill atomically, saving a rollback snapshot."""
-    lock = load_lockfile(lib_dir)
-    name = _validate_skill_name(skill)
-    if name not in lock:
-        _raise_unmanaged_or_external(lib_dir, roots, name, "NOT_MANAGED_SKILL")
-    cur = lock[name]
-    src_to_fetch = source_override or cur["source"]
-    if cur.get("source_type") == "adopted" and not source_override:
-        raise AgcBlockedError("ADOPTED_SKILL_NO_UPSTREAM", skill=name)
+    with _library_write_lock(lib_dir):
+        lock = load_lockfile(lib_dir)
+        name = _validate_skill_name(skill)
+        if name not in lock:
+            _raise_unmanaged_or_external(lib_dir, roots, name, "NOT_MANAGED_SKILL")
+        cur = lock[name]
+        src_to_fetch = source_override or cur["source"]
+        if cur.get("source_type") == "adopted" and not source_override:
+            raise AgcBlockedError("ADOPTED_SKILL_NO_UPSTREAM", skill=name)
 
-    use_ref = ref if ref is not None else cur.get("ref")
-    use_unlic = bool(cur.get("allow_unlicensed", False)) if allow_unlicensed is None else allow_unlicensed
-    stage_root = lib_dir / ".agc-staging" / f"update-{uuid.uuid4().hex}"
-    stage_root.mkdir(parents=True, exist_ok=True)
-    undo_dir: Path | None = None
-    target_dir = lib_dir / "skills" / name
-    try:
-        norm_src, src_type, commit = _fetch_source_to_dir(src_to_fetch, stage_root / "repo", use_ref)
-        repo_dir = stage_root / "repo"
-        sk_dir, rel, _ = _select_skill_from_tree(repo_dir, name, None if source_override else cur.get("subpath"))
-        meta = _validate_candidate_package(sk_dir, repo_dir, use_unlic, lock, roots, lib_dir, allow_overwrite=True)
-        snap = _snapshot_dir_to_backup(lib_dir, name, cur, verify_expected=True)
-        revs, prune_paths = _plan_pruned_backups(lib_dir, name, list(cur.get("previous_revisions", [])) + [snap])
-        undo_dir = _promote_dir_atomically(sk_dir, target_dir)
-        updated = _build_lock_entry(
-            meta, src_type, norm_src, rel, use_ref, commit, use_unlic, cur.get("installed_utc") or _now_iso(), revs
-        )
-        lock[name] = updated
-        _save_lockfile(lib_dir, lock)
+        use_ref = ref if ref is not None else cur.get("ref")
+        use_unlic = bool(cur.get("allow_unlicensed", False)) if allow_unlicensed is None else allow_unlicensed
+        stage_root = lib_dir / ".agc-staging" / f"update-{uuid.uuid4().hex}"
+        stage_root.mkdir(parents=True, exist_ok=True)
+        undo_dir: Path | None = None
+        target_dir = lib_dir / "skills" / name
+        try:
+            norm_src, src_type, commit = _fetch_source_to_dir(src_to_fetch, stage_root / "repo", use_ref)
+            repo_dir = stage_root / "repo"
+            sk_dir, rel, _ = _select_skill_from_tree(repo_dir, name, None if source_override else cur.get("subpath"))
+            meta = _validate_candidate_package(sk_dir, repo_dir, use_unlic, lock, roots, lib_dir, allow_overwrite=True)
+            snap = _snapshot_dir_to_backup(lib_dir, name, cur, verify_expected=True)
+            revs, prune_paths = _plan_pruned_backups(lib_dir, name, list(cur.get("previous_revisions", [])) + [snap])
+            undo_dir = _promote_dir_atomically(sk_dir, target_dir, stage_parent=lib_dir / ".agc-staging")
+            updated = _build_lock_entry(
+                meta, src_type, norm_src, rel, use_ref, commit, use_unlic, cur.get("installed_utc") or _now_iso(), revs
+            )
+            lock[name] = updated
+            _save_lockfile(lib_dir, lock)
+        except Exception:
+            if undo_dir and undo_dir.exists():
+                shutil.rmtree(target_dir, ignore_errors=True)
+                os.replace(undo_dir, target_dir)
+            raise
+        finally:
+            shutil.rmtree(stage_root, ignore_errors=True)
+
+        cleanup_warnings: list[str] = []
         for old_dir in prune_paths:
-            shutil.rmtree(old_dir, ignore_errors=True)
+            _rmtree_collect_warnings(old_dir, cleanup_warnings)
         if undo_dir:
-            shutil.rmtree(undo_dir, ignore_errors=True)
-        return {"status": "UPDATED", "is_authorization_or_pass": False, "skill": updated}
-    except Exception:
-        if undo_dir and undo_dir.exists():
-            shutil.rmtree(target_dir, ignore_errors=True)
-            os.replace(undo_dir, target_dir)
-        raise
-    finally:
-        shutil.rmtree(stage_root, ignore_errors=True)
+            _rmtree_collect_warnings(undo_dir, cleanup_warnings)
+        out: dict[str, Any] = {"status": "UPDATED", "is_authorization_or_pass": False, "skill": updated}
+        if cleanup_warnings:
+            out["cleanup_warnings"] = cleanup_warnings
+        return out
 
 
-def rollback_skill(lib_dir: Path, roots: dict[str, Path], skill: str, rev_id: str | None = None) -> dict[str, Any]:
-    """Roll back a managed skill to a saved snapshot while preserving pre-rollback state for roll-forward."""
-    lock = load_lockfile(lib_dir)
-    name = _validate_skill_name(skill)
-    if name not in lock:
-        _raise_unmanaged_or_external(lib_dir, roots, name, "NOT_MANAGED_SKILL")
-    cur = lock[name]
-    revs = list(cur.get("previous_revisions", []))
-    if not revs:
-        raise AgcBlockedError("NO_ROLLBACK_REVISION", skill=name)
-
-    target_rev = revs[-1] if rev_id is None else next((r for r in revs if r["rev_id"] == rev_id), None)
-    if target_rev is None:
-        raise AgcBlockedError("ROLLBACK_REVISION_NOT_FOUND", skill=name, rev=rev_id)
+def _load_verified_backup(
+    lib_dir: Path, name: str, target_rev: dict[str, Any]
+) -> tuple[Path, str, int, str, list[str], dict[str, Any]]:
     bak_src = resolve_safe_path(lib_dir / ".agc-backups" / name, target_rev["rev_id"])
     if not (bak_src / "SKILL.md").is_file():
         raise AgcBlockedError("MISSING_BACKUP_SNAPSHOT", skill=name, rev_id=target_rev["rev_id"])
-
     bak_hash, bak_count = compute_package_hash(bak_src, limit_root=lib_dir / ".agc-backups")
-    if bak_hash != target_rev.get("package_sha256"):
+    bak_md_sha = sha256_file(bak_src / "SKILL.md")
+    exp_bak_md = target_rev.get("skill_md_sha256")
+    if bak_hash != target_rev.get("package_sha256") or (exp_bak_md and bak_md_sha != exp_bak_md):
         raise AgcBlockedError("CORRUPT_BACKUP_SNAPSHOT", skill=name, rev_id=target_rev["rev_id"])
+    bak_findings, bak_scripts = _scan_package_security(bak_src)
+    if bak_findings:
+        raise AgcBlockedError("SECURITY_CHECK_FAILED", skill=name, rev_id=target_rev["rev_id"], findings=bak_findings)
+    return bak_src, bak_hash, bak_count, bak_md_sha, bak_scripts, parse_frontmatter(bak_src / "SKILL.md")
 
-    pre_snap = _snapshot_dir_to_backup(lib_dir, name, cur, verify_expected=False) if (lib_dir / "skills" / name / "SKILL.md").is_file() else None
-    target_dir = lib_dir / "skills" / name
-    undo_dir: Path | None = None
-    try:
-        new_revs, prune_paths = _plan_pruned_backups(lib_dir, name, revs + ([pre_snap] if pre_snap else []))
-        undo_dir = _promote_dir_atomically(bak_src, target_dir)
-        restored = {
-            **cur,
-            "version": target_rev.get("version") or cur.get("version"),
-            "commit": target_rev.get("commit"),
-            "license": target_rev.get("license") or cur.get("license"),
-            "license_source": target_rev.get("license_source") or cur.get("license_source", "none"),
-            "allow_unlicensed": bool(target_rev.get("allow_unlicensed", cur.get("allow_unlicensed", False))),
-            "package_sha256": bak_hash,
-            "skill_md_sha256": sha256_file(target_dir / "SKILL.md"),
-            "file_count": bak_count,
-            "updated_utc": _now_iso(),
-            "previous_revisions": new_revs,
-        }
-        lock[name] = restored
-        _save_lockfile(lib_dir, lock)
+
+def _fm_str_list(fm: dict[str, Any], key: str) -> list[str]:
+    vals = fm.get(key)
+    return [str(x).strip() for x in vals if str(x).strip()] if isinstance(vals, list) else []
+
+
+def rollback_skill(lib_dir: Path, roots: dict[str, Path], skill: str, rev_id: str | None = None) -> dict[str, Any]:
+    """Roll back a managed skill to a verified backup snapshot; quarantine any unverified active state."""
+    with _library_write_lock(lib_dir):
+        lock = load_lockfile(lib_dir)
+        name = _validate_skill_name(skill)
+        if name not in lock:
+            _raise_unmanaged_or_external(lib_dir, roots, name, "NOT_MANAGED_SKILL")
+        cur = lock[name]
+        revs = list(cur.get("previous_revisions", []))
+        if not revs:
+            raise AgcBlockedError("NO_ROLLBACK_REVISION", skill=name)
+
+        target_rev = revs[-1] if rev_id is None else next((r for r in revs if r["rev_id"] == rev_id), None)
+        if target_rev is None:
+            raise AgcBlockedError("ROLLBACK_REVISION_NOT_FOUND", skill=name, rev=rev_id)
+        bak_src, bak_hash, bak_count, bak_md_sha, bak_scripts, bak_fm = _load_verified_backup(lib_dir, name, target_rev)
+
+        target_dir = lib_dir / "skills" / name
+        active_verified = False
+        if (target_dir / "SKILL.md").is_file():
+            cur_pkg, _ = compute_package_hash(target_dir, limit_root=lib_dir / "skills")
+            cur_md = sha256_file(target_dir / "SKILL.md")
+            active_verified = bool(
+                cur_pkg == cur.get("package_sha256")
+                and (not cur.get("skill_md_sha256") or cur_md == cur.get("skill_md_sha256"))
+            )
+
+        pre_snap = _snapshot_dir_to_backup(lib_dir, name, cur, verify_expected=True) if active_verified else None
+        undo_dir: Path | None = None
+        try:
+            new_revs, prune_paths = _plan_pruned_backups(lib_dir, name, revs + ([pre_snap] if pre_snap else []))
+            undo_dir = _promote_dir_atomically(bak_src, target_dir, stage_parent=lib_dir / ".agc-staging")
+            bak_reqs = target_rev["requires"] if "requires" in target_rev else _fm_str_list(bak_fm, "requires")
+            bak_harnesses = target_rev["compatible_harnesses"] if "compatible_harnesses" in target_rev else _fm_str_list(bak_fm, "compatible_harnesses")
+            restored = {
+                **cur,
+                "version": target_rev.get("version") or _skill_version(bak_fm),
+                "source_type": target_rev.get("source_type") or cur.get("source_type"),
+                "source": target_rev.get("source") or cur.get("source"),
+                "subpath": target_rev.get("subpath") if target_rev.get("subpath") is not None else cur.get("subpath"),
+                "ref": target_rev["ref"] if "ref" in target_rev else cur.get("ref"),
+                "commit": target_rev.get("commit"),
+                "license": target_rev.get("license") or cur.get("license"),
+                "license_source": target_rev.get("license_source") or cur.get("license_source", "none"),
+                "allow_unlicensed": bool(target_rev.get("allow_unlicensed", cur.get("allow_unlicensed", False))),
+                "package_sha256": bak_hash,
+                "skill_md_sha256": bak_md_sha,
+                "file_count": bak_count,
+                "has_scripts": bool(bak_scripts),
+                "script_files": bak_scripts,
+                "requires": list(bak_reqs),
+                "compatible_harnesses": list(bak_harnesses),
+                "updated_utc": _now_iso(),
+                "previous_revisions": new_revs,
+            }
+            lock[name] = restored
+            _save_lockfile(lib_dir, lock)
+        except Exception:
+            if pre_snap:
+                shutil.rmtree(lib_dir / ".agc-backups" / name / pre_snap["rev_id"], ignore_errors=True)
+            if undo_dir and undo_dir.exists():
+                shutil.rmtree(target_dir, ignore_errors=True)
+                os.replace(undo_dir, target_dir)
+            raise
+
+        cleanup_warnings: list[str] = []
         for old_dir in prune_paths:
-            shutil.rmtree(old_dir, ignore_errors=True)
-        if undo_dir:
-            shutil.rmtree(undo_dir, ignore_errors=True)
-        return {"status": "ROLLED_BACK", "is_authorization_or_pass": False, "skill": restored, "restored_rev_id": target_rev["rev_id"]}
-    except Exception:
-        if pre_snap:
-            shutil.rmtree(lib_dir / ".agc-backups" / name / pre_snap["rev_id"], ignore_errors=True)
+            _rmtree_collect_warnings(old_dir, cleanup_warnings)
+        quarantined_unverified_path: str | None = None
         if undo_dir and undo_dir.exists():
-            shutil.rmtree(target_dir, ignore_errors=True)
-            os.replace(undo_dir, target_dir)
-        raise
+            if active_verified:
+                _rmtree_collect_warnings(undo_dir, cleanup_warnings)
+            else:
+                q_dir = lib_dir / ".agc-backups" / name / f"unverified-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:6]}"
+                try:
+                    q_dir.parent.mkdir(parents=True, exist_ok=True)
+                    os.replace(undo_dir, q_dir)
+                    quarantined_unverified_path = str(q_dir)
+                except OSError as exc:
+                    cleanup_warnings.append(f"{q_dir}: {exc}")
+        out: dict[str, Any] = {
+            "status": "ROLLED_BACK",
+            "is_authorization_or_pass": False,
+            "skill": restored,
+            "restored_rev_id": target_rev["rev_id"],
+            "quarantined_unverified_path": quarantined_unverified_path,
+        }
+        if cleanup_warnings:
+            out["cleanup_warnings"] = cleanup_warnings
+        return out
 
 
 def uninstall_skill(lib_dir: Path, roots: dict[str, Path], skill: str, keep_backup: bool = False) -> dict[str, Any]:
-    """Uninstall a managed central skill while protecting external, unmanaged, and workflow-required skills."""
-    lock = load_lockfile(lib_dir)
-    name = _validate_skill_name(skill)
-    workflows, _ = load_catalog(lib_dir, roots)
-    if name not in lock:
-        _raise_unmanaged_or_external(lib_dir, roots, name, "UNKNOWN_SKILL")
+    """Uninstall a managed central skill atomically while protecting external, unmanaged, and workflow-required skills."""
+    with _library_write_lock(lib_dir):
+        lock = load_lockfile(lib_dir)
+        name = _validate_skill_name(skill)
+        workflows, skills_cat = load_catalog(lib_dir, roots)
+        if name not in lock:
+            _raise_unmanaged_or_external(lib_dir, roots, name, "UNKNOWN_SKILL")
 
-    dependents = [wf_id for wf_id, wf in workflows.items() if name in wf.get("required_skills", [])]
-    if dependents:
-        raise AgcBlockedError("REQUIRED_BY_WORKFLOW", skill=name, workflows=sorted(dependents))
+        dependents = _workflow_required_dependents(workflows, skills_cat, name)
+        if dependents:
+            raise AgcBlockedError("REQUIRED_BY_WORKFLOW", skill=name, workflows=dependents)
 
-    archived_rev = None
-    if keep_backup and (lib_dir / "skills" / name).is_dir():
-        archived_rev = _snapshot_dir_to_backup(lib_dir, name, lock[name], verify_expected=False)
-    shutil.rmtree(lib_dir / "skills" / name, ignore_errors=True)
-    if not keep_backup:
-        shutil.rmtree(lib_dir / ".agc-backups" / name, ignore_errors=True)
-    lock.pop(name)
-    _save_lockfile(lib_dir, lock)
-    return {"status": "UNINSTALLED", "is_authorization_or_pass": False, "skill": name, "kept_backup_rev": archived_rev["rev_id"] if archived_rev else None}
+        archived_rev = None
+        active_dir = lib_dir / "skills" / name
+        if keep_backup and active_dir.is_dir():
+            archived_rev = _snapshot_dir_to_backup(lib_dir, name, lock[name], verify_expected=False)
+
+        undo_dir: Path | None = None
+        if active_dir.exists():
+            stage_parent = lib_dir / ".agc-staging"
+            stage_parent.mkdir(parents=True, exist_ok=True)
+            undo_dir = stage_parent / f".undo-uninstall-{name}-{uuid.uuid4().hex[:6]}"
+            try:
+                os.replace(active_dir, undo_dir)
+            except OSError as exc:
+                raise AgcBlockedError("UNINSTALL_IO_ERROR", skill=name, detail=str(exc)) from exc
+
+        lock.pop(name)
+        try:
+            _save_lockfile(lib_dir, lock)
+        except Exception:
+            if archived_rev:
+                shutil.rmtree(lib_dir / ".agc-backups" / name / archived_rev["rev_id"], ignore_errors=True)
+            if undo_dir and undo_dir.exists() and not active_dir.exists():
+                os.replace(undo_dir, active_dir)
+            raise
+
+        cleanup_warnings: list[str] = []
+        if undo_dir:
+            _rmtree_collect_warnings(undo_dir, cleanup_warnings)
+        if not keep_backup:
+            _rmtree_collect_warnings(lib_dir / ".agc-backups" / name, cleanup_warnings)
+        out: dict[str, Any] = {
+            "status": "UNINSTALLED",
+            "is_authorization_or_pass": False,
+            "skill": name,
+            "kept_backup_rev": archived_rev["rev_id"] if archived_rev else None,
+        }
+        if cleanup_warnings:
+            out["cleanup_warnings"] = cleanup_warnings
+        return out
 
 
 def verify_skills(lib_dir: Path, roots: dict[str, Path], skill: str | None = None) -> tuple[int, dict[str, Any]]:

@@ -63,6 +63,11 @@ agc --library <lib> skill verify [name]
 4. **License & Authority Gates:**
    - Approved permissive set: `MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `MPL-2.0`.
    - Restrictive licenses (`GPL`, `AGPL`, `LGPL`, `SSPL`, `BUSL`, `Commons Clause`, `Non-Commercial`, `Proprietary`) fail strictly with `RESTRICTED_LICENSE`.
-   - Missing/unknown licenses fail closed with `UNVERIFIED_LICENSE` unless `--allow-unlicensed` is passed and recorded in `skills-lock.json`.
+   - Missing/unknown licenses fail closed with `UNVERIFIED_LICENSE` unless `--allow-unlicensed` is passed and recorded in `skills-lock.json` (never implying legal copyright clearance).
    - Third-party skills declaring governance kinds (`domain-workflow`, `default-workflow`, `integration-skill`, `governance-policy`) fail with `UNAPPROVED_GOVERNANCE_KIND`.
-   - Static security findings (`SECURITY_CHECK_FAILED`) fail strictly with no bypass flag.
+   - Static security findings (`SECURITY_CHECK_FAILED`) fail strictly with no bypass flag (positioned as baseline risk screening, not a complete supply-chain/prompt-injection defense or script execution approval).
+5. **Managed Integrity Enforcement & Safe Recovery:**
+   - `resolve` rejects drifted/tampered managed skills required or selected for the task with `MANAGED_SKILL_DRIFTED` (exit `1`), while unrelated tasks, `discover` (`integrity_ok: false`), `skill verify` (exit `3`), `rollback`, and `uninstall` stay unblocked.
+   - `rollback` validates the target backup's `package_sha256`, `skill_md_sha256`, and static security scan, restores full lockfile metadata (`version`, `commit`, `source`, `subpath`, `ref`, `license`, `has_scripts`, `script_files`, `requires`, `compatible_harnesses`), and moves any unverified/drifted active directory to `.agc-backups/<name>/unverified-<ts>-<uuid>/` (`quarantined_unverified_path`) without promoting it into `previous_revisions`.
+   - `uninstall` blocks both direct and transitive workflow dependencies (`REQUIRED_BY_WORKFLOW`), atomically moves the active skill directory into `.agc-staging/` before `_save_lockfile`, restores on lockfile I/O error, and reports any non-fatal cleanup errors via `cleanup_warnings`.
+   - Mutating lifecycle operations acquire an exclusive POSIX `fcntl.flock` mutex on `<library>/.agc-lock` (`LIBRARY_LOCK_BUSY` on timeout), and `.`-prefixed directories are skipped by skill discovery.

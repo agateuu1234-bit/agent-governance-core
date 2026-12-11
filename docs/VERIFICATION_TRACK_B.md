@@ -13,27 +13,31 @@ Command:
 ```bash
 python3 -m unittest discover -s tests -v
 ```
-Result: **`Ran 12 tests in 3.994s — OK`** (`0` failures, `0` errors):
+Result: **`Ran 16 tests in 5.188s — OK`** (`0` failures, `0` errors):
 - `test_install_preview_rollback` (`1/1` OK) — backward compatibility preserved.
 - `test_resolver` (`7/7` OK) — existing resolution, traversal/symlink bounds, F1/F2/F5/F6 hardening, 8 negative recovery checks, pluggable workflow discovery preserved (`100%` backward compatible).
-- `test_skills_manager` (`4/4` OK):
+- `test_skills_manager` (`8/8` OK):
   1. `test_vercel_v2_computed_hash_vectors_and_crlf_exclusions`: exact match against all 3 published `vercel-labs/skills` v2 `computedHash` vectors (`e3b0c442...` / count `0`, `93c36952...` / count `1`, `b22c4d22...` / count `2` with CRLF→LF + `metadata.json` + `__pycache__` exclusions) and fail-closed `UNSAFE_SYMLINK`.
   2. `test_corrupt_lockfile_fails_closed_across_all_commands`: `CORRUPT_LOCKFILE` (exit `1`) across `discover`, `resolve`, `load`, `skill list`, `skill verify`.
   3. `test_full_lifecycle_inspect_install_discover_resolve_update_drift_rollback_uninstall`: script non-execution sentinel verified across `inspect`/`install`/`update`; full package + nested `metadata.version` preserved; non-`SKILL.md` reference update triggers `agc load` exit `3` (`DRIFTED`); symmetric `--rev` / default `rollback` + `10`-revision oldest rollback restores exit `0` (`LOADED`); `skill verify` exit `0`/`3`/`1`; `uninstall --keep-backup` archives backup without touching external roots.
   4. `test_security_license_ownership_and_atomic_staging_fail_closed`: `UNAPPROVED_GOVERNANCE_KIND` (`domain-workflow` & `integration-skill`), `DUPLICATE_RESOURCE_NAME`, `UNVERIFIED_LICENSE` + `--allow-unlicensed`, `RESTRICTED_LICENSE` (`GPL-3.0` + frontmatter permissive spoof over repo GPL), `SECURITY_CHECK_FAILED` (`curl | bash` + internal-symlink security scan), `UNSAFE_SYMLINK` (out-of-package symlink rejected), path-traversal lockfile key rejected (`CORRUPT_LOCKFILE`), `EXTERNAL_RESOURCE_PROTECTED` / `UNMANAGED_LIBRARY_SKILL` across `update`/`rollback`/`uninstall`, `adopt`, `REQUIRED_BY_WORKFLOW`, clean `.agc-staging/` invariant.
+  5. `test_managed_integrity_enforcement_resolve_load_discover_rollback`: tampered `references/guide.md` and `SKILL.md` block `resolve` for the affected skill (`MANAGED_SKILL_DRIFTED`, exit `1`) while leaving unrelated tasks (exit `0`), `discover` (`integrity_ok: false`), `skill verify` (exit `3`), `load` (exit `3`), and `rollback` unblocked.
+  6. `test_rollback_quarantines_unverified_and_restores_full_metadata`: tampered active directory moves to `.agc-backups/<name>/unverified-<ts>-<uuid>/` (`quarantined_unverified_path`), never enters `previous_revisions`, and restores full v1 metadata (`version`, `commit`, `has_scripts`, `script_files`, `compatible_harnesses`).
+  7. `test_uninstall_transitive_workflow_protection_and_atomic_io_failure`: blocks transitive workflow dependency (`REQUIRED_BY_WORKFLOW`) and rolls back active skill restoration on simulated `_save_lockfile` `STATE_IO_ERROR`.
+  8. `test_library_write_lock_busy_and_concurrent_installs`: verifies POSIX `fcntl.flock` `LIBRARY_LOCK_BUSY` contention and 2-process concurrent `install` preserving both entries with zero hidden staging directories left in `skills/`.
 
 ---
 
 ## 2. Static & Code Quality Checks (`engineering-quality`)
 
-- `python3 -m compileall agc_core tests`: exit `0`.
+- `python3 -m compileall -q agc_core tests`: exit `0`.
 - `git diff --check`: exit `0`.
 - AST size & complexity audit across `agc_core/*.py`:
-  - `agc_core/__init__.py`: `52` non-comment LOC
-  - `agc_core/__main__.py`: `5` non-comment LOC
-  - `agc_core/cli.py`: `120` non-comment LOC (`_build_parser`: 64 lines, 0 branches)
-  - `agc_core/resolver.py`: `723` non-comment LOC (max branch count `12`)
-  - `agc_core/skills_manager.py`: `705` non-comment LOC (max branch count `9` across functions)
+  - `agc_core/__init__.py`: `52` non-comment LOC, max branches=`0`
+  - `agc_core/__main__.py`: `5` non-comment LOC, max branches=`0`
+  - `agc_core/cli.py`: `120` non-comment LOC, max branches=`8`
+  - `agc_core/resolver.py`: `778` non-comment LOC, max branches=`14`
+  - `agc_core/skills_manager.py`: `877` non-comment LOC, max branches=`22`
 
 ---
 

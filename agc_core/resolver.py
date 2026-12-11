@@ -328,11 +328,21 @@ def _build_skill_entry(
     ownership = "managed" if (src == "library" and name in lock_skills) else ("unmanaged_library" if src == "library" else "external")
     limit = roots[src].resolve() if (roots and src in roots and src != "library") else target.parent.resolve()
     pkg_sha, _ = compute_package_hash(target.parent, limit_root=limit)
-    return {
+    md_sha = _sha256(target)
+    integrity_ok = True
+    expected_pkg: str | None = None
+    expected_md: str | None = None
+    if ownership == "managed":
+        lk = lock_skills[name]
+        expected_pkg = lk.get("package_sha256")
+        expected_md = lk.get("skill_md_sha256")
+        integrity_ok = bool(expected_pkg and expected_md and pkg_sha == expected_pkg and md_sha == expected_md)
+    entry: dict[str, Any] = {
         "name": name,
         "version": str(spec.get("version") or meta.get("version") or meta_nested.get("version") or "unpinned").strip(),
         "kind": str(meta.get("kind") or "professional-skill").strip(),
         "ownership": ownership,
+        "integrity_ok": integrity_ok,
         "description": str(spec.get("description") or meta.get("description") or "").strip(),
         "domains": pick("domains"),
         "tags": pick("tags"),
@@ -341,9 +351,13 @@ def _build_skill_entry(
         "source_root": src,
         "rel_path": rel_path,
         "path": str(target),
-        "sha256": _sha256(target),
+        "sha256": md_sha,
         "package_sha256": pkg_sha,
     }
+    if not integrity_ok:
+        entry["expected_package_sha256"] = expected_pkg
+        entry["expected_sha256"] = expected_md
+    return entry
 
 
 def _scan_skill_root(
@@ -366,6 +380,8 @@ def _scan_skill_root(
     except OSError as exc:
         raise AgcBlockedError("IO_ERROR", detail=str(exc)) from exc
     for md in candidates:
+        if md.parent.name.startswith("."):
+            continue
         target = _resolve_safe_path(root_res, (Path(sr["subdir"]) / md.parent.name / "SKILL.md").as_posix())
         meta = _parse_frontmatter(target)
         if meta.get("kind") in WF_KINDS:
@@ -453,6 +469,7 @@ def _skill_meta(item: dict[str, Any], harness: str | None = None) -> dict[str, A
             "name",
             "version",
             "ownership",
+            "integrity_ok",
             "description",
             "domains",
             "tags",
@@ -602,6 +619,7 @@ def _compute_resolution(
     workflows: dict[str, dict[str, Any]],
     skills: dict[str, dict[str, Any]],
     task: dict[str, Any],
+    enforce_managed_integrity: bool = True,
 ) -> dict[str, Any]:
     matched, fallback_used = _match_workflows(workflows, task["work_class"], task["domains"])
     req_roots = [sk for wf in matched.values() for sk in wf["required_skills"]]
@@ -609,6 +627,20 @@ def _compute_resolution(
     sel_all = _expand_skill_deps(task["selected_skills"], skills, "MISSING_SELECTED_SKILL")
     sel_names = sorted(s for s in sel_all if s not in set(req_names))
     _check_harness_compat(req_names + sel_names, skills, task.get("harness"))
+    if enforce_managed_integrity:
+        drifted_managed = [
+            {
+                "name": s,
+                "expected_package_sha256": skills[s].get("expected_package_sha256"),
+                "actual_package_sha256": skills[s].get("package_sha256"),
+                "expected_sha256": skills[s].get("expected_sha256"),
+                "actual_sha256": skills[s].get("sha256"),
+            }
+            for s in req_names + sel_names
+            if skills[s].get("ownership") == "managed" and not skills[s].get("integrity_ok", True)
+        ]
+        if drifted_managed:
+            raise AgcBlockedError("MANAGED_SKILL_DRIFTED", skills=drifted_managed)
 
     opt_names = sorted({sk for wf in matched.values() for sk in wf["optional_skills"]} - set(req_names))
     pro_count = sum(1 for sk in skills.values() if sk["kind"] != "integration-skill")
@@ -814,7 +846,23 @@ def load_state(
         if wf_ref["name"] not in workflows:
             raise AgcBlockedError("UNAPPROVED_WORKFLOW_IN_STATE", name=wf_ref["name"])
 
-    diff = _compare_catalog_state(clean_state, workflows, skills, _compute_resolution(workflows, skills, task))
+    recomputed = _compute_resolution(workflows, skills, task, enforce_managed_integrity=False)
+    seen_drifted = {d.get("name") for d in drifted if isinstance(d, dict)}
+    for sk_key in ("required_skills", "selected_skills"):
+        for sk_ref in recomputed.get(sk_key, []):
+            sk_name = sk_ref["name"]
+            sk_item = skills.get(sk_name)
+            if sk_item and sk_item.get("ownership") == "managed" and not sk_item.get("integrity_ok", True):
+                if sk_name not in seen_drifted:
+                    seen_drifted.add(sk_name)
+                    drifted.append({
+                        "kind": "skill",
+                        "name": sk_name,
+                        "reason": "MANAGED_SKILL_DRIFTED",
+                        "expected_package_sha256": sk_item.get("expected_package_sha256"),
+                        "actual_package_sha256": sk_item.get("package_sha256"),
+                    })
+    diff = _compare_catalog_state(clean_state, workflows, skills, recomputed)
     stale = bool(drifted or any(diff.values()))
     return (3 if stale else 0), {
         "status": "DRIFTED" if stale else "LOADED",
