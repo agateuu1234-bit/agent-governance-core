@@ -25,7 +25,7 @@
 1. **Active Governance Framework (`agateuu1234-bit/antigravity-review-routing`):**
    - Inspect effective `GEMINI.md`, `workflow-routing`, `review-routing`, `review-models.yaml`, `engineering-quality`, `resource-routing`, `agents/ro-reviewer.md`, Superpowers integration, persistent project state, work packages, session recovery, GitHub PR governance, and local symlink deployment.
    - Treat as a primary real-world test subject and reference baseline; do **not** modify or refactor the live production system.
-2. **Prior Governance Studio Research (`agateuu1234-bit/agent-governance-studio-research`, Private, branch `archive/research-artifacts`, commit `f6703c606f9c4afcaa11fa8dc72f788be5835313`):**
+2. **Prior Governance Studio Research (`[REDACTED-PRIVATE-RESEARCH-ARCHIVE]`):**
    - Read D01–D07, test logs, diffs, screenshots, sanitized fixtures, `PROJECT_STATUS.md`, and `DECISION_LOG.md`.
    - Reuse verified conclusions without mechanically duplicating completed experiments.
    - Generate sanitized, original technical summaries with provenance; **never** copy private repository contents verbatim into this public repository.
@@ -64,6 +64,25 @@
   10. MVP Scope & Acceptance Criteria
   11. Reproducible Experimental Scripts & Fixtures
   12. Independent Review Results
+
+### 5.1 Mandatory Independent Adversarial Review Challenges (§15)
+
+All Phase 3 architecture proposals and subsequent milestones MUST be adversarially audited against these 14 governance challenges under `review-routing` (respecting model family isolation, tool restrictions, round budgets, and `PASS` / `BLOCKED` semantics):
+
+1. Does the design misunderstand or overstate actual tested capabilities of target harnesses (`agy`, `omp`, `codex`)?
+2. Does it implement genuine dynamic governance distribution rather than disguised static file copying?
+3. Does it cleanly separate skill/task assignment (`Stored`/`Available`/`Assigned`/`Loaded`/`Applied`) from actual runtime permission enforcement?
+4. Does it risk creating a competing second authoritative governance source alongside live setups?
+5. Does it prevent task-level, session-level, and cross-role configuration pollution?
+6. Does it prevent unauthorized constraint weakening, scope bypass, or privilege/budget escalation across scopes and recursive delegation?
+7. Does it avoid duplicating existing workflows and redundant review loops across parent/child hops?
+8. Does it retain mandatory software development and review gates (including on Mixed Work and ambiguous code scope)?
+9. Does it avoid introducing an unnecessary execution engine or hidden orchestrator?
+10. Does it overlook a simpler, more mature, directly reusable open-source solution?
+11. Does it avoid premature schemas, adapter frameworks, or plugin system over-engineering?
+12. Is it maintainable and strictly faithful to genuine `E3`/`E4` runtime evidence?
+13. Is the repository ready for public release (privacy sanitization, permissive license audit, zero unlicensed/AGPL code copying)?
+14. Does it demonstrate defensible technical differentiation and realistic scope bounds?
 
 ## 6. Design Constraints, Governance & Security Prohibitions
 

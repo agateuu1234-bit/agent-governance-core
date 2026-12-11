@@ -7,7 +7,7 @@
 ## A. Active Governance Framework (`antigravity-review-routing`)
 
 - **Public Baseline Repository:** `agateuu1234-bit/antigravity-review-routing`
-- **Verified Reference Commit:** `6aab9a9b1094a7e2abf67661769a3c1f8e8ce3f1`
+- **Verified Reference Commit:** `[omitted — see baseline repo]`
 - **License Status:** No `LICENSE` file present in repository root (recorded for Phase 1 dependency/reuse licensing checks).
 - **Role in AGC:** Read-only reference baseline and real-world test subject. **Not** modified or refactored by AGC.
 

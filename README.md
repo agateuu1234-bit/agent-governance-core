@@ -18,7 +18,7 @@ Modern single-agent and multi-agent setups frequently couple governance rules ti
 
 ## Project Status & Methodology
 
-- **Current Phase:** **Phase 2 — Native Harness Empirical Experiments (`P0`, `E01`–`E08`) Complete** (on branch `phase2/experiments`).
+- **Current Phase:** **Phase 3 — Architecture Synthesis & Adversarial Review Checkpoint (`WP-03`)** (on branch `phase3/architecture`; `6/6` L2 review rounds completed with `R6: REVISE` — awaiting user GO/NO-GO and review-closure authorization).
 - **Methodology:** Research-driven development. Phases 0–3 cover baseline synthesis, prior-art landscape analysis, isolated native harness experiments (`E01`–`E08`), and architecture decision / independent review before any MVP commitment or formal implementation.
 - **Evidence Standard:** Architectural claims are explicitly graded (`E0` unverified through `E4` end-to-end verified with representative fixtures). Hypotheses remain marked `UNVERIFIED` until backed by reproducible runtime experiments.
 
@@ -41,6 +41,9 @@ AGC is **not**:
 | [docs/PRIOR_ART_RESEARCH.md](docs/PRIOR_ART_RESEARCH.md) | `WP-01` prior-art & standards evaluation, reuse vs. build-gap analysis, community pain points, and license audit |
 | [docs/HARNESS_CAPABILITY_MATRIX.md](docs/HARNESS_CAPABILITY_MATRIX.md) | `WP-02` `E3`/`E4`-verified capability matrix & limitations across `agy`, `omp`, and `codex` |
 | [docs/EXPERIMENT_REPORT.md](docs/EXPERIMENT_REPORT.md) | Consolidated Phase 2 empirical report covering `P0` and `E01`–`E08`, hypothesis verdicts (`H1`–`H7`), and evidence links |
+| [docs/ARCHITECTURE_DESIGN.md](docs/ARCHITECTURE_DESIGN.md) | Phase 3 Governance Scopes, Inheritance, Canonical `0.2.0` Package Schema, Skill Distribution & Security Model |
+| [docs/ADR_AND_MVP_SCOPE.md](docs/ADR_AND_MVP_SCOPE.md) | Phase 3 Architecture Decision Record (`Option B`), License Recommendation (`Apache-2.0` vs `MIT`), & Bounded Phase 4/5 Scope |
+| [docs/PHASE3_REVIEW_AND_CHECKPOINT.md](docs/PHASE3_REVIEW_AND_CHECKPOINT.md) | Phase 3 Independent Adversarial Review Audit Record & Deliverable #1–#12 Checkpoint Index |
 | [experiments/README.md](experiments/README.md) | Reproduction guide, safety invariants, and index of test scripts, fixtures, and sanitized results |
 | [ROADMAP.md](ROADMAP.md) | Research-driven roadmap (Phases 0–5) and structured work packages (`WP-00`–`WP-03`) |
 | [PROJECT_STATUS.md](PROJECT_STATUS.md) | Recoverable project state, hypothesis/scenario trackers, budget status, and next actions |
