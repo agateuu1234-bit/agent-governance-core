@@ -1,0 +1,38 @@
+{
+  "schema": "agc-catalog/v1",
+  "workflows": [
+    {
+      "name": "development-workflow",
+      "kind": "domain-workflow",
+      "domains": ["development", "coding"],
+      "work_classes": ["development", "mixed"],
+      "required_skills": ["code-verify"],
+      "source_root": "library",
+      "rel_path": "workflows/development-workflow/SKILL.md"
+    },
+    {
+      "name": "marketing-workflow",
+      "kind": "domain-workflow",
+      "domains": ["marketing"],
+      "work_classes": ["non-development", "mixed"],
+      "required_skills": ["copywriting-check"],
+      "source_root": "library",
+      "rel_path": "workflows/marketing-workflow/SKILL.md"
+    },
+    {
+      "name": "default-workflow",
+      "kind": "default-workflow",
+      "domains": ["default"],
+      "work_classes": ["non-development"],
+      "required_skills": ["general-checklist"],
+      "source_root": "library",
+      "rel_path": "workflows/default-workflow/SKILL.md"
+    }
+  ],
+  "skill_roots": [
+    {
+      "source_root": "library",
+      "subdir": "skills"
+    }
+  ]
+}

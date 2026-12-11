@@ -1,0 +1,647 @@
+"""Deterministic governance catalog loading, skill discovery, resolution, and state recovery.
+
+Frontmatter subset: parses `---`-fenced top-level `key: value`, single-line `[a, b]`
+lists, and 2-space `- item` lists for structured list keys (`domains`, `tags`,
+`requires`, `compatible_harnesses`, `work_classes`, `required_skills`,
+`optional_skills`), plus indented folded/literal continuation (`>` / `|`) for scalar
+keys such as `description`. Intentionally NOT a full YAML parser.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import hashlib
+import json
+from pathlib import Path
+from typing import Any
+
+WORK_CLASSES = frozenset({"development", "non-development", "mixed"})
+WF_KINDS = frozenset({"domain-workflow", "default-workflow"})
+LIST_FM_KEYS = frozenset({
+    "domains",
+    "tags",
+    "requires",
+    "compatible_harnesses",
+    "work_classes",
+    "required_skills",
+    "optional_skills",
+})
+STATE_SCHEMA = "agc-state/v1"
+ADVISORY_NOTE = (
+    "Advisory resolution snapshot only; NOT independent authorization, "
+    "runtime enforcement, or Review PASS."
+)
+
+
+class AgcBlockedError(Exception):
+    """Fail-closed operational block with structured reason and exit code."""
+
+    def __init__(self, reason: str, code: int = 1, **extra: Any) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.code = code
+        self.extra = extra
+
+
+def _read_text_safe(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise AgcBlockedError("IO_ERROR", detail=str(exc)) from exc
+    except UnicodeDecodeError as exc:
+        raise AgcBlockedError("INVALID_FRONTMATTER", rel_path=path.name, detail=str(exc)) from exc
+
+
+def _sha256(path: Path) -> str:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError as exc:
+        raise AgcBlockedError("IO_ERROR", detail=str(exc)) from exc
+
+
+def _strip_quotes(val: str) -> str:
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+        return val[1:-1]
+    return val
+
+
+def _parse_list_value(key: str, val: str, name: str) -> tuple[list[str], bool]:
+    if val == "":
+        return [], True
+    if val in {">", "|", ">-", "|-"}:
+        raise AgcBlockedError("UNSUPPORTED_FRONTMATTER", rel_path=name, detail=f"Block scalar unsupported for '{key}'.")
+    if val.startswith("[") and val.endswith("]") and "[" not in val[1:-1] and "]" not in val[1:-1]:
+        return [_strip_quotes(x.strip()) for x in val[1:-1].split(",") if x.strip()], False
+    raise AgcBlockedError("UNSUPPORTED_FRONTMATTER", rel_path=name, detail=f"Unsupported list syntax for '{key}'.")
+
+
+def _handle_fm_kv(meta: dict[str, Any], line: str, name: str) -> tuple[str | None, str | None]:
+    if ":" not in line:
+        raise AgcBlockedError("INVALID_FRONTMATTER", rel_path=name, detail=f"Malformed frontmatter line: {line}")
+    k, v = (s.strip() for s in line.split(":", 1))
+    if k in LIST_FM_KEYS:
+        items, is_multiline = _parse_list_value(k, v, name)
+        meta[k] = items
+        return (k if is_multiline else None), None
+    if v in {">", "|", ">-", "|-"}:
+        meta[k] = ""
+        return None, k
+    meta[k] = _strip_quotes(v)
+    return None, None
+
+
+def _parse_frontmatter(path: Path) -> dict[str, Any]:
+    lines = _read_text_safe(path).splitlines()
+    if not lines or lines[0].strip() != "---":
+        return {}
+    meta: dict[str, Any] = {}
+    list_key: str | None = None
+    block_key: str | None = None
+    block_lines: list[str] = []
+
+    for line in lines[1:]:
+        if line.strip() == "---":
+            if block_key:
+                meta[block_key] = " ".join(block_lines).strip()
+            return meta
+        if not line.strip() or (not line.startswith((" ", "\t")) and line.lstrip().startswith("#")):
+            continue
+        if block_key and line.startswith((" ", "\t")):
+            block_lines.append(line.strip())
+            continue
+        if block_key:
+            meta[block_key] = " ".join(block_lines).strip()
+            block_key, block_lines = None, []
+        if line.startswith((" ", "\t")):
+            stripped = line.lstrip()
+            if stripped.startswith("- ") and list_key:
+                item = _strip_quotes(stripped[2:].strip())
+                if item:
+                    meta[list_key].append(item)
+                continue
+            raise AgcBlockedError("UNSUPPORTED_FRONTMATTER", rel_path=path.name, detail=f"Unsupported indentation: {line.strip()}")
+        list_key, block_key = _handle_fm_kv(meta, line, path.name)
+    raise AgcBlockedError("INVALID_FRONTMATTER", rel_path=path.name, detail="Unclosed YAML frontmatter fence.")
+
+
+def _as_str_list(val: Any) -> list[str]:
+    if isinstance(val, list):
+        return [str(x).strip() for x in val if str(x).strip()]
+    return [str(val).strip()] if isinstance(val, str) and val.strip() else []
+
+
+def _resolve_safe_path(root: Path, rel_path: str) -> Path:
+    if not isinstance(rel_path, str) or not rel_path.strip() or rel_path != rel_path.strip():
+        raise AgcBlockedError("PATH_TRAVERSAL_BLOCKED", detail="Empty or whitespace-padded relative path.")
+    rel = Path(rel_path)
+    if rel.is_absolute() or ".." in rel.parts:
+        raise AgcBlockedError("PATH_TRAVERSAL_BLOCKED", rel_path=rel_path)
+    try:
+        root_res = root.resolve()
+        target = (root_res / rel).resolve()
+    except OSError as exc:
+        raise AgcBlockedError("IO_ERROR", detail=str(exc)) from exc
+    if not target.is_relative_to(root_res):
+        raise AgcBlockedError("PATH_TRAVERSAL_BLOCKED", rel_path=rel_path)
+    return target
+
+
+def parse_source_roots(lib_dir: Path, root_specs: list[str]) -> dict[str, Path]:
+    """Validate and resolve `--library` and `--source-root alias=path` declarations."""
+    try:
+        lib_res = lib_dir.resolve()
+    except OSError as exc:
+        raise AgcBlockedError("IO_ERROR", detail=str(exc)) from exc
+    if not lib_res.is_dir():
+        raise AgcBlockedError("MISSING_OR_INVALID_CATALOG", detail="Library directory not found.")
+    roots: dict[str, Path] = {"library": lib_res}
+    for spec in root_specs:
+        alias, sep, raw_path = spec.partition("=")
+        alias, raw_path = alias.strip(), raw_path.strip()
+        if not sep or not alias or not raw_path or alias == "library":
+            raise AgcBlockedError("INVALID_SOURCE_ROOT", spec=spec)
+        try:
+            root_path = Path(raw_path).resolve()
+        except OSError as exc:
+            raise AgcBlockedError("IO_ERROR", detail=str(exc)) from exc
+        if not root_path.is_dir():
+            raise AgcBlockedError("UNKNOWN_SOURCE_ROOT", source_root=alias)
+        roots[alias] = root_path
+    return roots
+
+
+def _load_asset_ref(roots: dict[str, Path], source_root: str, rel_path: str) -> Path:
+    if source_root not in roots:
+        raise AgcBlockedError("UNKNOWN_SOURCE_ROOT", source_root=source_root)
+    target = _resolve_safe_path(roots[source_root], rel_path)
+    if not target.is_file():
+        raise AgcBlockedError("MISSING_CATALOG_ASSET", source_root=source_root, rel_path=rel_path)
+    return target
+
+
+def _register_unique(store: dict[str, dict[str, Any]], entry: dict[str, Any]) -> None:
+    if entry["name"] in store:
+        raise AgcBlockedError("DUPLICATE_RESOURCE_NAME", name=entry["name"])
+    store[entry["name"]] = entry
+
+
+def _build_skill_entry(
+    name: str,
+    src: str,
+    rel_path: str,
+    target: Path,
+    meta: dict[str, Any],
+    spec: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    spec = spec or {}
+    pick = lambda key: _as_str_list(spec[key] if spec.get(key) is not None else meta.get(key))
+    return {
+        "name": name,
+        "version": str(spec.get("version") or meta.get("version") or "unpinned").strip(),
+        "kind": str(meta.get("kind") or "professional-skill").strip(),
+        "description": str(spec.get("description") or meta.get("description") or "").strip(),
+        "domains": pick("domains"),
+        "tags": pick("tags"),
+        "requires": pick("requires"),
+        "compatible_harnesses": pick("compatible_harnesses"),
+        "source_root": src,
+        "rel_path": rel_path,
+        "path": str(target),
+        "sha256": _sha256(target),
+    }
+
+
+def _scan_skill_root(roots: dict[str, Path], sr: Any, skills: dict[str, dict[str, Any]]) -> None:
+    if not isinstance(sr, dict) or not isinstance(sr.get("subdir"), str) or not sr["subdir"].strip():
+        raise AgcBlockedError("MISSING_OR_INVALID_CATALOG", detail="Invalid skill_roots entry.")
+    src = str(sr.get("source_root", "library"))
+    if src not in roots:
+        raise AgcBlockedError("UNKNOWN_SOURCE_ROOT", source_root=src)
+    base = _resolve_safe_path(roots[src], sr["subdir"])
+    if not base.is_dir():
+        raise AgcBlockedError("MISSING_SKILL_ROOT", source_root=src, subdir=sr["subdir"])
+    root_res = roots[src].resolve()
+    try:
+        candidates = sorted(base.glob("*/SKILL.md"))
+    except OSError as exc:
+        raise AgcBlockedError("IO_ERROR", detail=str(exc)) from exc
+    for md in candidates:
+        target = _resolve_safe_path(root_res, (Path(sr["subdir"]) / md.parent.name / "SKILL.md").as_posix())
+        meta = _parse_frontmatter(target)
+        if meta.get("kind") in WF_KINDS:
+            continue  # Ignore unapproved workflow claims inside skill directories.
+        name = str(meta.get("name") or md.parent.name).strip()
+        _register_unique(skills, _build_skill_entry(name, src, target.relative_to(root_res).as_posix(), target, meta))
+
+
+def _load_catalog_workflows(raw_workflows: list[Any], roots: dict[str, Path]) -> dict[str, dict[str, Any]]:
+    workflows: dict[str, dict[str, Any]] = {}
+    for wf in raw_workflows:
+        if not isinstance(wf, dict) or not wf.get("name") or not wf.get("rel_path") or wf.get("kind") not in WF_KINDS:
+            raise AgcBlockedError("MISSING_OR_INVALID_CATALOG", detail="Invalid workflow catalog entry.")
+        src = str(wf.get("source_root", "library"))
+        target = _load_asset_ref(roots, src, str(wf["rel_path"]))
+        meta = _parse_frontmatter(target)
+        _register_unique(workflows, {
+            "name": str(wf["name"]).strip(),
+            "version": str(wf.get("version") or meta.get("version") or "unpinned").strip(),
+            "kind": str(wf["kind"]),
+            "domains": _as_str_list(wf.get("domains")),
+            "work_classes": _as_str_list(wf.get("work_classes")),
+            "required_skills": _as_str_list(wf.get("required_skills")),
+            "optional_skills": _as_str_list(wf.get("optional_skills")),
+            "source_root": src,
+            "rel_path": str(wf["rel_path"]),
+            "path": str(target),
+            "sha256": _sha256(target),
+        })
+    return workflows
+
+
+def _load_catalog_skills(cat: dict[str, Any], roots: dict[str, Path]) -> dict[str, dict[str, Any]]:
+    skills: dict[str, dict[str, Any]] = {}
+    for sk in cat.get("skills", []) or []:
+        if not isinstance(sk, dict) or not sk.get("name") or not sk.get("rel_path"):
+            raise AgcBlockedError("MISSING_OR_INVALID_CATALOG", detail="Invalid skill catalog entry.")
+        src = str(sk.get("source_root", "library"))
+        target = _load_asset_ref(roots, src, str(sk["rel_path"]))
+        meta = _parse_frontmatter(target)
+        if sk.get("kind") in WF_KINDS or meta.get("kind") in WF_KINDS:
+            raise AgcBlockedError("UNAPPROVED_WORKFLOW_IN_SKILLS", name=str(sk["name"]))
+        _register_unique(skills, _build_skill_entry(str(sk["name"]).strip(), src, str(sk["rel_path"]), target, meta, sk))
+    for sr in cat.get("skill_roots", []) or []:
+        _scan_skill_root(roots, sr, skills)
+    return skills
+
+
+def load_catalog(lib_dir: Path, roots: dict[str, Path]) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Load trusted catalog workflows and discoverable skills."""
+    cat_path = _resolve_safe_path(lib_dir, "catalog.json")
+    if not cat_path.is_file():
+        raise AgcBlockedError("MISSING_OR_INVALID_CATALOG", detail="catalog.json not found.")
+    try:
+        cat = json.loads(_read_text_safe(cat_path))
+        if not isinstance(cat, dict) or not isinstance(cat.get("workflows"), list):
+            raise ValueError("catalog.json must be an object with a workflows list.")
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise AgcBlockedError("MISSING_OR_INVALID_CATALOG", detail=str(exc)) from exc
+    return _load_catalog_workflows(cat["workflows"], roots), _load_catalog_skills(cat, roots)
+
+
+def _asset_ref(item: dict[str, Any]) -> dict[str, str]:
+    return {k: item[k] for k in ("name", "version", "source_root", "rel_path", "path", "sha256")}
+
+
+def _skill_meta(item: dict[str, Any], harness: str | None = None) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        k: item[k]
+        for k in ("name", "version", "description", "domains", "tags", "requires", "compatible_harnesses", "source_root", "rel_path", "path")
+    }
+    if harness:
+        compat = {h.lower() for h in item["compatible_harnesses"]}
+        out["harness_compatibility"] = "undeclared" if not compat else ("compatible" if harness.lower() in compat else "incompatible")
+    return out
+
+
+def _skill_matches(sk: dict[str, Any], dom_q: str | None, har_q: str | None, text_q: str | None) -> dict[str, Any] | None:
+    if dom_q and dom_q not in {d.lower() for d in sk["domains"] + sk["tags"]}:
+        return None
+    meta = _skill_meta(sk, har_q)
+    if har_q and meta.get("harness_compatibility") == "incompatible":
+        return None
+    if text_q:
+        hay = " ".join([sk["name"], sk["description"], *sk["domains"], *sk["tags"]]).lower()
+        if text_q not in hay:
+            return None
+    return meta
+
+
+def discover_skills(
+    lib_dir: Path,
+    roots: dict[str, Path],
+    domain: str | None = None,
+    harness: str | None = None,
+    query: str | None = None,
+) -> dict[str, Any]:
+    """Return compact metadata for open-ended professional skills (never SKILL.md bodies)."""
+    _, skills = load_catalog(lib_dir, roots)
+    pro_skills = [sk for sk in skills.values() if sk["kind"] != "integration-skill"]
+    norm = lambda s: s.strip().lower() if isinstance(s, str) and s.strip() else None
+    dom_q, har_q, text_q = norm(domain), norm(harness), norm(query)
+    matched = [m for sk in sorted(pro_skills, key=lambda x: x["name"]) if (m := _skill_matches(sk, dom_q, har_q, text_q))]
+    return {
+        "status": "DISCOVERED",
+        "is_authorization_or_pass": False,
+        "note": ADVISORY_NOTE,
+        "total_available": len(pro_skills),
+        "skills": matched,
+    }
+
+
+def _validate_opt_str(raw: dict[str, Any], key: str) -> str | None:
+    val = raw.get(key)
+    if val is None:
+        return None
+    if not isinstance(val, str) or not val.strip():
+        raise ValueError(f"Field '{key}' must be a non-empty string when provided.")
+    return val.strip()
+
+
+def _validate_str_list(val: Any, field: str, non_empty: bool = False, lowercase: bool = False) -> list[str]:
+    if not isinstance(val, list) or (non_empty and not val):
+        raise ValueError(f"Field '{field}' must be a{' non-empty' if non_empty else ''} list of strings.")
+    out: list[str] = []
+    for item in val:
+        if not isinstance(item, str) or not item.strip() or (lowercase and item != item.strip().lower()):
+            raise ValueError(f"Invalid item in '{field}'.")
+        out.append(item.strip())
+    return list(dict.fromkeys(out))
+
+
+def _validate_task(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ValueError("Task input must be a JSON object.")
+    tid, wc = raw.get("task_id"), raw.get("work_class")
+    if not isinstance(tid, str) or not tid.strip():
+        raise ValueError("Field 'task_id' must be a non-empty string.")
+    if not isinstance(wc, str) or wc not in WORK_CLASSES:
+        raise ValueError(f"Field 'work_class' must be one of {sorted(WORK_CLASSES)}.")
+    sel = [] if raw.get("selected_skills") is None else raw.get("selected_skills")
+    return {
+        "task_id": tid.strip(),
+        "work_class": wc,
+        "domains": _validate_str_list(raw.get("domains"), "domains", non_empty=True, lowercase=True),
+        "selected_skills": _validate_str_list(sel, "selected_skills"),
+        "harness": _validate_opt_str(raw, "harness"),
+        "workspace": _validate_opt_str(raw, "workspace"),
+    }
+
+
+def _expand_skill_deps(roots: list[str], skills: dict[str, dict[str, Any]], missing_reason: str) -> list[str]:
+    ordered: list[str] = []
+    visiting: set[str] = set()
+    visited: set[str] = set()
+
+    def visit(name: str, is_root: bool) -> None:
+        if name in visited:
+            return
+        if name in visiting:
+            raise AgcBlockedError("CIRCULAR_SKILL_DEPENDENCY", skill=name)
+        if name not in skills:
+            raise AgcBlockedError(missing_reason if is_root else "MISSING_SKILL_DEPENDENCY", missing=[name])
+        visiting.add(name)
+        for dep in skills[name]["requires"]:
+            visit(dep, False)
+        visiting.remove(name)
+        visited.add(name)
+        ordered.append(name)
+
+    for root_name in sorted(dict.fromkeys(roots)):
+        visit(root_name, True)
+    return ordered
+
+
+def _check_harness_compat(skill_names: list[str], skills: dict[str, dict[str, Any]], harness: str | None) -> None:
+    if not harness:
+        return
+    h_low = harness.lower()
+    for name in skill_names:
+        compat = {h.lower() for h in skills[name]["compatible_harnesses"]}
+        if compat and h_low not in compat:
+            raise AgcBlockedError("INCOMPATIBLE_HARNESS", skill=name, harness=harness, compatible_harnesses=skills[name]["compatible_harnesses"])
+
+
+def _match_workflows(workflows: dict[str, dict[str, Any]], wc: str, doms: list[str]) -> tuple[dict[str, dict[str, Any]], bool]:
+    matched: dict[str, dict[str, Any]] = {}
+    fallback_used = False
+    if wc in {"development", "mixed"}:
+        dev_wf = workflows.get("development-workflow")
+        if not dev_wf or wc not in dev_wf["work_classes"]:
+            raise AgcBlockedError("MISSING_REQUIRED_WORKFLOW", missing="development-workflow")
+        matched["development-workflow"] = dev_wf
+    for wf in workflows.values():
+        if wf["kind"] == "domain-workflow" and wc in wf["work_classes"] and set(doms) & set(wf["domains"]):
+            matched[wf["name"]] = wf
+    if wc == "non-development" and not matched:
+        default_wf = workflows.get("default-workflow")
+        if not default_wf or "non-development" not in default_wf["work_classes"]:
+            raise AgcBlockedError("MISSING_REQUIRED_WORKFLOW", missing="default-workflow")
+        matched["default-workflow"] = default_wf
+        fallback_used = True
+    return matched, fallback_used
+
+
+def _compute_resolution(
+    workflows: dict[str, dict[str, Any]],
+    skills: dict[str, dict[str, Any]],
+    task: dict[str, Any],
+) -> dict[str, Any]:
+    matched, fallback_used = _match_workflows(workflows, task["work_class"], task["domains"])
+    req_roots = [sk for wf in matched.values() for sk in wf["required_skills"]]
+    req_names = sorted(_expand_skill_deps(req_roots, skills, "MISSING_REQUIRED_SKILL"))
+    sel_all = _expand_skill_deps(task["selected_skills"], skills, "MISSING_SELECTED_SKILL")
+    sel_names = sorted(s for s in sel_all if s not in set(req_names))
+    _check_harness_compat(req_names + sel_names, skills, task.get("harness"))
+
+    opt_names = sorted({sk for wf in matched.values() for sk in wf["optional_skills"]} - set(req_names))
+    pro_count = sum(1 for sk in skills.values() if sk["kind"] != "integration-skill")
+    return {
+        "fallback_used": fallback_used,
+        "workflows": [_asset_ref(matched[k]) for k in sorted(matched)],
+        "required_skills": [_asset_ref(skills[k]) for k in req_names],
+        "selected_skills": [_asset_ref(skills[k]) for k in sel_names],
+        "optional_skills": [_skill_meta(skills[k], task.get("harness")) for k in opt_names if k in skills],
+        "unresolved_optional_skills": [k for k in opt_names if k not in skills],
+        "available_skills_count": pro_count,
+    }
+
+
+def resolve_task(lib_dir: Path, roots: dict[str, Path], raw_json: str, save_path: Path | None = None) -> tuple[int, dict[str, Any]]:
+    """Resolve governance workflows and skills for a validated task description."""
+    try:
+        task = _validate_task(json.loads(raw_json))
+    except (json.JSONDecodeError, ValueError) as exc:
+        return 2, {"status": "ERROR", "reason": "INVALID_TASK_INPUT", "is_authorization_or_pass": False, "detail": str(exc)}
+
+    workflows, skills = load_catalog(lib_dir, roots)
+    computed = _compute_resolution(workflows, skills, task)
+    base_meta = {
+        "task_id": task["task_id"],
+        "work_class": task["work_class"],
+        "domains": task["domains"],
+        **({"harness": task["harness"]} if task["harness"] else {}),
+        **({"workspace": task["workspace"]} if task["workspace"] else {}),
+    }
+    res: dict[str, Any] = {
+        "status": "RESOLVED",
+        **base_meta,
+        "fallback_used": computed["fallback_used"],
+        "is_authorization_or_pass": False,
+        "note": ADVISORY_NOTE,
+        **{k: computed[k] for k in ("workflows", "required_skills", "selected_skills", "optional_skills", "unresolved_optional_skills", "available_skills_count")},
+    }
+    if save_path:
+        snap = {
+            "schema": STATE_SCHEMA,
+            **base_meta,
+            **{k: computed[k] for k in ("workflows", "required_skills", "selected_skills")},
+            "saved_utc": datetime.now(timezone.utc).isoformat(),
+            "note": ADVISORY_NOTE,
+        }
+        try:
+            save_path.parent.mkdir(parents=True, exist_ok=True)
+            save_path.write_text(json.dumps(snap, indent=2) + "\n", encoding="utf-8")
+        except OSError as exc:
+            raise AgcBlockedError("IO_ERROR", detail=str(exc)) from exc
+    return 0, res
+
+
+def _verify_saved_ref(roots: dict[str, Path], ref: Any) -> tuple[dict[str, str], bool, dict[str, str] | None]:
+    if not isinstance(ref, dict) or not all(isinstance(ref.get(k), str) and ref[k] for k in ("name", "source_root", "rel_path", "sha256")):
+        raise AgcBlockedError("CORRUPT_STATE_FILE", detail="Malformed asset reference.")
+    src = ref["source_root"]
+    if src not in roots:
+        raise AgcBlockedError("UNKNOWN_SOURCE_ROOT", source_root=src)
+    target = _resolve_safe_path(roots[src], ref["rel_path"])
+    if not target.is_file():
+        raise AgcBlockedError("MISSING_REFERENCED_ASSET", rel_path=ref["rel_path"])
+    canonical_path = str(target)
+    rebound = ref.get("path") != canonical_path
+    clean_ref = {
+        "name": ref["name"],
+        "version": str(ref.get("version") or "unpinned"),
+        "source_root": src,
+        "rel_path": ref["rel_path"],
+        "path": canonical_path,
+        "sha256": ref["sha256"],
+    }
+    cur_sha = _sha256(target)
+    drift = {"name": ref["name"], "source_root": src, "rel_path": ref["rel_path"], "expected": ref["sha256"], "actual": cur_sha} if cur_sha != ref["sha256"] else None
+    return clean_ref, rebound, drift
+
+
+def _verify_ref_list(roots: dict[str, Path], raw_refs: Any) -> tuple[list[dict[str, str]], int, list[dict[str, str]]]:
+    if not isinstance(raw_refs, list):
+        raise AgcBlockedError("CORRUPT_STATE_FILE", detail="Asset reference field must be a list.")
+    seen: set[str] = set()
+    cleaned, rebound_total, drifted = [], 0, []
+    for ref in raw_refs:
+        clean_ref, rebound, drift = _verify_saved_ref(roots, ref)
+        if clean_ref["name"] in seen:
+            raise AgcBlockedError("DUPLICATE_STATE_REFERENCE", name=clean_ref["name"])
+        seen.add(clean_ref["name"])
+        cleaned.append(clean_ref)
+        rebound_total += int(rebound)
+        if drift:
+            drifted.append(drift)
+    return cleaned, rebound_total, drifted
+
+
+def _compare_catalog_state(
+    clean_state: dict[str, Any],
+    workflows: dict[str, dict[str, Any]],
+    skills: dict[str, dict[str, Any]],
+    computed: dict[str, Any],
+) -> dict[str, Any]:
+    names = lambda items: {x["name"] for x in items}
+    path_drifted, version_drifted = [], []
+    for saved_list, cat_map in ((clean_state["workflows"], workflows), (clean_state["required_skills"] + clean_state["selected_skills"], skills)):
+        for ref in saved_list:
+            cur = cat_map.get(ref["name"])
+            if not cur:
+                continue
+            if cur["source_root"] != ref["source_root"] or cur["rel_path"] != ref["rel_path"]:
+                path_drifted.append({"name": ref["name"], "saved_ref": f"{ref['source_root']}:{ref['rel_path']}", "catalog_ref": f"{cur['source_root']}:{cur['rel_path']}"})
+            if cur["version"] != ref["version"]:
+                version_drifted.append({"name": ref["name"], "saved_version": ref["version"], "catalog_version": cur["version"]})
+    return {
+        "missing_workflows": sorted(names(computed["workflows"]) - names(clean_state["workflows"])),
+        "extra_workflows": sorted(names(clean_state["workflows"]) - names(computed["workflows"])),
+        "missing_required_skills": sorted(names(computed["required_skills"]) - names(clean_state["required_skills"])),
+        "extra_required_skills": sorted(names(clean_state["required_skills"]) - names(computed["required_skills"])),
+        "missing_selected_skills": sorted(names(computed["selected_skills"]) - names(clean_state["selected_skills"])),
+        "extra_selected_skills": sorted(names(clean_state["selected_skills"]) - names(computed["selected_skills"])),
+        "path_drifted": path_drifted,
+        "version_drifted": version_drifted,
+    }
+
+
+def _parse_saved_state(state_path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+    try:
+        raw = json.loads(_read_text_safe(state_path))
+        if not isinstance(raw, dict) or raw.get("schema") != STATE_SCHEMA:
+            raise ValueError(f"Unsupported or missing state schema (expected {STATE_SCHEMA}).")
+        raw_sel = raw.get("selected_skills", [])
+        if not isinstance(raw.get("workflows"), list) or not raw["workflows"] or not isinstance(raw.get("required_skills"), list) or not isinstance(raw_sel, list):
+            raise ValueError("Invalid workflow or skill reference lists.")
+        task = _validate_task({
+            "task_id": raw.get("task_id"),
+            "work_class": raw.get("work_class"),
+            "domains": raw.get("domains"),
+            "harness": raw.get("harness"),
+            "workspace": raw.get("workspace"),
+            "selected_skills": [s.get("name", "") for s in raw_sel if isinstance(s, dict)],
+        })
+        return raw, task
+    except (json.JSONDecodeError, ValueError, TypeError) as exc:
+        raise AgcBlockedError("CORRUPT_STATE_FILE", detail=str(exc)) from exc
+
+
+def _build_clean_state(
+    raw: dict[str, Any],
+    task: dict[str, Any],
+    roots: dict[str, Path],
+) -> tuple[dict[str, Any], int, list[dict[str, str]]]:
+    wf_refs, rb1, dr1 = _verify_ref_list(roots, raw["workflows"])
+    req_refs, rb2, dr2 = _verify_ref_list(roots, raw["required_skills"])
+    sel_refs, rb3, dr3 = _verify_ref_list(roots, raw.get("selected_skills", []))
+    clean_state: dict[str, Any] = {
+        "schema": STATE_SCHEMA,
+        "task_id": task["task_id"],
+        "work_class": task["work_class"],
+        "domains": task["domains"],
+        **({"harness": task["harness"]} if task["harness"] else {}),
+        **({"workspace": task["workspace"]} if task["workspace"] else {}),
+        "workflows": wf_refs,
+        "required_skills": req_refs,
+        "selected_skills": sel_refs,
+        **({"saved_utc": str(raw["saved_utc"])} if isinstance(raw.get("saved_utc"), str) else {}),
+        "note": ADVISORY_NOTE,
+    }
+    return clean_state, rb1 + rb2 + rb3, dr1 + dr2 + dr3
+
+
+def load_state(
+    lib_dir: Path,
+    roots: dict[str, Path],
+    state_path: Path,
+    expected_task_id: str | None = None,
+    expected_workspace: str | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Load and validate an advisory snapshot against disk integrity AND current catalog rules."""
+    if not state_path.exists():
+        return 1, {"status": "BLOCKED", "reason": "MISSING_STATE_FILE", "is_authorization_or_pass": False}
+    raw, task = _parse_saved_state(state_path)
+    if expected_task_id and task["task_id"] != expected_task_id.strip():
+        return 1, {"status": "BLOCKED", "reason": "TASK_MISMATCH", "is_authorization_or_pass": False, "expected": expected_task_id.strip(), "actual": task["task_id"]}
+    if expected_workspace and task["workspace"] != expected_workspace.strip():
+        return 1, {"status": "BLOCKED", "reason": "WORKSPACE_MISMATCH", "is_authorization_or_pass": False, "expected": expected_workspace.strip(), "actual": task["workspace"]}
+
+    clean_state, rebound, drifted = _build_clean_state(raw, task, roots)
+    workflows, skills = load_catalog(lib_dir, roots)
+    for wf_ref in clean_state["workflows"]:
+        if wf_ref["name"] not in workflows:
+            raise AgcBlockedError("UNAPPROVED_WORKFLOW_IN_STATE", name=wf_ref["name"])
+
+    diff = _compare_catalog_state(clean_state, workflows, skills, _compute_resolution(workflows, skills, task))
+    stale = bool(drifted or any(diff.values()))
+    return (3 if stale else 0), {
+        "status": "DRIFTED" if stale else "LOADED",
+        "integrity_ok": not drifted,
+        "governance_current": not any(diff.values()),
+        "drifted": drifted,
+        **diff,
+        "untrusted_paths_rebound": rebound,
+        "is_authorization_or_pass": False,
+        "note": ADVISORY_NOTE,
+        "state": clean_state,
+    }

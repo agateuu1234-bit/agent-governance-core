@@ -1,0 +1,38 @@
+{
+  "schema": "agc-catalog/v1",
+  "workflows": [
+    {
+      "name": "development-workflow",
+      "kind": "domain-workflow",
+      "domains": ["development", "coding"],
+      "work_classes": ["development", "mixed"],
+      "required_skills": ["engineering-quality", "verification-before-completion"],
+      "optional_skills": ["review-routing", "resource-routing"],
+      "source_root": "gov",
+      "rel_path": "workflow-routing/SKILL.md"
+    },
+    {
+      "name": "default-workflow",
+      "kind": "default-workflow",
+      "domains": ["default"],
+      "work_classes": ["non-development"],
+      "required_skills": [],
+      "source_root": "library",
+      "rel_path": "workflows/default-workflow/SKILL.md"
+    }
+  ],
+  "skill_roots": [
+    {
+      "source_root": "library",
+      "subdir": "skills"
+    },
+    {
+      "source_root": "gov",
+      "subdir": "."
+    },
+    {
+      "source_root": "superpowers",
+      "subdir": "."
+    }
+  ]
+}

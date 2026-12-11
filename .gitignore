@@ -1,0 +1,26 @@
+# Secrets, credentials, and private local state
+.env
+.env.*
+*.key
+*.pem
+*secret*
+*token*
+
+# Raw captures and unredacted execution logs
+*.raw.jsonl
+*.raw.log
+
+# Temporary files, caches, and OS artifacts
+tmp/
+.scratch/
+.DS_Store
+
+# Language environments and dependencies
+__pycache__/
+*.pyc
+*.egg-info/
+node_modules/
+.venv/
+
+# Local advisory AGC task state
+.agc/

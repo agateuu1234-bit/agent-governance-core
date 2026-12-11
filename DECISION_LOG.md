@@ -1,0 +1,78 @@
+# Decision Log — Agent Governance Core (AGC)
+
+> Records material architectural, governance, licensing, and operational decisions with provenance, rationale, tradeoffs, and evidence tier.
+
+---
+
+## `D-001` — GitHub-First Branching & Non-Destructive PR Strategy
+- **Date:** 2026-12-11
+- **Status:** `ACCEPTED` (Governance Policy)
+- **Evidence Tier:** `E2` (aligned with active `GEMINI.md` and `workflow-routing` V1.1.0)
+- **Decision:** All work occurs on dedicated branches, never directly on `main`. Required independent review (`review-routing` `PASS`) MUST be satisfied **before opening** (as well as prior to merging) formal development PRs, alongside explicit user authorization where gated.
+
+## `D-002` — Public Repository Privacy & Scratch Isolation Policy
+- **Date:** 2026-12-11
+- **Status:** `ACCEPTED` (Security / Privacy Policy)
+- **Evidence Tier:** `E2`
+- **Decision:** Keep private clones, raw logs, local home paths, emails, credentials, and unlicensed third-party governance sources strictly outside the public repository; enforce automated privacy scanning prior to every commit/push.
+
+## `D-003` — Permissive Open-Source License (`Apache-2.0`)
+- **Date:** 2026-12-11
+- **Status:** `ACCEPTED (Apache-2.0; LICENSE committed)`
+- **Evidence Tier:** `E1`/`E2` (`WP-01` SPDX & dependency compatibility audit on `phase1/prior-art`)
+- **Decision:** Adopt `Apache-2.0` (`LICENSE`), excluding copyleft (`AGPL-3.0`) and unlicensed third-party source copies (`antigravity-review-routing`, `ed-orchestrate`, `AgentMakefile`).
+
+## `D-004` — Prior Research Reuse & Non-Duplication Policy
+- **Date:** 2026-12-11
+- **Status:** `ACCEPTED`
+- **Evidence Tier:** `E3`/`E4`
+- **Decision:** Reuse prior verified static-sync findings (`rulesync`, `vercel-labs/skills`) rather than re-running redundant experiments; validate only unverified runtime governance deltas.
+
+## `D-005` — Research-Driven Gating & Mandatory Phase 3 Checkpoint
+- **Date:** 2026-12-11
+- **Status:** `ACCEPTED (Historical Phase 0–3 Boundary)`
+- **Evidence Tier:** `E2`
+- **Decision:** Restrict `phase0/init`–`phase2/experiments` to research and require checkpoint gating before formal architecture execution.
+
+## `D-006` — `WP-01` Prior-Art Reuse vs. Build-Gap Finding
+- **Date:** 2026-12-11
+- **Status:** `ACCEPTED` (`phase1/prior-art`:`docs/PRIOR_ART_RESEARCH.md`)
+- **Evidence Tier:** `E1`/`E2`
+- **Decision:** Adopt `Agent Skills` (`SKILL.md`) and `AGENTS.md` rather than inventing bespoke artifact formats; treat orchestrators (`Orca`, `T3 Code`) as peers and keep OS/tool sandboxes separate from advisory Markdown.
+
+## `D-007` — `WP-02` Empirical Harness & Deterministic Governance Split Findings
+- **Date:** 2026-12-11
+- **Status:** `ACCEPTED` (`phase2/experiments`:`docs/EXPERIMENT_REPORT.md`)
+- **Evidence Tier:** `E3`/`E4`
+- **Decision:** Pair LLM semantic classification with deterministic validation and native harness containment (`codex -s read-only`, `omp --tools`, `agy --add-dir`).
+
+## `D-008` — Phase 3 Architecture (`0.3.0`), `6 -> 8` Cap & `WP-03` Block Preservation
+- **Date:** 2026-12-11
+- **Status:** `BLOCKED_AT_EXTENDED_CAP_8_OF_8` (`phase3/architecture` @ `7d921aad`)
+- **Evidence Tier:** `E3`/`E4`
+- **Decision:** Preserved historical record: `WP-03` reached `8/8` (`CHANGES_REQUIRED`); `R8-P1-01`–`R8-P1-04` were deterministically verified, while independent review closure remains unavailable within the exhausted budget. Original Phase 4 (`P01`–`P09`) & Phase 5 remain `HOLD`.
+
+## `D-009` — Recorded Future Product Direction (Central Skills, AGC Studio, Lightweight Persistence)
+- **Date:** 2026-12-11
+- **Status:** `ACCEPTED` (`ROADMAP.md` Tracks B–D)
+- **Evidence Tier:** `E1`
+- **Decision:** Document long-term product tracks (unified central skill library, optional future `AGC Studio` GUI sharing CLI logic, lightweight per-project/per-task persistence without an AI memory DB or CAS) without building them prematurely.
+
+## `D-010` — Architecture Loop Closure & `EXP-MIN-01` (`research/minimal-integration` @ `b8fb5f6b`)
+- **Date:** 2026-12-11
+- **Status:** `ACCEPTED (L2 REVIEW PASS 1/6 — WP-03 HELD BLOCKED)`
+- **Evidence Tier:** `E4`
+- **Decision:** Freeze `WP-03` and validate a passive stdlib CLI + Integration Skill in real `agy 1.5.29` single-agent sessions (`X01`–`X05`).
+
+## `D-011` — Real Governance Integration `EXP-MIN-02` (`research/exp-min-02` @ `99a889d4`)
+- **Date:** 2026-12-11
+- **Status:** `ACCEPTED (L2 REVIEW PASS 1/6 — WP-03 HELD BLOCKED)`
+- **Evidence Tier:** `E4`
+- **Decision:** Validate trusted `catalog.json`, `--source-root`, canonical `load` path rebinding, automatic proportionate persistence/recovery, read-only `omp` review delegation, and real governance coexistence while capturing `F1`–`F6` hardening items.
+
+## `D-012` — Transition to Minimal Product `AGC Core v0.1` (`feat/agc-core-v0.1`)
+- **Date:** 2026-12-11
+- **Status:** `ACCEPTED (V01-PLAN L2 PASS 1/6; WP-03 HELD BLOCKED)`
+- **Evidence Tier:** `E2`/`E4`
+- **Decision:** Transition from exploratory research to a tightly contracted minimal product **`AGC Core v0.1 — Lightweight Governance Resolver`** grounded directly in `EXP-MIN-01`/`EXP-MIN-02` rather than the frozen `WP-03` `0.3.0` formal spec. Branch `feat/agc-core-v0.1` cleanly from `main` (`14b815f`) so the candidate PR contains only auditable v0.1 deliverables, zero external runtime dependencies (Python `>= 3.11` stdlib only), hardened `F1`/`F2`/`F5`/`F6` + catalog-validated `load` + metadata-only `discover`, clean rollback docs, and full-branch `L2` Pre-PR Review (`V01-PREPR`) while keeping historical research branches intact and `main` unmerged until explicit user approval.
+- **Rationale:** Ships a practical, verifiable, zero-dependency governance resolver without reviving over-engineered 0.3.0 specs or pulling unreviewed historical research commits into `main`.
