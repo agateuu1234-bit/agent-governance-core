@@ -13,11 +13,13 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 from typing import Any
 
 WORK_CLASSES = frozenset({"development", "non-development", "mixed"})
 WF_KINDS = frozenset({"domain-workflow", "default-workflow"})
 LOCKFILE_SCHEMA = "agc-skills-lock/v1"
+LOCK_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$")
 PACKAGE_EXCLUDED_DIRS = frozenset({".git", "__pycache__", "__pypackages__"})
 PACKAGE_EXCLUDED_FILES = frozenset({"metadata.json"})
 LIST_FM_KEYS = frozenset({
@@ -148,8 +150,8 @@ def load_lockfile(lib_dir: Path) -> dict[str, dict[str, Any]]:
         raise AgcBlockedError("CORRUPT_LOCKFILE", detail=f"skills-lock.json must use schema '{LOCKFILE_SCHEMA}' with a 'skills' map.")
     validated: dict[str, dict[str, Any]] = {}
     for name, entry in raw["skills"].items():
-        if not isinstance(name, str) or not name.strip() or not isinstance(entry, dict):
-            raise AgcBlockedError("CORRUPT_LOCKFILE", detail="Malformed skill entry in skills-lock.json.")
+        if not isinstance(name, str) or not LOCK_NAME_RE.match(name) or ".." in name or not isinstance(entry, dict):
+            raise AgcBlockedError("CORRUPT_LOCKFILE", detail="Malformed or unsafe skill name in skills-lock.json.")
         for req_key in ("name", "package_sha256", "skill_md_sha256", "version"):
             if not isinstance(entry.get(req_key), str) or not entry[req_key].strip():
                 raise AgcBlockedError("CORRUPT_LOCKFILE", detail=f"Missing or invalid '{req_key}' for '{name}' in skills-lock.json.")

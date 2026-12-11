@@ -120,9 +120,10 @@ def _normalize_git_source(source: str) -> tuple[str, str]:
 
 def _git_env() -> dict[str, str]:
     return {
-        "PATH": os.environ.get("PATH", "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin"),
-        "HOME": os.environ.get("HOME", "/tmp"),
-        "LANG": os.environ.get("LANG", "C.UTF-8"),
+        "PATH": "/usr/bin:/bin",
+        "HOME": "/tmp",
+        "LC_ALL": "C.UTF-8",
+        "LANG": "C.UTF-8",
         "GIT_TERMINAL_PROMPT": "0",
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_CONFIG_GLOBAL": "/dev/null",
@@ -131,7 +132,8 @@ def _git_env() -> dict[str, str]:
 
 
 def _run_git(args: list[str], cwd: Path | None = None) -> str:
-    cmd = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.autocrlf=false"]
+    git_bin = "/usr/bin/git" if Path("/usr/bin/git").is_file() else "git"
+    cmd = [git_bin, "-c", "core.hooksPath=/dev/null", "-c", "core.autocrlf=false"]
     if cwd is not None:
         cmd.extend(["-C", str(cwd)])
     cmd.extend(args)
@@ -225,6 +227,19 @@ def _classify_license_text(text: str) -> tuple[str, str]:
 
 
 def _detect_license(skill_dir: Path, repo_root: Path, fm: dict[str, Any]) -> tuple[str, str, str]:
+    disk_lic: tuple[str, str, str] | None = None
+    for scope, base in (("skill", skill_dir), ("repo", repo_root)):
+        for fname in ("LICENSE", "LICENSE.md", "LICENSE.txt", "COPYING"):
+            cand = base / fname
+            if cand.is_file() and not cand.is_symlink():
+                try:
+                    tag, cls = _classify_license_text(cand.read_text(encoding="utf-8", errors="ignore"))
+                    if cls == "restricted":
+                        return tag, cls, f"{scope}:{fname}"
+                    if disk_lic is None and cls != "unknown":
+                        disk_lic = (tag, cls, f"{scope}:{fname}")
+                except OSError:
+                    continue
     meta_nested = fm.get("metadata") if isinstance(fm.get("metadata"), dict) else {}
     fm_lic = fm.get("license") or meta_nested.get("license")
     if isinstance(fm_lic, str) and fm_lic.strip():
@@ -233,37 +248,29 @@ def _detect_license(skill_dir: Path, repo_root: Path, fm: dict[str, Any]) -> tup
             return val, "permissive", "frontmatter"
         tag, cls = _classify_license_text(val)
         return tag, cls, "frontmatter"
-    for scope, base in (("skill", skill_dir), ("repo", repo_root)):
-        for fname in ("LICENSE", "LICENSE.md", "LICENSE.txt", "COPYING"):
-            cand = base / fname
-            if cand.is_file() and not cand.is_symlink():
-                try:
-                    tag, cls = _classify_license_text(cand.read_text(encoding="utf-8", errors="ignore"))
-                    return tag, cls, f"{scope}:{fname}"
-                except OSError:
-                    continue
-    return "UNKNOWN", "unknown", "none"
+    return disk_lic if disk_lic is not None else ("UNKNOWN", "unknown", "none")
 
 
 def _scan_package_security(skill_dir: Path) -> tuple[list[dict[str, str]], list[str]]:
     findings: list[dict[str, str]] = []
     script_files: list[str] = []
+    sk_res = skill_dir.resolve()
     for root, dirs, files in os.walk(skill_dir, followlinks=False):
         dirs[:] = sorted(d for d in dirs if d != ".git")
         for fname in sorted(files):
             fp = Path(root) / fname
-            if fp.is_symlink():
-                continue
             rel = fp.relative_to(skill_dir).as_posix()
             try:
-                st = fp.stat()
+                target = fp.resolve() if fp.is_symlink() else fp
+                if fp.is_symlink() and not target.is_relative_to(sk_res):
+                    raise AgcBlockedError("UNSAFE_SYMLINK", rel_path=rel, detail="Symlink escapes skill package.")
+                st = target.stat()
                 is_exec = bool(st.st_mode & 0o111)
                 is_script = fp.suffix.lower() in SCRIPT_EXTS or is_exec
                 if is_script:
                     script_files.append(rel)
-                if st.st_size > MAX_SCAN_BYTES:
-                    continue
-                text = fp.read_text(encoding="utf-8", errors="ignore")
+                with target.open("r", encoding="utf-8", errors="ignore") as fh:
+                    text = fh.read(MAX_SCAN_BYTES)
             except OSError as exc:
                 raise AgcBlockedError("STATE_IO_ERROR", detail=str(exc)) from exc
             for rule_id, pat, script_only in SECURITY_RULES:
@@ -310,7 +317,7 @@ def _validate_candidate_package(
     if kind in DISALLOWED_GOVERNANCE_KINDS:
         raise AgcBlockedError("UNAPPROVED_GOVERNANCE_KIND", skill=name, kind=kind)
 
-    pkg_hash, file_count = compute_package_hash(sk_dir, limit_root=repo_root)
+    pkg_hash, file_count = compute_package_hash(sk_dir, limit_root=sk_dir)
     md_hash = sha256_file(sk_dir / "SKILL.md")
     lic_name, lic_class, lic_src = _detect_license(sk_dir, repo_root, fm)
     if lic_class == "restricted":
@@ -592,6 +599,18 @@ def adopt_skill(
     return {"status": "ADOPTED", "is_authorization_or_pass": False, "skill": entry}
 
 
+def _raise_unmanaged_or_external(lib_dir: Path, roots: dict[str, Path], name: str, missing_reason: str) -> None:
+    _, skills_cat = load_catalog(lib_dir, roots)
+    disc_by_name = {s["name"]: s for s in discover_skills(lib_dir, roots)["skills"]}
+    if (name in disc_by_name and disc_by_name[name]["ownership"] == "external") or (
+        name in skills_cat and skills_cat[name].get("source_root") != "library"
+    ) or _has_external_skill_on_disk(roots, name):
+        raise AgcBlockedError("EXTERNAL_RESOURCE_PROTECTED", skill=name)
+    if (lib_dir / "skills" / name).exists() or (name in disc_by_name and disc_by_name[name]["ownership"] == "unmanaged_library"):
+        raise AgcBlockedError("UNMANAGED_LIBRARY_SKILL", skill=name)
+    raise AgcBlockedError(missing_reason, skill=name)
+
+
 def update_skill(
     lib_dir: Path,
     roots: dict[str, Path],
@@ -602,31 +621,32 @@ def update_skill(
 ) -> dict[str, Any]:
     """Update a managed skill atomically, saving a rollback snapshot."""
     lock = load_lockfile(lib_dir)
-    if skill not in lock:
-        raise AgcBlockedError("NOT_MANAGED_SKILL", skill=skill)
-    cur = lock[skill]
+    name = _validate_skill_name(skill)
+    if name not in lock:
+        _raise_unmanaged_or_external(lib_dir, roots, name, "NOT_MANAGED_SKILL")
+    cur = lock[name]
     src_to_fetch = source_override or cur["source"]
     if cur.get("source_type") == "adopted" and not source_override:
-        raise AgcBlockedError("ADOPTED_SKILL_NO_UPSTREAM", skill=skill)
+        raise AgcBlockedError("ADOPTED_SKILL_NO_UPSTREAM", skill=name)
 
     use_ref = ref if ref is not None else cur.get("ref")
     use_unlic = bool(cur.get("allow_unlicensed", False)) if allow_unlicensed is None else allow_unlicensed
     stage_root = lib_dir / ".agc-staging" / f"update-{uuid.uuid4().hex}"
     stage_root.mkdir(parents=True, exist_ok=True)
     undo_dir: Path | None = None
-    target_dir = lib_dir / "skills" / skill
+    target_dir = lib_dir / "skills" / name
     try:
         norm_src, src_type, commit = _fetch_source_to_dir(src_to_fetch, stage_root / "repo", use_ref)
         repo_dir = stage_root / "repo"
-        sk_dir, rel, _ = _select_skill_from_tree(repo_dir, skill, None if source_override else cur.get("subpath"))
+        sk_dir, rel, _ = _select_skill_from_tree(repo_dir, name, None if source_override else cur.get("subpath"))
         meta = _validate_candidate_package(sk_dir, repo_dir, use_unlic, lock, roots, lib_dir, allow_overwrite=True)
-        snap = _snapshot_dir_to_backup(lib_dir, skill, cur, verify_expected=True)
-        revs = _prune_backups(lib_dir, skill, list(cur.get("previous_revisions", [])) + [snap])
+        snap = _snapshot_dir_to_backup(lib_dir, name, cur, verify_expected=True)
         undo_dir = _promote_dir_atomically(sk_dir, target_dir)
+        revs = _prune_backups(lib_dir, name, list(cur.get("previous_revisions", [])) + [snap])
         updated = _build_lock_entry(
             meta, src_type, norm_src, rel, use_ref, commit, use_unlic, cur.get("installed_utc") or _now_iso(), revs
         )
-        lock[skill] = updated
+        lock[name] = updated
         _save_lockfile(lib_dir, lock)
         if undo_dir:
             shutil.rmtree(undo_dir, ignore_errors=True)
@@ -640,36 +660,34 @@ def update_skill(
         shutil.rmtree(stage_root, ignore_errors=True)
 
 
-def rollback_skill(lib_dir: Path, skill: str, rev_id: str | None = None) -> dict[str, Any]:
+def rollback_skill(lib_dir: Path, roots: dict[str, Path], skill: str, rev_id: str | None = None) -> dict[str, Any]:
     """Roll back a managed skill to a saved snapshot while preserving pre-rollback state for roll-forward."""
     lock = load_lockfile(lib_dir)
-    if skill not in lock:
-        raise AgcBlockedError("NOT_MANAGED_SKILL", skill=skill)
-    cur = lock[skill]
+    name = _validate_skill_name(skill)
+    if name not in lock:
+        _raise_unmanaged_or_external(lib_dir, roots, name, "NOT_MANAGED_SKILL")
+    cur = lock[name]
     revs = list(cur.get("previous_revisions", []))
     if not revs:
-        raise AgcBlockedError("NO_ROLLBACK_REVISION", skill=skill)
+        raise AgcBlockedError("NO_ROLLBACK_REVISION", skill=name)
 
     target_rev = revs[-1] if rev_id is None else next((r for r in revs if r["rev_id"] == rev_id), None)
     if target_rev is None:
-        raise AgcBlockedError("ROLLBACK_REVISION_NOT_FOUND", skill=skill, rev=rev_id)
-    bak_src = resolve_safe_path(lib_dir / ".agc-backups" / skill, target_rev["rev_id"])
+        raise AgcBlockedError("ROLLBACK_REVISION_NOT_FOUND", skill=name, rev=rev_id)
+    bak_src = resolve_safe_path(lib_dir / ".agc-backups" / name, target_rev["rev_id"])
     if not (bak_src / "SKILL.md").is_file():
-        raise AgcBlockedError("MISSING_BACKUP_SNAPSHOT", skill=skill, rev_id=target_rev["rev_id"])
+        raise AgcBlockedError("MISSING_BACKUP_SNAPSHOT", skill=name, rev_id=target_rev["rev_id"])
 
     bak_hash, bak_count = compute_package_hash(bak_src, limit_root=lib_dir / ".agc-backups")
     if bak_hash != target_rev.get("package_sha256"):
-        raise AgcBlockedError("CORRUPT_BACKUP_SNAPSHOT", skill=skill, rev_id=target_rev["rev_id"])
+        raise AgcBlockedError("CORRUPT_BACKUP_SNAPSHOT", skill=name, rev_id=target_rev["rev_id"])
 
-    new_revs = revs
-    if (lib_dir / "skills" / skill / "SKILL.md").is_file():
-        pre_snap = _snapshot_dir_to_backup(lib_dir, skill, cur, verify_expected=False)
-        new_revs = _prune_backups(lib_dir, skill, revs + [pre_snap])
-
-    target_dir = lib_dir / "skills" / skill
+    pre_snap = _snapshot_dir_to_backup(lib_dir, name, cur, verify_expected=False) if (lib_dir / "skills" / name / "SKILL.md").is_file() else None
+    target_dir = lib_dir / "skills" / name
     undo_dir: Path | None = None
     try:
         undo_dir = _promote_dir_atomically(bak_src, target_dir)
+        new_revs = _prune_backups(lib_dir, name, revs + ([pre_snap] if pre_snap else []))
         restored = {
             **cur,
             "version": target_rev.get("version") or cur.get("version"),
@@ -683,12 +701,14 @@ def rollback_skill(lib_dir: Path, skill: str, rev_id: str | None = None) -> dict
             "updated_utc": _now_iso(),
             "previous_revisions": new_revs,
         }
-        lock[skill] = restored
+        lock[name] = restored
         _save_lockfile(lib_dir, lock)
         if undo_dir:
             shutil.rmtree(undo_dir, ignore_errors=True)
         return {"status": "ROLLED_BACK", "is_authorization_or_pass": False, "skill": restored, "restored_rev_id": target_rev["rev_id"]}
     except Exception:
+        if pre_snap:
+            shutil.rmtree(lib_dir / ".agc-backups" / name / pre_snap["rev_id"], ignore_errors=True)
         if undo_dir and undo_dir.exists():
             shutil.rmtree(target_dir, ignore_errors=True)
             os.replace(undo_dir, target_dir)
@@ -699,17 +719,9 @@ def uninstall_skill(lib_dir: Path, roots: dict[str, Path], skill: str, keep_back
     """Uninstall a managed central skill while protecting external, unmanaged, and workflow-required skills."""
     lock = load_lockfile(lib_dir)
     name = _validate_skill_name(skill)
-    workflows, skills_cat = load_catalog(lib_dir, roots)
-    disc_by_name = {s["name"]: s for s in discover_skills(lib_dir, roots)["skills"]}
-
+    workflows, _ = load_catalog(lib_dir, roots)
     if name not in lock:
-        if (name in disc_by_name and disc_by_name[name]["ownership"] == "external") or (
-            name in skills_cat and skills_cat[name].get("source_root") != "library"
-        ) or _has_external_skill_on_disk(roots, name):
-            raise AgcBlockedError("EXTERNAL_RESOURCE_PROTECTED", skill=name)
-        if (lib_dir / "skills" / name).exists() or (name in disc_by_name and disc_by_name[name]["ownership"] == "unmanaged_library"):
-            raise AgcBlockedError("UNMANAGED_LIBRARY_SKILL", skill=name)
-        raise AgcBlockedError("UNKNOWN_SKILL", skill=name)
+        _raise_unmanaged_or_external(lib_dir, roots, name, "UNKNOWN_SKILL")
 
     dependents = [wf_id for wf_id, wf in workflows.items() if name in wf.get("required_skills", [])]
     if dependents:
@@ -740,7 +752,7 @@ def verify_skills(lib_dir: Path, roots: dict[str, Path], skill: str | None = Non
 
     for name in targets:
         entry = lock[name]
-        sk_dir = lib_dir / "skills" / name
+        sk_dir = resolve_safe_path(lib_dir / "skills", name)
         if not (sk_dir / "SKILL.md").is_file():
             missing.append({"name": name, "reason": "MISSING_SKILL_DIR"})
             continue

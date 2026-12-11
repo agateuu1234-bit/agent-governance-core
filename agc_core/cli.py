@@ -118,7 +118,7 @@ def _run_skill_cmd(args: argparse.Namespace, lib_res: Path, roots: dict[str, Pat
     if sc == "update":
         return 0, update_skill(lib_res, roots, args.skill, args.ref, args.source, args.allow_unlicensed)
     if sc == "rollback":
-        return 0, rollback_skill(lib_res, args.skill, args.rev)
+        return 0, rollback_skill(lib_res, roots, args.skill, args.rev)
     if sc == "uninstall":
         return 0, uninstall_skill(lib_res, roots, args.skill, args.keep_backup)
     return verify_skills(lib_res, roots, args.skill)

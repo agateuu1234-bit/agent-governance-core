@@ -13,14 +13,14 @@ Command:
 ```bash
 python3 -m unittest discover -s tests -v
 ```
-Result: **`Ran 12 tests in 2.267s — OK`** (`0` failures, `0` errors):
+Result: **`Ran 12 tests in 3.994s — OK`** (`0` failures, `0` errors):
 - `test_install_preview_rollback` (`1/1` OK) — backward compatibility preserved.
 - `test_resolver` (`7/7` OK) — existing resolution, traversal/symlink bounds, F1/F2/F5/F6 hardening, 8 negative recovery checks, pluggable workflow discovery preserved (`100%` backward compatible).
 - `test_skills_manager` (`4/4` OK):
   1. `test_vercel_v2_computed_hash_vectors_and_crlf_exclusions`: exact match against all 3 published `vercel-labs/skills` v2 `computedHash` vectors (`e3b0c442...` / count `0`, `93c36952...` / count `1`, `b22c4d22...` / count `2` with CRLF→LF + `metadata.json` + `__pycache__` exclusions) and fail-closed `UNSAFE_SYMLINK`.
   2. `test_corrupt_lockfile_fails_closed_across_all_commands`: `CORRUPT_LOCKFILE` (exit `1`) across `discover`, `resolve`, `load`, `skill list`, `skill verify`.
-  3. `test_full_lifecycle_inspect_install_discover_resolve_update_drift_rollback_uninstall`: script non-execution sentinel verified across `inspect`/`install`/`update`; full package + nested `metadata.version` preserved; non-`SKILL.md` reference update triggers `agc load` exit `3` (`DRIFTED`); symmetric `--rev` / default `rollback` restores exit `0` (`LOADED`); `skill verify` exit `0`/`3`/`1`; `uninstall --keep-backup` archives backup without touching external roots.
-  4. `test_security_license_ownership_and_atomic_staging_fail_closed`: `UNAPPROVED_GOVERNANCE_KIND` (`domain-workflow` & `integration-skill`), `DUPLICATE_RESOURCE_NAME`, `UNVERIFIED_LICENSE` + `--allow-unlicensed`, `RESTRICTED_LICENSE` (`GPL-3.0`), `SECURITY_CHECK_FAILED` (`curl | bash`), `EXTERNAL_RESOURCE_PROTECTED`, `UNMANAGED_LIBRARY_SKILL`, `adopt`, `REQUIRED_BY_WORKFLOW`, clean `.agc-staging/` invariant.
+  3. `test_full_lifecycle_inspect_install_discover_resolve_update_drift_rollback_uninstall`: script non-execution sentinel verified across `inspect`/`install`/`update`; full package + nested `metadata.version` preserved; non-`SKILL.md` reference update triggers `agc load` exit `3` (`DRIFTED`); symmetric `--rev` / default `rollback` + `10`-revision oldest rollback restores exit `0` (`LOADED`); `skill verify` exit `0`/`3`/`1`; `uninstall --keep-backup` archives backup without touching external roots.
+  4. `test_security_license_ownership_and_atomic_staging_fail_closed`: `UNAPPROVED_GOVERNANCE_KIND` (`domain-workflow` & `integration-skill`), `DUPLICATE_RESOURCE_NAME`, `UNVERIFIED_LICENSE` + `--allow-unlicensed`, `RESTRICTED_LICENSE` (`GPL-3.0` + frontmatter permissive spoof over repo GPL), `SECURITY_CHECK_FAILED` (`curl | bash` + internal-symlink security scan), `UNSAFE_SYMLINK` (out-of-package symlink rejected), path-traversal lockfile key rejected (`CORRUPT_LOCKFILE`), `EXTERNAL_RESOURCE_PROTECTED` / `UNMANAGED_LIBRARY_SKILL` across `update`/`rollback`/`uninstall`, `adopt`, `REQUIRED_BY_WORKFLOW`, clean `.agc-staging/` invariant.
 
 ---
 
@@ -32,8 +32,8 @@ Result: **`Ran 12 tests in 2.267s — OK`** (`0` failures, `0` errors):
   - `agc_core/__init__.py`: `52` non-comment LOC
   - `agc_core/__main__.py`: `5` non-comment LOC
   - `agc_core/cli.py`: `120` non-comment LOC (`_build_parser`: 64 lines, 0 branches)
-  - `agc_core/resolver.py`: `721` non-comment LOC
-  - `agc_core/skills_manager.py`: `693` non-comment LOC (max branch count `<= 9` across functions)
+  - `agc_core/resolver.py`: `723` non-comment LOC (max branch count `12`)
+  - `agc_core/skills_manager.py`: `705` non-comment LOC (max branch count `9` across functions)
 
 ---
 
@@ -51,6 +51,20 @@ Result: **`Ran 12 tests in 2.267s — OK`** (`0` failures, `0` errors):
 
 ---
 
-## 4. Antigravity Headless Sandbox Probe Summary
+## 4. Antigravity Sandbox Findings & Real-Project Trial Evidence (`agc-promo-trial`)
 
-Empirical probes on `agy 1.5.29` (`--sandbox --add-dir` and `--sandbox --settings`) confirmed that headless `agy -p --sandbox` blocks all `Bash`/`run_command` executions unconditionally (`denied_actions: [{"action": "command", "display_name": "Bash"}]`). Interactive minimal-privilege usage therefore relies on `read_file` directly for central library reads plus a prefix-matchable `"Always Allow"` allowlist rule for the locked `agc` wrapper without globally disabling the sandbox.
+### 4.1 Real-Project Dynamic Routing Trial (`agc-promo-trial`, Non-Development Task)
+Observed tool telemetry from a fresh Antigravity session in a separate real mini-program promotion worktree (`agc-promo-trial`, user prompt did **not** mention AGC):
+- Automatically read the shared `agc-integration` skill.
+- Executed `agc discover` and `agc resolve`.
+- Classified the task accurately as `non-development` across `marketing`, `growth`, and `research` domains; selected `resource-routing`; read both `default-workflow` and `resource-routing`; continued project analysis and promotion research in the **same session** without triggering software development workflow gates.
+- Confirmed limitations & observations (preserved without redundant re-testing):
+  1. First `agc discover` call failed with `No module named agc_core` under macOS sandbox before succeeding on the second attempt (root cause & least-privilege fix below).
+  2. Existing 21 skills lacked marketing/growth/content skills — directly confirming Track B's value.
+  3. Shared Integration Skill was read twice consecutively (minor observation; no complex deduplication mechanism added).
+  4. Automatic snapshot save/resume and real high-token LLM auto-compaction were not exercised in this trial.
+
+### 4.2 Root Cause of `No module named agc_core` & Minimal-Privilege Sandbox Fix
+- **Empirical Headless Probe (`agy 1.5.29`):** `--sandbox --add-dir` and `--sandbox --settings` probes confirmed `agy -p --sandbox` blocks all `Bash`/`run_command` executions unconditionally (`denied_actions: [{"action": "command", "display_name": "Bash"}]`).
+- **Root Cause Reproduction (`cd /tmp && <HOME>/.local/bin/agc --help` in Standard Sandbox Mode):** Exit `1`, `No module named agc_core`. On macOS, Seatbelt (`sandbox-exec`) blocks reading paths outside the active workspace, `/tmp`, and system toolchains by default — hiding `<HOME>/.local/share/agc/releases/...` (`PYTHONPATH`), the central library, and external `--source-root` paths on attempt 1; attempt 2 succeeded only after sandbox bypass. (Future wrapper hardening note: invoke `python3 -P` so CWD `./agc_core` cannot shadow the locked release when invoked from the AGC source repo.)
+- **Official Native Least-Privilege Recommendation (`https://antigravity.google/docs/sandbox.md`, *"CLI permissions integration"*):** Add read-only `read_file(<abs-path>)` allow rules in `<HOME>/.gemini/antigravity-cli/settings.json` (`permissions.allow`) for `<HOME>/.local/bin/agc`, `<HOME>/.local/share/agc`, and read-only external `--source-root` directories so macOS Seatbelt mounts them **read-only inside the sandbox**. Read-only commands (`discover`, `resolve`, `load`) then succeed on attempt 1 inside Standard Sandbox Mode with zero network access, zero outside-workspace writes, and zero global sandbox disabling (only mutating/network commands such as `skill install`/`update` ever need outside-sandbox approval). Live settings were **not** modified by this session.
