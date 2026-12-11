@@ -23,10 +23,10 @@
 
 ## `D-003` — Permissive Open-Source License Evaluation (`MIT` vs `Apache-2.0`)
 - **Date:** 2026-12-11
-- **Status:** `PROVISIONAL / UNDER EVALUATION`
-- **Evidence Tier:** `E1`/`E2` (pending `WP-01` dependency audit)
-- **Decision:** Defer adding a `LICENSE` file until `WP-01` completes compatibility checks across all candidate reusable components and dependencies, evaluating **MIT** vs **Apache-2.0** (noting prior baseline `rulesync` and `vercel-labs/skills` are MIT, `skill-canvas` is Apache-2.0, `cc-wf-studio` root is AGPL-3.0 [excluded], and `antigravity-review-routing` currently has no license file). Present final recommendation at the Phase 3 checkpoint (or escalate earlier if commercial/irreversible licensing decisions arise).
-- **Rationale:** Avoids choosing a license prematurely before dependency compatibility and reuse boundaries are fully mapped.
+- **Status:** `UNDER EVALUATION (WP-01 AUDIT COMPLETE)`
+- **Evidence Tier:** `E1`/`E2` (`WP-01` SPDX & dependency compatibility audit)
+- **Decision:** Both **`MIT`** and **`Apache-2.0`** pass `WP-01` ecosystem compatibility checks: `orca`, `t3code`, `rulesync`, `vercel-labs/skills`, `agentsmd/agents.md`, and `microsoft/agent-governance-toolkit` are `MIT`; `agentskills/agentskills`, `bernstein`, and `skill-canvas` are `Apache-2.0`; `cc-wf-studio` (`AGPL-3.0`) is excluded; `antigravity-review-routing`, `ed-orchestrate`, and `AgentMakefile` have no `LICENSE` file and therefore cannot have source code copied into AGC. Defer final choice between **`Apache-2.0`** (explicit patent grant, clean bidirectional fit with both `MIT` and `Apache-2.0` tools) and **`MIT`** (dominant CLI/TS convention) to the Phase 3 Checkpoint (`WP-03`) once implementation footprint is decided.
+- **Rationale:** Ensures zero incompatible copyleft or unlicensed code enters the public repository while tying final license selection to the approved Phase 3 architecture.
 
 ## `D-004` — Prior Research Reuse & Non-Duplication Policy
 - **Date:** 2026-12-11
@@ -41,3 +41,13 @@
 - **Evidence Tier:** `E2`
 - **Decision:** Keep the repository minimal and documentation-focused through Phase 0 (`WP-00`). Do not create application source trees, monorepos, CLI/adapter frameworks, schemas, or databases before `WP-01` (Prior Art) and `WP-02` (Native Harness Experiments `E01`–`E08`) provide `E3`/`E4` evidence, and stop at the Phase 3 Architecture Decision Checkpoint for independent review and user approval before any Phase 4 PoC or Phase 5 MVP build.
 - **Rationale:** Enforces YAGNI/KISS, prevents premature abstraction, and allows research evidence to dictate whether AGC should be a pure skill/pattern, lightweight tool, extension of an existing project, or `NO-GO`.
+
+## `D-006` — `WP-01` Prior-Art Reuse vs. Build-Gap Finding
+- **Date:** 2026-12-11
+- **Status:** `ACCEPTED (RESEARCH FINDING — PENDING WP-02 E3/E4 VALIDATION)`
+- **Evidence Tier:** `E1`/`E2` (`docs/PRIOR_ART_RESEARCH.md`)
+- **Decision:** Confirm via 11-project evaluation that **no existing open-source tool already fulfills AGC's core goals** (dynamic per-task workflow/skill resolution, open-ended domain routing preserving dev gates, 5-state skill lifecycle verification, and recursive review-budget/evidence inheritance). Adopt a **Compose-and-Reuse** posture:
+  1. Reuse `Agent Skills` (`SKILL.md` progressive disclosure) and `AGENTS.md` as primary artifact formats rather than inventing bespoke formats.
+  2. Treat `orca` and `t3code` as orchestrator peers rather than rebuilding orchestration; reuse `t3code`'s `resolveRuntimeMode` and `AGT`'s `ScopeChain` monotonic narrowing semantics as design references.
+  3. Do not treat fail-open CLI hooks (`agy`/`codex` subprocess hooks) or advisory Markdown as security boundaries where OS sandboxes or stripped tool allowlists are required.
+- **Rationale:** Grounds `WP-02` experiments in real harness capabilities and prevents duplicating static file sync (`rulesync`), package installation (`vercel-labs/skills`), or orchestrator runtimes (`orca`/`t3code`).

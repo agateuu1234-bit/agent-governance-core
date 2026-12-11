@@ -1,9 +1,9 @@
 # Project Status — Agent Governance Core (AGC)
 
 - **Last Updated:** 2026-12-11
-- **Current Phase:** `Phase 0 — Initialization` (`WP-00`)
+- **Current Phase:** `Phase 1 — Prior Art & Harness Capability Pre-Discovery` (`WP-01`)
 - **Repository:** `agateuu1234-bit/agent-governance-core` (Public)
-- **Active Branch:** `phase0/init` (branched from `main` @ `14b815f6a136e4c86bc93bd1bdfd595f96fab70a`)
+- **Active Branch:** `phase1/prior-art` (branched from `phase0/init` @ `675e1860fcafa61960c6183af6753f9adfdef296`)
 - **PR / Review State:** Open PRs: `0` | Independent Review Rounds Used: `0` (Phase 3 Spec/Architecture Review pending `WP-03`)
 
 ---
@@ -12,9 +12,9 @@
 
 | ID | Phase | Status | Notes |
 |---|---|---|---|
-| **WP-00** | Phase 0 — Initialization | `COMPLETED_PENDING_PLANNER_REVIEW` | Public GitHub repo created; baselines ingested in isolated scratch; Charter, Requirements Baseline, Baseline Synthesis, Roadmap, Status, and Decision Log authored. |
-| **WP-01** | Phase 1 — Prior Art | `PENDING` | Awaits planner task breakdown using `WP-00` baseline synthesis. |
-| **WP-02** | Phase 2 — Harness Experiments | `PENDING` | Awaits `WP-01` findings and `E01`–`E08` experiment plan. |
+| **WP-00** | Phase 0 — Initialization | `DONE` | Public GitHub repo created; baselines ingested in isolated scratch; Charter, Requirements Baseline, Baseline Synthesis, Roadmap, Status, and Decision Log pushed on `phase0/init`. |
+| **WP-01** | Phase 1 — Prior Art | `COMPLETED_PENDING_PLANNER_REVIEW` | Evaluated 11 standards/prior-art repos & community issues (`E1`/`E2`), audited SPDX compatibility, and captured `E1`/`E2` capability surface matrix for `agy 1.5.28`, `omp/19.1.1`, and `codex-cli 0.171.0` (`docs/PRIOR_ART_RESEARCH.md`, `docs/HARNESS_CAPABILITY_MATRIX.md`). |
+| **WP-02** | Phase 2 — Harness Experiments | `PENDING` | Awaits planner `E01`–`E08` runtime experiment plan informed by `WP-01` isolation findings. |
 | **WP-03** | Phase 3 — Architecture & Checkpoint | `PENDING` | Mandatory STOP & consolidated report to user upon completion. |
 
 ---
@@ -39,13 +39,13 @@ Observed locally during `WP-00` initialization (exact CLI versions):
 
 | ID | Hypothesis Summary | Current Evidence | Status |
 |---|---|---|---|
-| **H1** | Governance decoupled from Orchestration | `E0` | `UNVERIFIED` |
-| **H2** | Multi-scope Governance & dynamic task re-resolution | `E0` | `UNVERIFIED` |
-| **H3** | Open-ended pluggable domain workflows + Default fallback + preserved dev gates | `E0` (partial context from prior `T05` showing `cc-wf-studio`/`skill-canvas` lack dir-based auto-discovery) | `UNVERIFIED` |
-| **H4** | Central logical Governance & Skill Library (`Stored`/`Available`/`Assigned`/`Loaded`/`Applied`) | `E0` (`rulesync` & `vercel-labs/skills` static sync/lockfile verified at `E3`/`E4` in prior research; dynamic 5-state lifecycle untested) | `UNVERIFIED` |
-| **H5** | Minimal verifiable Governance Package + LLM/deterministic split | `E0` (`review-models.yaml` provides reference manifest precedent; `T08` confirmed static tools lack semantic conflict checks) | `UNVERIFIED` |
-| **H6** | Role-based & recursive governance inheritance & budget preservation | `E0` | `UNVERIFIED` |
-| **H7** | Runtime verification & fail-closed security controls | `E0` (`omp_review` read-only overlay verified in prior WP-05; cross-harness enforcement & drift untested) | `UNVERIFIED` |
+| **H1** | Governance decoupled from Orchestration | `E2` (boundary verified in `orca`, `t3code`, `bernstein` vs AGC gap; runtime `E3` pending) | `IN_PROGRESS` |
+| **H2** | Multi-scope Governance & dynamic task re-resolution | `E1`/`E2` (static layers mapped; dynamic task/session switches unverified) | `IN_PROGRESS` |
+| **H3** | Open-ended pluggable domain workflows + Default fallback + preserved dev gates | `E1`/`E2` (`agy` `skills.json`/`rules.json` triggers mapped; isolated `E06` pending) | `IN_PROGRESS` |
+| **H4** | Central logical Governance & Skill Library (`Stored`/`Available`/`Assigned`/`Loaded`/`Applied`) | `E1`/`E2` (`agentskills.io` + `rulesync`/`skills` gaps mapped; 5-state lifecycle untested) | `IN_PROGRESS` |
+| **H5** | Minimal verifiable Governance Package + LLM/deterministic split | `E2` (`t3code` `OrchestratorMcpDelegateTaskInput` & `AGT` spec patterns analyzed; schema deferred to `WP-03`) | `IN_PROGRESS` |
+| **H6** | Role-based & recursive governance inheritance & budget preservation | `E2` (monotonic narrowing verified in `t3code` `delegatedTaskModes.ts` & `AGT` `ScopeChain`; multi-hop review budget untested) | `IN_PROGRESS` |
+| **H7** | Runtime verification & fail-closed security controls | `E1`/`E2` (cli flags mapped; `agy`/`codex` hooks documented fail-open; `omp` natives cache observed; runtime `E3` pending) | `IN_PROGRESS` |
 
 ---
 
@@ -76,8 +76,9 @@ Observed locally during `WP-00` initialization (exact CLI versions):
 
 - **Current Blockers:** None.
 - **Key Open Risks to Watch:**
-  - `antigravity-review-routing` currently has no `LICENSE` file; clarify licensing boundaries before reusing/deriving files publicly.
-  - Native `agy`, `omp`, and `codex` isolation/override boundaries are not yet verified at `E3`/`E4` for concurrent roles and recursive delegation (`E03`–`E05`).
+  - `antigravity-review-routing` and `edmret/ed-orchestrate` currently have no `LICENSE` file; treat them strictly as test targets / architectural inspiration and do not copy code.
+  - `agy 1.5.28` built-in docs (`~/.gemini/config/`, `PreToolUse`) conflict with `microsoft/agent-governance-toolkit` (`$ANTIGRAVITY_CLI_HOME/.antigravity/`, `BeforeTool`); exact runtime home isolation and hook precedence must be verified in `WP-02` before spawning concurrent sessions.
+  - Both `agy` and `codex` command hooks are documented as failing open on timeout/error, and `omp/19.1.1` requires a writable `~/.omp/natives/19.1.1` directory at startup; `WP-02` (`E04`, `E07`) must verify native tool/sandbox enforcement (`omp --tools=...`, `codex -s read-only`) separately from advisory prompts/hooks.
 - **Next Directly Actionable Step:**
-  1. Complete `WP-00` privacy scan, link check, commit, and push `phase0/init`.
-  2. Hand back to planner with baseline synthesis to plan `WP-01` (Prior Art & Technical Landscape) and `WP-02` (`E01`–`E08` experiments).
+  1. Complete `WP-01` privacy scan, link check, commit, and push `phase1/prior-art`.
+  2. Hand back to planner (`enter_plan_mode`) with `WP-01` findings to design `WP-02` (`E01`–`E08` isolated runtime experiments).

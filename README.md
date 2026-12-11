@@ -18,7 +18,7 @@ Modern single-agent and multi-agent setups frequently couple governance rules ti
 
 ## Project Status & Methodology
 
-- **Current Phase:** **Phase 0 — Project Initialization & Baseline Synthesis** (on branch `phase0/init`).
+- **Current Phase:** **Phase 1 — Prior Art & Harness Capability Pre-Discovery** (on branch `phase1/prior-art`).
 - **Methodology:** Research-driven development. Phases 0–3 cover baseline synthesis, prior-art landscape analysis, isolated native harness experiments (`E01`–`E08`), and architecture decision / independent review before any MVP commitment or formal implementation.
 - **Evidence Standard:** Architectural claims are explicitly graded (`E0` unverified through `E4` end-to-end verified with representative fixtures). Hypotheses remain marked `UNVERIFIED` until backed by reproducible runtime experiments.
 
@@ -38,6 +38,8 @@ AGC is **not**:
 | [docs/CHARTER.md](docs/CHARTER.md) | Mission, non-goals, architectural hypotheses (`H1`–`H7`), target harnesses, experimental scenarios (`E01`–`E08`), and evidence rubric |
 | [docs/REQUIREMENTS_BASELINE.md](docs/REQUIREMENTS_BASELINE.md) | Authoritative durable requirements, constraints, authorization boundaries, and expected deliverables |
 | [docs/BASELINE_SYNTHESIS.md](docs/BASELINE_SYNTHESIS.md) | Synthesis of the existing governance baseline (`antigravity-review-routing`), sanitized prior research conclusions, and non-duplication map |
+| [docs/PRIOR_ART_RESEARCH.md](docs/PRIOR_ART_RESEARCH.md) | `WP-01` prior-art & standards evaluation, reuse vs. build-gap analysis, community pain points, and license audit |
+| [docs/HARNESS_CAPABILITY_MATRIX.md](docs/HARNESS_CAPABILITY_MATRIX.md) | `WP-01` `E1`/`E2` capability pre-discovery matrix for `agy`, `omp`, and `codex`, plus `WP-02` isolation test targets |
 | [ROADMAP.md](ROADMAP.md) | Research-driven roadmap (Phases 0–5) and structured work packages (`WP-00`–`WP-03`) |
 | [PROJECT_STATUS.md](PROJECT_STATUS.md) | Recoverable project state, hypothesis/scenario trackers, budget status, and next actions |
 | [DECISION_LOG.md](DECISION_LOG.md) | Recorded architectural and governance decisions with rationale and evidence tier |
