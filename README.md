@@ -27,7 +27,7 @@ When a user interacts normally with a supported agent (such as Antigravity or OM
 | **Existing Workflows & Skills** | `workflow-routing`, `review-routing`, `engineering-quality`, `Superpowers`, etc. | Software engineering stages, TDD, code quality checks, independent reviewer selection, and review budgets |
 | **Native Harness / OS** | Harness sandboxes, tool allowlists | Runtime filesystem, shell, network, and read-only tool enforcement |
 
-**Explicit Non-Goals (v0.1):** AGC Core does **not** call LLM APIs, launch agents, replace orchestrators, schedule tasks, reimplement `review-routing` or review budgets, manage a database/CAS/daemon/MCP server, parse full YAML, or provide a GUI (planned separately as optional future `AGC Studio`).
+**Explicit Non-Goals (Core CLI):** AGC Core does **not** call LLM APIs, launch agents, replace orchestrators, schedule tasks, reimplement `review-routing` or review budgets, parse full YAML, or require any running background daemon or database. The optional local **AGC Studio** desktop UI (`agc_studio` / `agc-studio`, Track C candidate) reads and writes the exact same central library through `agc_core` directly without altering CLI or agent behavior when closed.
 
 `RESOLVED`, `LOADED`, `DISCOVERED`, and `.agc/tasks/*.json` outputs are advisory resolution and integrity checks (`is_authorization_or_pass: false`) — never user authorization, OS security enforcement, or independent Review `PASS`.
 
@@ -54,6 +54,9 @@ python3 -m agc_core --library examples/library load \
 python3 -m agc_core --library examples/library skill list
 python3 -m agc_core --library examples/library skill inspect --source <owner/repo> --skill <name>
 python3 -m agc_core --library examples/library skill verify
+
+# Optional local desktop GUI sharing the exact same central library (Track C)
+python3 -m agc_studio --library examples/library --window
 ```
 
 CLI exit codes:
@@ -77,7 +80,8 @@ CLI exit codes:
 
 - **Install, Preview & Rollback Guide:** [`docs/INSTALL_AND_ROLLBACK.md`](docs/INSTALL_AND_ROLLBACK.md)
 - **Central Skills Lifecycle Guide (`Track B`):** [`docs/SKILLS_LIFECYCLE.md`](docs/SKILLS_LIFECYCLE.md)
-- **Plans & Verification Reports:** [`docs/V0_1_IMPLEMENTATION_PLAN.md`](docs/V0_1_IMPLEMENTATION_PLAN.md), [`docs/TRACK_B_IMPLEMENTATION_PLAN.md`](docs/TRACK_B_IMPLEMENTATION_PLAN.md), [`docs/VERIFICATION_TRACK_B.md`](docs/VERIFICATION_TRACK_B.md)
+- **AGC Studio Optional Local GUI (`Track C`):** [`docs/AGC_STUDIO.md`](docs/AGC_STUDIO.md)
+- **Plans & Verification Reports:** [`docs/V0_1_IMPLEMENTATION_PLAN.md`](docs/V0_1_IMPLEMENTATION_PLAN.md), [`docs/TRACK_B_IMPLEMENTATION_PLAN.md`](docs/TRACK_B_IMPLEMENTATION_PLAN.md), [`docs/VERIFICATION_TRACK_B.md`](docs/VERIFICATION_TRACK_B.md), [`docs/TRACK_C_IMPLEMENTATION_PLAN.md`](docs/TRACK_C_IMPLEMENTATION_PLAN.md), [`docs/VERIFICATION_TRACK_C.md`](docs/VERIFICATION_TRACK_C.md)
 - **Roadmap & Future Tracks:** [`ROADMAP.md`](ROADMAP.md)
 - **Project Status & Decision Log:** [`PROJECT_STATUS.md`](PROJECT_STATUS.md), [`DECISION_LOG.md`](DECISION_LOG.md)
 - **License:** [`Apache-2.0`](LICENSE)

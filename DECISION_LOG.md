@@ -79,7 +79,20 @@
 
 ## `D-013` — Central Skills Lifecycle Design (`WP-TB-01`, `feat/track-b-skills-lifecycle`)
 - **Date:** 2026-12-11
-- **Status:** `ACCEPTED (TB-PLAN L2 PASS 2/6; WP-03 HELD BLOCKED)`
+- **Status:** `ACCEPTED (TB-PLAN L2 PASS 2/6; TB-PREPR PASS 4/6; MERGED PR #2 @ e51fa49)`
 - **Evidence Tier:** `E2`/`E3`/`E4`
 - **Decision:** Implement Track B Central Skills Lifecycle Management (`agc_core/skills_manager.py`, `agc skill <list|search|inspect|install|adopt|update|rollback|uninstall|verify>`) using Python `>= 3.11` stdlib + hermetic system `git` CLI (`0` new runtime deps, `$0.00`), reusing the `vercel-labs/skills` v2 `computedHash` algorithm, `<library>/skills-lock.json` (`agc-skills-lock/v1`), tri-state ownership (`managed` / `unmanaged_library` / `external`), fail-closed license and static security gates, hidden atomic `.agc-staging/`, symmetric `10`-revision `.agc-backups/`, and full-package `package_sha256` drift detection in `agc load`.
 - **Rationale:** Delivers deterministic single-copy central skill lifecycle management directly reusable by future `AGC Studio` UI without installing Node/npm runtime dependencies or creating `Agent × Skill` copies.
+
+## `D-014` — Native Integration Governance Semantics & `v0.2.1` Locked Upgrade (`PR #3 @ d8c5ee2`)
+- **Date:** 2026-12-12
+- **Status:** `ACCEPTED (L2 REVIEW PASS 1/6; MERGED PR #3; LIVE UPGRADE v0.2.1-d8c5ee2)`
+- **Evidence Tier:** `E2`/`E4` (paired with `Prj_Review` PR #16/`348cb22` & PR #17/`ed0cfa9`)
+- **Decision:** Restore explicit `Superpowers` / `workflow-routing` / `engineering-quality` / `review-routing` hierarchy, restrict mandatory path reads strictly to `workflows`, `required_skills`, and `selected_skills` (treating `optional_skills` as on-demand candidates per stage), give recovery precedence over routine continuation on session switch/compaction while documenting honest best-effort compaction detection limits, and publish immutable release `v0.2.1-d8c5ee2` without modifying `agc_core` Python source or native Sandbox/Reviewer permissions.
+
+## `D-015` — Track C: Optional Local `AGC Studio` GUI Architecture (`WP-TC-01`, `feat/track-c-agc-studio-gui`)
+- **Date:** 2026-12-12
+- **Status:** `ACCEPTED (TC-PLAN L2 PASS 2/6; WP-03 HELD BLOCKED)`
+- **Evidence Tier:** `E2`/`E4` (`docs/TRACK_C_IMPLEMENTATION_PLAN.md`, `docs/VERIFICATION_TRACK_C.md`)
+- **Decision:** Build `AGC Studio` as an isolated `agc_studio/` package on top of Python `>= 3.11` stdlib `http.server.ThreadingHTTPServer` + static HTML/CSS/vanilla JS (`dependencies = []`, `$0.00` cash), reusing `agc_core.resolver` and `agc_core.skills_manager` directly without modifying `agc_core/`. Enforce loopback-only binding, Host/Origin validation, 256-bit ephemeral token exchanged for `HttpOnly; SameSite=Strict` cookie + `X-AGC-CSRF` header, CSP, `resolve_safe_path` bundle inspection, non-reentrant `.agc-lock` delegation to `skills_manager`, and read-only workflow/governance/agent views that never touch native permissions or Reviewer flags.
+- **Rationale:** Satisfies optional visual central-library management with zero daemon, zero Electron/Node bloat, zero `Agent × Skill` copy matrix, and complete CLI parity even when Studio is closed.
