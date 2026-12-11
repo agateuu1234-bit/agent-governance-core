@@ -11,9 +11,9 @@
 | **Phase 0 — Initialization** (`WP-00`) | Public GitHub repo creation, Charter, Requirements Baseline, Baseline Synthesis, Roadmap, Project Status, Decision Log | Clean privacy audit; branch `phase0/init` pushed; planner review | **DONE (`phase0/init`)** |
 | **Phase 1 — Prior Art & Technical Landscape** (`WP-01`) | Open-source standards & projects (`Agent Skills`, `AGENTS.md`, `AgentMakefile`, Orca, T3 Code, `ed-orchestrate`, `microsoft/agent-governance-toolkit`, etc.), reuse vs gap matrix, community demand/differentiation | Verifiable citations, license/maintenance audit, non-duplication evidence matrix | **DONE (`phase1/prior-art`)** |
 | **Phase 2 — Native Harness Experiments** (`WP-02`) | Isolated runtime experiments (`E01`–`E08`) across `agy`, `omp`, and `codex` with reproducible scripts, fixtures, sanitized logs, and diffs | Empirical `E3`/`E4` evidence for each hypothesis `H1`–`H7` and scenarios `E01`–`E08` | **DONE (`phase2/experiments`)** |
-| **Phase 3 — Architecture, Review & GO/NO-GO** (`WP-03`) | Alternatives comparison (Skill-only vs Skill+CLI vs Library vs Orchestrator integration vs OSS extension vs custom), Scope/Package/Inheritance/Verification specs, Independent Spec/Design Review, Consolidated Checkpoint Report | Independent `PASS` under `review-routing`; **Mandatory STOP & User Checkpoint** | **STOPPED AT CHECKPOINT (`6/6` Auto Review Cap Reached: `R6 REVISE`, 5 residual items; Awaiting User Approval)** |
-| **Phase 4 — Minimal Proof of Concept** | Isolated runtime PoC validating selected mechanism with existing coordinator (no full orchestrator) | Explicit user **GO** approval after Phase 3 | **NOT Authorized Yet** |
-| **Phase 5 — Minimal Viable Product (MVP)** | Documented, tested, bounded MVP with safe file ops, runtime checks, rollback, independent Pre-PR Review, and PR delivery | Explicit user **GO** approval & approved MVP scope | **NOT Authorized Yet** |
+| **Phase 3 — Architecture, Review & GO/NO-GO** (`WP-03`) | Simplified `0.3.0` Passive CLI + Integration Skill architecture, `Apache-2.0` [`LICENSE`](LICENSE), Round 6–8 independent adversarial review (`8/8` reached) | Independent `PASS` under user-extended `WP-03` budget (`8` max rounds) | **BLOCKED (`8/8` Cap Reached: `R8 CHANGES_REQUIRED` — Stopped Cleanly)** |
+| **Phase 4 — Minimal Proof of Concept** | Isolated runtime PoC (`P01`–`P09`, `<= 600` LOC core-only Python stdlib target; helpers/skills/tests tracked separately) with existing coordinator, no daemon/CAS/orchestrator | Conditional GO gated strictly upon Phase 3 `PASS` / user disposition | **BLOCKED (Awaiting User Disposition of `WP-03` `8/8` Stop)** |
+| **Phase 5 — Minimal Viable Product (MVP)** | Bounded MVP docs, automated tests, rollback, Pre-PR Review & PR delivery | Separate future explicit user **GO** approval after Phase 4 | **HOLD (Requires Post-Phase-4 Authorization)** |
 
 ---
 
@@ -22,7 +22,7 @@
 > **Session & Context Discipline (`workflow-routing` §6):** Large independent work packages (`WP-01`, `WP-02`, `WP-03`) should evaluate fresh-session handoff at package boundaries whenever context capacity or isolation requires it, preserving zero-ambiguity state in `PROJECT_STATUS.md`.
 
 ### `WP-00` — Phase 0 Initialization & Baseline Ingestion
-- **Objective & Scope:** Create public GitHub repo `agateuu1234-bit/agent-governance-core`, establish `phase0/init` branch, ingest `antigravity-review-routing` and sanitized prior Governance Studio research (`archive/research-artifacts`), and write durable project initialization records.
+- **Objective & Scope:** Create public GitHub repo `agateuu1234-bit/agent-governance-core`, establish `phase0/init` branch, ingest `antigravity-review-routing` and sanitized prior Governance Studio research conclusions, and write durable project initialization records.
 - **Requirement Mapping:** Mission §1–§3, §8 (Phase 0), §11, §13.
 - **Dependencies:** None.
 - **Deliverables:** `.gitignore`, `README.md`, `docs/CHARTER.md`, `docs/REQUIREMENTS_BASELINE.md`, `docs/BASELINE_SYNTHESIS.md`, `ROADMAP.md`, `PROJECT_STATUS.md`, `DECISION_LOG.md`.
@@ -63,4 +63,4 @@
 - **Authorization & Resource Limits:** `$0` incremental cash; existing `review-routing` reviewer pools only (`review-models.yaml`); strict reviewer read-only isolation.
 - **Applicable Checks / Reviews:** Mandatory independent adversarial review under `review-routing` (L2/L3) before presenting final Phase 3 recommendation.
 - **Git / PR Strategy:** Dedicated branch (`phase3/architecture`); do not merge formal dev PRs without explicit user authorization.
-- **Handoff / Stop Criteria:** **MANDATORY STOP** at Phase 3 Checkpoint; present consolidated report to user and await explicit approval before Phase 4/5.
+- **Handoff / Stop Criteria:** Pre-authorized conditional transition to isolated Phase 4 PoC (`P01`–`P09`) occurs upon formal `WP-03` independent `PASS` (without lifting `Phase 5 MVP` `HOLD`); if Round 8 also fails to `PASS`, stop cleanly as `BLOCKED` and report remaining blockers without exceeding 8 rounds.

@@ -1,10 +1,10 @@
 # Project Status — Agent Governance Core (AGC)
 
 - **Last Updated:** 2026-12-11
-- **Current Phase:** `Phase 3 — Architecture Synthesis, Adversarial Review & Checkpoint` (`WP-03`)
-- **Repository:** `agateuu1234-bit/agent-governance-core` (Public)
+- **Current Phase:** `Phase 3 — Simplified 0.3.0 Architecture Revision & Review Closure` (`WP-03`)
+- **Repository:** `agateuu1234-bit/agent-governance-core` (Public, `Apache-2.0`)
 - **Active Branch:** `phase3/architecture` (branched from `phase2/experiments` @ `613f9ce84ae57120ebad9d08a17326fc4de3d332`)
-- **PR / Review State:** Open PRs: `0` | Independent Review Rounds Used: `6/6` (`L2` `openai-codex/gpt-6.2-sol`; Rounds 1–6 `REVISE` — converged to `5` remaining precision items at automatic `6/6` cap)
+- **PR / Review State:** Open PRs: `0` | Independent Review Rounds Used: `8/8` (`L2` `openai-codex/gpt-6.2-sol`; Rounds 1–6 `REVISE`; user extended `WP-03` budget to `8`; Round 7 `CHANGES_REQUIRED`; Round 8 `CHANGES_REQUIRED` — **STOPPED at `8/8` cap**)
 
 ---
 
@@ -15,7 +15,7 @@
 | **WP-00** | Phase 0 — Initialization | `DONE` | Public GitHub repo created; baselines ingested in isolated scratch; Charter, Requirements Baseline, Baseline Synthesis, Roadmap, Status, and Decision Log pushed on `phase0/init`. |
 | **WP-01** | Phase 1 — Prior Art | `DONE` | Evaluated 11 standards/prior-art repos & issues (`E1`/`E2`), audited SPDX compatibility, and captured `E1`/`E2` capability matrix on `phase1/prior-art`. |
 | **WP-02** | Phase 2 — Harness Experiments | `DONE` | Executed `P0` + `E01`–`E08` across `agy 1.5.28`, `omp/19.1.1`, `codex-cli 0.171.0`; upgraded `HARNESS_CAPABILITY_MATRIX.md` to `E3`/`E4`, authored `docs/EXPERIMENT_REPORT.md` & `experiments/README.md` (`live_config_unchanged: true`, `$0.00` incremental cash). |
-| **WP-03** | Phase 3 — Architecture & Checkpoint | `BLOCKED_AT_REVIEW_CAP_6_OF_6 — AWAITING_USER_CHECKPOINT` | Authored Deliverables #5–#10 & #12 (`ARCHITECTURE_DESIGN.md`, `ADR_AND_MVP_SCOPE.md`, `PHASE3_REVIEW_AND_CHECKPOINT.md`); completed 6/6 L2 independent review rounds (`R6: REVISE` with 5 residual formal-spec items). Stopped at automatic review cap per `review-routing`; awaiting user GO/NO-GO & review-closure decision. |
+| **WP-03** | Phase 3 — Architecture & Closure | `BLOCKED_AT_EXTENDED_CAP_8_OF_8` | Adopted `Apache-2.0` ([`LICENSE`](LICENSE)); simplified architecture to `0.3.0`; closed R6 `#1`–`#2` and R7 P2 `#5`; Round 8 (`8/8`) returned `CHANGES_REQUIRED` on 4 remaining spec/verifier items + release-doc sync ([`docs/PHASE3_REVIEW_AND_CHECKPOINT.md`](docs/PHASE3_REVIEW_AND_CHECKPOINT.md) §11.1). Stopped cleanly at `8/8` cap; Phase 4 remains gated / not started. |
 
 ---
 
@@ -74,10 +74,9 @@ Observed locally during `WP-00` initialization (exact CLI versions):
 
 ## 6. Blockers, Risks & Next Action
 
-- **Current Blockers:** None.
+- **Current Blockers:** **`WP-03` `BLOCKED_AT_EXTENDED_CAP_8_OF_8` (`CHANGES_REQUIRED` at Round 8/8):** Remaining items are (1) require coordinator §6.2 pre-dispatch freshness check *before* Mode A handoff in `ARCHITECTURE_DESIGN.md` §5.3 (`Partial`), (2) require complete strictly-typed `gate_review_state` fields and literal `bool` extension in `can_dispatch_review_round` plus explicit single-extension & once-only counting rule in §6.1 (`Open`), (3) reject Python `0`/`1` ints via `is False` / `isinstance(..., bool)` in `validate_work_class_routing` (`Partial`), (4) assert `PINNED_LITERALS["spec_artifact_sha256"]` and strict §4.2 doc-sync requirement in `verify_spec_vector_v03.py` (`Partial`), and (5) minor release/status/`<= 600` core-only/anchor polish (`Partial`).
 - **Key Open Risks to Watch:**
   - `antigravity-review-routing` and `edmret/ed-orchestrate` have no `LICENSE` file; keep them strictly as test targets / architectural inspiration and do not copy code.
-  - Native harness gaps confirmed in `WP-02`: `agy --mode plan --sandbox` terminates turns cleanly-empty on denied `run_command`; `agy ro-reviewer` rejects relative paths; `codex` still reads `~/.codex/plugins/cache/` under `--ignore-user-config`; NL rule precedence is probabilistic (`E07`). Phase 3 architecture MUST pair declarative files with deterministic validator checks (`verify_contract` pattern) and OS/tool isolation.
+  - Native harness gaps confirmed in `WP-02`: `agy --mode plan --sandbox` terminates turns cleanly-empty on denied `run_command`; `agy ro-reviewer` rejects relative paths; `codex` still reads `~/.codex/plugins/cache/` under `--ignore-user-config`; NL rule precedence is probabilistic (`E07`).
 - **Next Directly Actionable Step:**
-  1. **STOP at Mandatory Phase 3 Checkpoint:** Present the consolidated 11-section Phase 3 Report ([`docs/PHASE3_REVIEW_AND_CHECKPOINT.md`](docs/PHASE3_REVIEW_AND_CHECKPOINT.md)) to the user covering repository/branches, `E3`/`E4` findings, Option B architecture, license recommendation (`Apache-2.0` vs `MIT`), bounded Phase 4/5 scope, and honest `6/6` `review-routing` outcome (`R6: REVISE` + 5 residual items).
-  2. Await explicit user authorization on: (a) closing the 5 Round 6 formal-spec findings via user-extended Round 7 (`7/8`) / L3 audit, (b) `Apache-2.0` vs `MIT` license selection (`D-003`), and (c) GO/NO-GO for the isolated Phase 4 PoC.
+  1. **STOP at `8/8` Extended Cap:** Present the `WP-03` `BLOCKED_AT_EXTENDED_CAP_8_OF_8` status, Round 8 findings, and `phase3/architecture` commit to the user for explicit disposition (do not request Round 9 or enter Phase 4).

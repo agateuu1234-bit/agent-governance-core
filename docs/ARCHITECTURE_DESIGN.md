@@ -1,290 +1,300 @@
-# Agent Governance Core (AGC) — Phase 3 Architecture Design
+# Agent Governance Core (AGC) — Phase 3 Architecture Design (`0.3.0`)
 
-> **Status:** Revised Phase 3 Design (Updated after Independent L2 Adversarial Review Rounds 1–5)  
+> **Status:** Revised Phase 3 Design (`0.3.0` — Simplified Passive Governance Resolution Architecture)  
+> **Supersedes Historical Draft:** Supersedes the over-engineered `0.2.0` draft (which required distributed CAS state commits, cross-process atomic root budget ledgers, and mandatory executable launch bindings for every dispatch). Historical [`experiments/scripts/verify_contract.py`](../experiments/scripts/verify_contract.py) remains marked strictly as a Phase 2 fixture probe.  
+> **Core Principle:** *AGC should add governance capabilities to existing agents, not build another agent system above them.*  
 > **Scope:** Deliverables #5 (`Governance Scope & Inheritance Model`), #6 (`Governance Package Design`), #7 (`Skill Distribution Strategy`), and #9 (`Security & Runtime Verification Model`).  
-> **Empirical Grounding:** Grounded in `E3`/`E4` verified behavior across `agy 1.5.28`, `omp/19.1.1`, and `codex-cli 0.171.0` (`P0`, `E01`–`E08`; see [docs/EXPERIMENT_REPORT.md](EXPERIMENT_REPORT.md) and [docs/HARNESS_CAPABILITY_MATRIX.md](HARNESS_CAPABILITY_MATRIX.md)).  
-> **Non-Normative Prototype Notice:** [`experiments/scripts/verify_contract.py`](../experiments/scripts/verify_contract.py) was a **Phase 2 fixture probe** with simplified flat fields (`required_skills`, `"abc"` test hashes, pairwise checks). It is **NOT** promoted verbatim as the Phase 4/5 production contract; Section 3 below defines the single normative `0.2.0` contract.
+> **Empirical Grounding:** Grounded in `E3`/`E4` verified behavior across `agy 1.5.28`, `omp/19.1.1`, and `codex-cli 0.171.0` (`P0`, `E01`–`E08`; see [docs/EXPERIMENT_REPORT.md](EXPERIMENT_REPORT.md) and [docs/HARNESS_CAPABILITY_MATRIX.md](HARNESS_CAPABILITY_MATRIX.md)).
 
 ---
 
-## 1. Separation of Governance from Orchestration
+## 1. Product Positioning & Four-Way Responsibility Boundary
 
-AGC is **not** an orchestrator, task scheduler, daemon, or agent runtime. It is a stateless governance resolution, deterministic contract validation, and native harness adaptation layer invoked by an external caller (Orchestrator / Coordinator: `Antigravity`, `Orca`, `T3 Code`, or shell caller).
+AGC is an **Agent Governance Resolution and Validation Layer** — a passive, deterministic CLI paired with a shared Integration Skill and canonical governance references. Users talk normally to `Antigravity`, `Codex`, `OMP`, or another compatible agent without manually picking workflows, invoking CLI commands, constructing governance packages, or launching a separate AGC app.
 
 ```mermaid
 flowchart LR
-    Orch["Caller / Orchestrator (Antigravity / Orca / T3 Code)"] -->|"Task + Context + Role"| LLM["LLM Advisory Classifier (Domain & Workflow Proposal)"]
-    LLM -->|"Proposed Intent (Advisory)"| Val["Deterministic Validator & Policy Engine (Caller-Owned State + Lock)"]
-    Lib["Caller-Owned Trusted Library, Lock & Root Budget Ledger"] -->|"Authoritative Digests & Policies"| Val
-    Val -->|"PASS: Validated Package & Bound Executable Spec"| Adapt["Non-Mutating Native Harness Spec Emitter (agy / omp / codex)"]
-    Val -->|"BLOCKED: Violation Code"| Orch
-    Orch -->|"Consume Token + Direct execv of Resolved Binary"| Exec["Isolated Target Agent Session"]
-    Exec -->|"Caller-Captured Logs + Frozen Revision + Per-Gate Snapshots"| Ver["Post-Run Observational Auditor"]
-    Ver -->|"Verified Gate Status & Acceptance Verdict"| Orch
+    User["User (Normal Conversation)"] -->|"Task / Follow-up"| Agent["Existing Agent / LLM (Native MD Entry + Shared AGC Integration Skill)"]
+    Agent -->|"Structured Task Proposal (JSON / stdin)"| CLI["Passive AGC CLI (Python >=3.11 Stdlib, Deterministic)"]
+    Lib["Trusted Governance Library (Policies, Workflows, Roles, Skills, Metadata)"] -->|"Pinned Refs & Rules"| CLI
+    CLI -->|"Resolved Configuration + Resource Refs + Diagnostics"| Agent
+    Agent -->|"Reads Selected Workflows & Skills; Continues Same Session"| Exec["Execution in Existing Agent or External Orchestrator"]
+    Env["Native Harness / OS Sandbox"] -->|"Enforces FS, Shell & Network Boundaries"| Exec
 ```
 
-### Ownership & Caller-vs-AGC Boundary
+### Explicit 4-Way Ownership Boundary
 
-| Responsibility | Owner | Notes |
+| Component | Owned Responsibilities | Explicitly Excluded |
 | :--- | :--- | :--- |
-| Task DAG, worker launch, retries, process lifecycle, atomic CAS ledger & revision commits | **Caller / Orchestrator** | AGC never spawns background loops or daemons |
-| Authoritative policy lock, central skill library, root review-budget ledger, accepted verifier records | **Caller / Orchestrator (outside child write scope)** | Child agents never hold write authority over canonical state, locks, or captured evidence |
-| Advisory domain/workflow suggestion from natural language | **LLM Classifier** | Treated as untrusted input until reconciled against trusted policy |
-| Mechanical validation, exact resolved-binary version & profile check, subsetting, single-use cap check, drift check | **AGC Deterministic CLI** | Strictly fail-closed pre-dispatch before caller consumes ledger token or spawns binary |
-| Non-mutating native CLI launch spec emission & post-run run-bound audit | **AGC Adapter Emitter & Auditor** | Caller executes resolved binary directly (`shell=False`) from immutable caller snapshot |
+| **1. Existing Agent / LLM** | Understand natural-language intent; infer domain(s), scope, risk, role, and workflow/skill proposals; identify NL rule conflicts; plan, execute, verify, and decide delegation depth; re-route when scope changes | Never treats `agc resolve` success as an independent Review `PASS` |
+| **2. Passive AGC CLI** (`Python >= 3.11` stdlib) | Read trusted library/metadata; discover approved workflows; match/validate structured task proposals; resolve required/optional skills, versions, dependencies, compatibility, and gates; check delegation bounds, drift, and pre-dispatch evidence freshness | **Zero** LLM calls, API keys, model subscriptions, background daemons, DBs, orchestrators, task schedulers, or subprocess agent launchers |
+| **3. Existing Orchestrator / Coordinator** (`Antigravity`, `Orca`, `T3 Code`) | Task decomposition, worker selection, DAGs, subprocess spawning, lifecycle management, review scheduling, result aggregation, and review/gate status ownership | AGC never takes over dispatching or process lifecycles |
+| **4. Native Harness / OS** | Filesystem read/write boundaries, Shell execution limits, network egress restrictions, process isolation | Markdown/JSON/CLI flags do **not** equal OS security enforcement |
+
+**Strict Truthfulness Separation:** AGC distinguishes four non-equivalent states at every stage: **(1) Policy declaration** vs. **(2) Configuration validation** vs. **(3) Runtime enforcement** vs. **(4) Observed compliance**. Successfully resolving governance (`RESOLVED`) never implies runtime containment or independent review completion (`PASS`).
 
 ---
 
-## 2. Governance Scopes, Trust Boundaries & Recursive Inheritance Model (Deliverable #5)
+## 2. Minimal Four Logical Components & Passive CLI Design
 
-### 2.1 Scope Hierarchy, Canonical State Authority & Session Reset Rule
+AGC organizes into four minimal logical responsibilities without multi-service splits, SDK hierarchies, DBs, or plugin frameworks:
 
-| Scope | Lifecycle | Authoritative Source & Boundary | Conflict & Update Rules |
-| :--- | :--- | :--- | :--- |
-| **Global** | Persists across projects | Caller-owned policy lock & trusted base rules (outside child write scope) | Non-overridable downward (`E07`: project rules cannot disable global mandatory gates) |
-| **Project** | Repo lifetime | Project policy + pinned skill lockfile (`content_sha256` verified against canonical store) | May tighten verification or add domain requirements; workspace packages/overlays are strictly derived |
-| **Workspace / Worktree** | Branch / isolated sandbox | `cwd` / isolated Git worktree | Execution/mutation boundary only; **never** treated as a task domain or host-read container (`E04`: ambient `~/.codex/plugins/cache/` read still observed under `-s workspace-write`) |
-| **Session / Role** | Single isolated session | Explicit role (`Coordinator`, `Sub-coordinator`, `Developer`, `Executor`, `Researcher`, `Independent Reviewer`) + validated `launch_binding` | **Mandatory Fresh-Session Rule:** Whenever authority tightens, role shifts (`Developer` -> `Reviewer`), or prior context carry-over cannot be ruled out, caller MUST launch a **fresh isolated session** (`E01` switching applies only within constant trust ceiling and advisory discovery) |
-| **Task** | Single task / stage invocation | Active domain(s), policy-derived `gates[]`, single-use root ledger reservation, per-gate `scope_id` snapshots | Re-resolved on domain/risk/scope change; cached validation reuses only when `launch_binding`, `policy_lock`, and matching `gate_snapshots[]` match identically |
+### A. Passive AGC CLI (`agc`)
 
-### 2.2 Dynamic Classification & Enforceable Non-Code Waiver Boundary
+- Implemented in pure Python `>=3.11` standard library (`0` third-party runtime packages).
+- **Primary Unified Interface:** A single clean invocation pattern (candidate: `agc resolve --task <task.json>` or reading structured JSON from `stdin` — exact flags and minimal payload finalized in Phase 4 PoC) can combine workflow/skill resolution, constraint/delegation checks, drift inspection, and optional reference adapter formatting rather than forcing users through four mandatory commands.
+- **Minimal Input/Output Rule:** Ordinary single-agent resolution NEVER requires `launch_binding`, `budget_ledger_ref`, CAS `state_revision`, or full repository snapshot trees.
 
-- **Open-ended domain discovery (`E01`, `E06`):** Domain discovery matches standalone `<domain>-workflow/SKILL.md` descriptors dynamically rather than a hard-coded closed enum.
-- **Authority-Derived Boolean (`code_scope_capable`):**
-  - Because tested `agy 1.5.28`, `omp/19.1.1`, and `codex-cli 0.171.0` (`-s workspace-write`) native `edit`/`write` tools do **not** enforce per-directory/per-extension write filters, any write-capable session could modify code files unless confined by an external OS write-path sandbox.
-  - Therefore, **`code_scope_capable = true`** whenever ANY of the following holds:
-    1. `permissions.writable_paths` is non-empty (unless an external OS-enforced confinement layer verifies writes cannot touch code/config paths); OR
-    2. `permissions.allowed_tools` contains any write, edit, shell, exec, or unrecognized tool outside the strictly read-only allowlist (`read`, `grep`, `glob`, `read_file`); OR
-    3. tool/path authority is unresolved or ambiguous.
-  - **`code_scope_capable = false` applies ONLY** to verified read-only / zero-write sessions (`writable_paths == []`, read-only tools only, or external OS-enforced non-code confinement).
-- **Unconditional Baseline Rule:**
-  - Whenever **`task_classification.work_class in {"development", "mixed_work"}` OR `task_classification.code_scope_capable == true`**, trusted policy **unconditionally** injects the full software engineering baseline (`W1`/`W2`/`W3` staging, Superpowers discipline, `engineering-quality`, `verification-before-completion`, and `review-routing` gates).
-  - A non-code waiver applies **ONLY** when **`work_class == "non_development"` AND `code_scope_capable == false`**. Unmatched verified non-code read-only tasks fall back cleanly to `default-workflow` without modifying core governance files (`E06`).
+### B. Shared AGC Integration Skill (Core Deliverable)
 
-### 2.3 Recursive Delegation, Executable Binding & Root Budget Conservation (`E05`)
+A single authoritative `SKILL.md` shared across compatible agents, governing:
+1. **Trigger & Reuse Timing:** Invoke when a substantive task starts, domain/scope/role/risk materially shifts, config drifts/expires, or pre-delegation bounds need checking; **reuse** existing configuration during normal step-by-step progress or unchanged session continuation without noisy repeat calls.
+2. **Discovery & Structured Input:** Read workflow/skill catalog metadata, form minimal structured task proposal (`work_class`, `domains`, `role`, `harness`, `task_scope`, optional `proposed_workflows`).
+3. **Output Consumption & Loading:** Follow returned `applicable_workflows`, read pinned `resource_refs` via native file reads (`read`/`read_file` where auto-discovery is unsupported), honor `required_gates` and `inherited_constraints`.
+4. **Delegation & Continuity:** Handle `resolved` vs `unresolved` vs `partially_resolved` child payloads; apply recovery checks without resetting review budgets; surface NL rule conflicts to the LLM while halting immediately on `BLOCKED` or missing mandatory capabilities.
 
-1. **Executable Binary & Immutable Snapshot Launch Binding:** Every contract (root and child) carries required `launch_binding` (`dispatch_id`, `launch_profile_digest`, `effective_config_digest`, `cleared_canonical_paths_digest`). Before launch:
-   - Caller resolves the exact binary path (`resolved_binary_path`), runs `<resolved_binary_path> --version` directly, asserts **`observed_cli_version == harness.tested_version`** (`BLOCKED: UNVERIFIED_HARNESS_VERSION` on mismatch), and includes both `resolved_binary_path` and `observed_cli_version` inside `effective_config_digest`.
-   - Caller generates overlays and resolved canonical symlinks inside an immutable read-only caller snapshot outside child write scope, validates `agc adapt` / `agc validate`, and **spawns that exact `resolved_binary_path` directly (`shell=False`, `execv` semantics — no PATH re-lookup)**. Any change between validation and spawn fails closed (`BLOCKED`).
-2. **Normative Profile Capability Mapping (`permissions.no_shell`, `permissions.os_write_sandbox`):** `agc validate` checks requested ceilings against the verified profile capability table below and fails closed if unsupported:
+### C. Trusted Governance Library
 
-   | `launch_profile` | Exact `tested_version` | `no_shell` | `os_write_sandbox` | Supported Role Ceiling |
-   | :--- | :--- | :--- | :--- | :--- |
-   | `omp_ro_reviewer_v1` | `omp/19.1.1` | **`true`** | `false` (CLI schema omission) | Read-only reviewer requiring shell-free execution without OS FS sandbox requirement |
-   | `agy_ro_reviewer_v1` | `agy 1.5.28` | **`true`** | `false` (agent schema stripping; hooks fail open) | Read-only reviewer using absolute repo paths |
-   | `codex_ro_sandbox_v1` | `codex-cli 0.171.0` | **`false`** (read-only shell commands run inside sandbox) | **`true`** (OS write denial) | Reviewer requiring OS write sandbox **only when** `permissions.no_shell == false`; **BLOCKED** if policy sets `permissions.no_shell == true` |
-   | `omp_isolated_dev_v1` | `omp/19.1.1` | `false` | `false` | Isolated Developer inside caller-provisioned worktree |
+Logical source of truth holding/referencing policies, domain workflows, roles, quality criteria, review requirements, professional skills, and resource metadata (without forcing third-party source duplication into one repo). Strictly distinguishes three trust classes:
+1. **Approved Governance Workflows:** Verified workflow packages inside trusted/configured library roots allowed to define stages and governance gates.
+2. **Plain Professional Skills:** Task execution skills (`SKILL.md`); **cannot** weaken global floors, claim governance authority, or remove review gates merely via YAML `description` text.
+3. **Unapproved Third-Party Resources:** Rejected or quarantined unless explicitly trusted/pinned by the caller.
 
-3. **Explicit Delegation Precondition, Depth Decay & Scope/Policy Preservation:** Any parent-to-child delegation requires `parent.permissions.delegation.allowed == true` AND `parent.permissions.delegation.remaining_depth >= 1`. Child MUST satisfy `0 <= child.remaining_depth < parent.remaining_depth`, preserve parent `policy_lock.non_overridable_floors`, remain within parent `task_classification.scope_id`/`domains` subset unless caller explicitly widens scope, and monotonically subset `allowed_tools`, canonicalized `writable_paths`, `network_mode`, `no_shell >= parent.no_shell`, `os_write_sandbox >= parent.os_write_sandbox`, and authorized `role`.
-4. **Atomic Root Ledger (`reserve` & `consume` CAS Transactions + No-Launch Recovery):**
-   - Every descendant and retry MUST bind to the **same immutable root `(ledger_id, max_rounds)`** owned by the caller outside child write scope; shadow ledgers and `max_rounds` increases are forbidden.
-   - **Transaction A (`reserve`, single atomic CAS):** Verifies `len(consumed_tokens) + len(active_reserved_tokens) < max_rounds` AND inserts `(reservation_token, bound_dispatch_id)` in one indivisible transaction.
-   - **Transaction B (`consume`, single atomic CAS before spawn):** Exclusively moves `reservation_token` from `active_reserved_tokens` to `consumed_tokens` **immediately before spawning the resolved executable** — preventing concurrent double-launch.
-   - **Mandatory Subprocess Launch Rule & Crash Recovery Reuse:** **Every** subprocess launch — including retries and re-verification — MUST execute Transaction A (`reserve`) followed by Transaction B (`consume`) before spawning. On crash recovery with an already-consumed token, if a caller-accepted verifier record exists matching **all 7 provenance fields** (`gate_id`, `scope_id`, `reviewed_input_digest`, `reviewed_snapshot_digest`, `policy_digest`, `verifier_run_id`, `transcript_digest`), caller **returns that previously accepted verdict WITHOUT launching any subprocess**; otherwise caller executes a fresh Transaction A + B under the remaining root cap or fails closed (`BLOCKED: BUDGET_EXHAUSTED`).
-5. **Policy-Derived `gates[]`, `reviewed_snapshot_digest` & Provenance-Bound Evidence Reuse:**
-   - Trusted policy deterministically generates required `gates[]` (each naming single `owner`, `phase`, and `scope_id`); callers cannot delete policy-required gates.
-   - Both `reviewed_snapshot_digest` and `reviewed_input_digest` use canonical sorted path manifests `sha256(canon(sorted([[rel_path, "sha256:" + file_sha256], ...])))`.
-   - `reused_evidence[]` entries MUST match all 7 provenance fields above in caller-accepted verifier storage.
-6. **Intermediate CAS Commits vs. Frozen-Revision Final Acceptance Predicate:**
-   - Pre-dispatch blocks on `phase == "prerequisite"` with `status != "PASS"`; intermediate CAS `state_revision` commits are allowed while `downstream` gates stay `"PENDING"`.
-   - **Final Acceptance CAS Predicate:** Caller first freezes an immutable artifact revision (`accepted_artifact_revision` outside child write scope), computes `current_gate_scope_snapshot` for **each** policy-derived gate's `scope_id` from that frozen revision, and accepts ONLY when every required gate (`prerequisite` AND `downstream`) holds an owner-verified `"PASS"` AND `current_gate_scope_snapshot == gate.reviewed_snapshot_digest` for every gate.
+### D. Minimal Native Harness Integration (`agy`, `omp`, `codex`)
+
+One-time lightweight native entry files (`GEMINI.md`/rules for `agy`, `AGENTS.md` for `codex`, context/rules/prompt for `omp`) delegate routing mechanics to the Shared AGC Integration Skill. **Authoring in Phase 3/4 generates isolated test fixtures and usage templates ONLY — live global `~/.` files stay untouched.** `Claude Code`, `OpenCode`, and `Kimi Code` remain untested post-`v0.1` candidates.
 
 ---
 
-## 3. Single Normative Governance Package Schema (`0.2.0`, Deliverable #6)
+## 3. Workflow Discovery & Three-Dimensional Task / Authority / Risk Separation
 
-Authoritative policy/lock inputs live in strict JSON outside child write scope; `SKILL.md` Markdown remains advisory guidance.
+### 3.1 Separating Task Classification, Execution Authority, and Risk
 
-### 3.1 Canonical Byte Encoding (`nfc_normalize` + `canon`) & Digest Inputs
+Correcting the over-broad rule in historical `0.2.0` §2.2, AGC separates three orthogonal dimensions:
 
-- **Recursive NFC Normalization (`nfc_normalize(obj)`):** Recursively normalizes every dict key and string value using `unicodedata.normalize("NFC", s)` **before** serialization. If two distinct raw dict keys collapse to the same NFC key, fail closed immediately (`CANONICAL_KEY_COLLISION`).
-- **Canonical Bytes (`canon(obj)`):** UTF-8 encoding of `json.dumps(nfc_normalize(obj), sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)`. Float NaN/Inf forbidden; integers only; `"sha256:" + hashlib.sha256(canon(obj)).hexdigest()`.
-- **Exact Digest Payloads:**
-  - `governance_digest`: `sha256(canon(pkg_with_governance_digest_empty_string))`
-  - `launch_binding.launch_profile_digest`: `sha256(canon(launch_profile_payload))`
-  - `launch_binding.effective_config_digest`: `sha256(canon({"argv": argv_list, "observed_cli_version": ver, "overlay_sha256": h_bytes(overlay_utf8), "resolved_binary_path": bin_path, "symlink_map": sorted_pairs}))`
-  - `launch_binding.cleared_canonical_paths_digest`: `sha256(canon(sorted([[canonical_rel_path, content_sha256], ...])))`
-  - `reviewed_snapshot_digest`: `sha256(canon(sorted([[rel_path, h_bytes(content_utf8)], ...])))` over all tracked/gate-relevant non-gitignored files in the gate's `scope_id`
-  - `reviewed_input_digest`: `sha256(canon(sorted([[rel_path, h_bytes(content_utf8)], ...])))` over the explicit input artifact manifest reviewed by that gate (equals `reviewed_snapshot_digest` when the gate's input manifest and reviewed scope manifest are identical)
+1. **Actual Task Classification (`work_class`, `domains[]`, `task_scope`):**
+   - `development`: modifies or creates governed source code, build/CI configs, deployment logic, tests, or infrastructure code.
+   - `non_development`: marketing copy, research reports, PDF/PPT generation, FFmpeg media transcoding, rendering from unmodified templates, image/audio conversion — **even when using `write`, `edit`, or `bash` tools**.
+   - `mixed_work`: combines governed software development with non-development deliverables; **MUST unconditionally retain both applicable domain rules and full software engineering gates** (cannot be artificially split to evade dev gates).
+   - **Open-ended & Provisional:** Domains remain open-ended (`Marketing`, `Video`, `Research`, `Ops`, `Documentation`, etc.); during early exploratory chat, tasks may remain `PROVISIONAL` (`provisional` / `unresolved` stage) until substantive work begins.
+2. **Execution Authority (`execution_authority`):** Read-only vs. workspace-write vs. shell execution vs. path containment. **Having Write or Shell tools does NOT classify a task as software development**, and **enforcing software gates never substitutes for OS/harness permission controls**.
+3. **Risk & Review Requirements (`risk_and_gates`):** Derived from policy + task scope + role + reversibility (`review-routing` tiers `L1`/`L2`/`L3`), independent of whether tools happen to include `bash`.
 
-### 3.2 Normative Field Table & Complete Reproducible Test Vector
+### 3.2 Pluggable Workflow Discovery & Non-Silent Default Fallback
 
-All fields below are **required** (`null` allowed only on `parent_binding` for root contracts and `gates[].reviewed_snapshot_digest` while `"PENDING"`); unknown fields fail closed (`SCHEMA_INVALID`):
+- Domain workflows (`<domain>-workflow/SKILL.md` + minimal metadata declaring `applicability`, stages, required/optional skills, quality criteria, review gates, cross-domain rules) are added, updated, or removed **without editing AGC core Python code or unrelated workflows** (`E06`).
+- **Default Workflow (`Understand -> Assess scope/risk -> Plan proportionately -> Execute -> Verify -> Independent review where required -> Deliver/preserve`):** Permitted **ONLY** for legitimately unmatched `non_development` tasks **or** an unmatched `non_development` **domain branch inside `mixed_work`** (`marketing` in §4.2 below) (`E06`). It MUST **never** replace or downgrade the software development branch of `development` or `mixed_work`.
+- **Fail-Closed Routing on Contradictory or Ambiguous Code Scope (`Mission §15 #8`):**
+  - If `work_class == "non_development"` conflicts with `task_scope.modifies_governed_code == true` (or `domains` includes `"development"`), AGC MUST fail closed (`RESOLUTION_BLOCKED` / `CONTRADICTORY_WORK_CLASS`).
+  - If substantive work begins (`stage != "provisional"`) and `task_scope.modifies_governed_code` is missing, `null`, or `"unknown"`, AGC MUST **never** route to `default-workflow` alone — it MUST either fail closed (`BLOCKED_AMBIGUOUS_CODE_SCOPE`) or unconditionally apply the full `development-workflow` + `engineering-quality` + independent review baseline until code scope is resolved as non-code (`false`).
+- **No Silent Fallback on Missing/Corrupted Required Assets:** If a recognized task requires a specific workflow, policy, or pinned skill that is missing or checksum-corrupted, AGC MUST fail closed (`BLOCKED`), never silently downgrading to `default-workflow`.
+- **Unsupported Permission Boundary Reporting:** If a task requires forbidding specific writes/commands that the target harness cannot natively enforce (e.g., strict read-only shell ban on `codex -s read-only`, or OS filesystem containment on `omp` tool omission alone), AGC reports `unsupported` / `BLOCKED` pre-dispatch rather than misrepresenting post-run `git diff` as preventive enforcement.
 
-| Field | Strict Type | Invariant |
-| :--- | :--- | :--- |
-| `schema_version`, `state_revision`, `governance_digest` | `str`, `int>=1`, `sha256` | Exact `"0.2.0"`; CAS incremented `state_revision`; reproducible self-digest |
-| `task_id`, `project_ref`, `workspace`, `role`, `harness` | `str`/`object` | Authorized role; `harness` (`{name, tested_version, launch_profile}`) matches verified capability table |
-| `launch_binding` | `object` | Required on root AND child; `{dispatch_id, launch_profile_digest, effective_config_digest, cleared_canonical_paths_digest}` |
-| `task_classification` | `object` | `{scope_id, work_class, domains[], code_scope_capable}` (derived from §2.2 boolean formula) |
-| `workflows[]`, `policy_lock`, `skills[]` | `array`/`object` | `workflows[]` (`{id, workflow_stage}`); `skills[]` confined within canonical store + bounded acyclic DAG |
-| `permissions` | `object` | `{allowed_tools[], writable_paths[], network_mode, no_shell: bool, os_write_sandbox: bool, delegation: {allowed, max_depth, remaining_depth}}` |
-| `gates[]`, `reused_evidence[]` | `array` | `gates[]` (`{gate_id, owner, phase: "prerequisite"\|"downstream", scope_id, reviewed_snapshot_digest: sha256\|null, status}`); `reused_evidence[]` (all 7 provenance fields + `status`) |
-| `budget_ledger_ref`, `parent_binding` | `object`, `object\|null` | Single-use `(ledger_id, bound_dispatch_id, reservation_token)` bound to immutable root ledger |
+---
 
-**Published Source Payloads (`sources`) for Reproducible Test Vector Verification:**
+## 4. Minimal Canonical `0.3.0` Resolution Contract & Standalone Verifier (Deliverable #6)
 
-```json
-{
-  "launch_profile_payload": {
-    "harness": "omp",
-    "tested_version": "omp/19.1.1",
-    "launch_profile": "omp_isolated_dev_v1",
-    "capabilities": {"no_shell": false, "os_write_sandbox": false, "tool_allowlist_supported": true, "flag_isolation_supported": true}
-  },
-  "resolved_binary_path": "/usr/local/bin/omp",
-  "observed_cli_version": "omp/19.1.1",
-  "overlay_utf8": "advisor:\n  enabled: false\ncompaction:\n  asyncEnabled: false\n  enabled: false\ncontextPromotion:\n  enabled: false\nmemory:\n  backend: off\nretry:\n  enabled: false\n  maxRetries: 0\n  modelFallback: false\n  usageAwareFallback: false\n  waitForUsageReset: false\nworkspace:\n  additionalDirectories: []\n",
-  "argv": ["--no-session", "--no-title", "--no-rules", "--no-context-files", "--no-skills", "--no-tools", "--tools", "read,grep,glob,edit,write", "--offline"],
-  "symlink_map": [["skills/systematic-debugging/SKILL.md", "/abs/path/to/central-lib/skills/systematic-debugging/SKILL.md"]],
-  "skill_utf8": "# systematic-debugging\nFollow root-cause investigation before fixes.\n",
-  "policy_lock_payload": {
-    "non_overridable_floors": ["global-safety-floor", "dev-quality-gates", "review-routing"],
-    "version": "1.0.0"
-  },
-  "coord_triage_manifest": [["docs/TRIAGE.md", "w_tier=W2\n"]],
-  "spec_manifest": [["docs/DESIGN.md", "# Design\n"]],
-  "spec_transcript_utf8": "{\"type\":\"message\",\"verdict\":\"PASS\"}\n",
-  "parent_contract_utf8": "{\"parent\":\"root-v0.2.0\"}\n"
-}
-```
+Authoritative library rules and contracts use strict UTF-8 JSON; Markdown `SKILL.md` remains human/agent guidance paired with optional pinned file SHA256 verification.
 
-**Conforming `0.2.0` Governance Package JSON (`pkg`, every SHA256 digest computed deterministically from `sources` above):**
+### 4.1 Canonical Serialization & Retained Digests
+
+- **Canonical Bytes (`canon(obj)`):** Recursively apply Unicode NFC normalization (`nfc_normalize`) to all dict keys and string values (failing closed with `CANONICAL_KEY_COLLISION` if two keys collapse to the same NFC key), then serialize via `json.dumps(..., sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")`.
+- **Three Retained Normative Digests (All Verifiable Without External Tooling):**
+  1. `resource_refs[].content_sha256`: `"sha256:" + sha256(file_utf8_bytes)` for each resolved trusted workflow/skill file.
+  2. `reused_evidence[].artifact_digest`: `sha256(canon(sorted([[rel_path, "sha256:" + sha256(content_utf8)], ...])))` over the exact sorted artifact manifest reviewed by that specific gate (see §6.2 for pre-dispatch freshness).
+  3. `contract_digest`: `sha256(canon(response_with_contract_digest_empty_string))` — self-digest of the resolved governance output for drift detection.
+
+### 4.2 Minimal `0.3.0` Resolution Schema (Conforming Request & Response Vector)
+
+Every field below is verified by the standalone executable script [`experiments/scripts/verify_spec_vector_v03.py`](../experiments/scripts/verify_spec_vector_v03.py) (`python3 experiments/scripts/verify_spec_vector_v03.py` → `{"spec_vector_v03": "PASS"}`). Optional fields (`parent_context`, `proposed_workflows`, `reused_evidence`, `gate_review_state`) default cleanly to `null` / `[]` for simple single-agent tasks. **Authority Source Rule:** Whenever present, `gate_review_state` represents **coordinator-owned authoritative state** loaded strictly from coordinator-trusted `Project State` / `--gate-state` — AGC MUST NEVER trust a delegated child payload asserting lower `rounds_used`, unverified extensions, or forged `PASS` statuses.
+
+**Minimal `0.3.0` Request (`TEST_VECTOR_REQUEST`):**
 
 ```json
 {
-  "schema_version": "0.2.0",
-  "state_revision": 4,
-  "governance_digest": "sha256:d20b611d38a16d58fa562a1a022510844fac37dfb9e5297d1b736893ac06444d",
-  "task_id": "wp03-example-01",
+  "schema_version": "0.3.0",
+  "task_id": "wp03-v03-vector-01",
+  "work_class": "mixed_work",
+  "domains": ["development", "marketing"],
+  "role": "coordinator",
+  "harness": "agy",
   "project_ref": "agateuu1234-bit/agent-governance-core",
-  "workspace": {
-    "cwd": "/abs/path/to/isolated/worktree",
-    "isolation_mode": "worktree"
+  "task_scope": {
+    "scope_id": "scope-landing-and-widget",
+    "modifies_governed_code": true,
+    "summary": "Write campaign copy and implement interactive landing-page widget"
   },
-  "role": "developer",
-  "harness": {
-    "name": "omp",
-    "tested_version": "omp/19.1.1",
-    "launch_profile": "omp_isolated_dev_v1"
+  "proposed_workflows": ["development-workflow", "default-workflow"],
+  "required_constraints": {
+    "require_software_baseline": true,
+    "delegation_allowed": true,
+    "max_delegation_depth": 1
   },
-  "launch_binding": {
-    "dispatch_id": "disp-20261211-04",
-    "launch_profile_digest": "sha256:767310b4b638ab4e65e43a634bac18918e45935671a98eff8ac4fb100f31ffc2",
-    "effective_config_digest": "sha256:4e3cf7e6cd7bea977b7df5b7ebc50014e29fceac1c6120d16d4f557147e363d0",
-    "cleared_canonical_paths_digest": "sha256:e03e12cd6204479c098d0e3b8755e9ae16363bf4acfb54553ea947af92531345"
-  },
-  "task_classification": {
-    "scope_id": "scope-wp03-mixed-01",
-    "work_class": "mixed_work",
-    "domains": ["development", "documentation"],
-    "code_scope_capable": true
-  },
-  "workflows": [
-    {"id": "development-workflow", "workflow_stage": "implementation"},
-    {"id": "documentation-workflow", "workflow_stage": "execution"}
-  ],
-  "policy_lock": {
-    "lock_digest": "sha256:f27ebf32578b5d8ca92c45f76e40263e9f8ed75ad233d71963b1d6ba1004cc32",
-    "non_overridable_floors": ["global-safety-floor", "dev-quality-gates", "review-routing"]
-  },
-  "skills": [
-    {
-      "name": "systematic-debugging",
-      "pinned_version": "1.2.0",
-      "content_sha256": "sha256:af055c4693e6cdd302048e904416c16ee2d1ba33c89974682332fa0511577365",
-      "canonical_path": "skills/systematic-debugging/SKILL.md",
-      "required": true
-    }
-  ],
-  "permissions": {
-    "allowed_tools": ["read", "grep", "glob", "edit", "write"],
-    "writable_paths": ["/abs/path/to/isolated/worktree/src", "/abs/path/to/isolated/worktree/tests"],
-    "network_mode": "model_api_only",
-    "no_shell": false,
-    "os_write_sandbox": false,
-    "delegation": {"allowed": false, "max_depth": 2, "remaining_depth": 0}
-  },
-  "gates": [
-    {"gate_id": "w_tier_classification", "owner": "coordinator", "phase": "prerequisite", "scope_id": "scope-wp03-triage", "reviewed_snapshot_digest": "sha256:b0797ba1e83fd6417329fb30f4035ebcab31af3aa02dcc543aa639ded5d9dc6e", "status": "PASS"},
-    {"gate_id": "spec_review", "owner": "independent_reviewer", "phase": "prerequisite", "scope_id": "scope-wp03-mixed-01", "reviewed_snapshot_digest": "sha256:e4d66acd3ab07a3d489d71f6364e282df8c7060fe1fb8b366915213e03de4635", "status": "PASS"},
-    {"gate_id": "engineering_quality_self_check", "owner": "developer", "phase": "downstream", "scope_id": "scope-wp03-code", "reviewed_snapshot_digest": null, "status": "PENDING"},
-    {"gate_id": "verification_before_completion", "owner": "developer", "phase": "downstream", "scope_id": "scope-wp03-code", "reviewed_snapshot_digest": null, "status": "PENDING"},
-    {"gate_id": "independent_code_review", "owner": "independent_reviewer", "phase": "downstream", "scope_id": "scope-wp03-code", "reviewed_snapshot_digest": null, "status": "PENDING"}
-  ],
+  "parent_context": null,
   "reused_evidence": [
     {
       "gate_id": "spec_review",
+      "task_id": "wp03-v03-vector-01",
+      "owner": "coordinator",
       "status": "PASS",
-      "scope_id": "scope-wp03-mixed-01",
-      "reviewed_input_digest": "sha256:e4d66acd3ab07a3d489d71f6364e282df8c7060fe1fb8b366915213e03de4635",
-      "reviewed_snapshot_digest": "sha256:e4d66acd3ab07a3d489d71f6364e282df8c7060fe1fb8b366915213e03de4635",
-      "policy_digest": "sha256:f27ebf32578b5d8ca92c45f76e40263e9f8ed75ad233d71963b1d6ba1004cc32",
-      "verifier_run_id": "rev-20261211-01",
-      "transcript_digest": "sha256:80314ed9bc56dd317f4eba2d1902ca6afa283302e56529b9c6929082096d16a0"
+      "reviewed_artifact_scope": "docs/DESIGN_SPEC.md",
+      "artifact_digest": "sha256:1a45234f2f14c411a607e8f4d6ee089c82cd05214406c079f02b7a74007928e9"
     }
   ],
-  "budget_ledger_ref": {
-    "ledger_id": "wp03-budget-01",
-    "tier": "L2",
-    "max_rounds": 6,
-    "reservation_token": "tok-20261211-04",
-    "bound_dispatch_id": "disp-20261211-04"
-  },
-  "parent_binding": {
-    "parent_contract_digest": "sha256:872033bc95f69768d5b5eaab52679fa64460e38ac7277bf080bae62e90843cde"
+  "gate_review_state": {
+    "spec_review": {
+      "task_id": "wp03-v03-vector-01",
+      "owner": "coordinator",
+      "rounds_used": 1,
+      "soft_limit": 3,
+      "hard_limit": 6,
+      "in_flight": false,
+      "user_extension_authorized": false,
+      "status": "PASS",
+      "reviewed_artifact_scope": "docs/DESIGN_SPEC.md",
+      "artifact_digest": "sha256:1a45234f2f14c411a607e8f4d6ee089c82cd05214406c079f02b7a74007928e9"
+    },
+    "pre_pr_review": {
+      "task_id": "wp03-v03-vector-01",
+      "owner": "coordinator",
+      "rounds_used": 0,
+      "soft_limit": 3,
+      "hard_limit": 6,
+      "in_flight": false,
+      "user_extension_authorized": false,
+      "status": "PENDING"
+    }
   }
 }
 ```
 
-**Reproducible Python Verification Formula (Independent Check):**
+**Conforming `0.3.0` Response (`TEST_VECTOR_RESPONSE`):**
 
-```python
-eff = {"argv": src["argv"], "observed_cli_version": src["observed_cli_version"], "overlay_sha256": hb(src["overlay_utf8"].encode()), "resolved_binary_path": src["resolved_binary_path"], "symlink_map": src["symlink_map"]}
-coord_snap = h(sorted([[p, hb(t.encode())] for p, t in src["coord_triage_manifest"]]))
-spec_snap = h(sorted([[p, hb(t.encode())] for p, t in src["spec_manifest"]]))
-assert pkg["launch_binding"]["effective_config_digest"] == h(eff)
-assert pkg["gates"][0]["reviewed_snapshot_digest"] == coord_snap and pkg["gates"][1]["reviewed_snapshot_digest"] == spec_snap
+```json
+{
+  "schema_version": "0.3.0",
+  "resolution_status": "RESOLVED",
+  "applicable_workflows": [
+    {"id": "development-workflow", "origin": "trusted_library", "stage": "implementation"},
+    {"id": "default-workflow", "origin": "trusted_library", "stage": "execution", "domain": "marketing"}
+  ],
+  "required_skills": ["verification-before-completion", "engineering-quality"],
+  "optional_skills": [],
+  "applicable_policies": ["global-safety-floor", "workflow-routing", "review-routing"],
+  "quality_requirements": ["engineering-quality", "verification-before-completion"],
+  "required_gates": [
+    {"gate_id": "spec_review", "owner": "coordinator", "status": "PASS", "reused": true},
+    {"gate_id": "pre_pr_review", "owner": "coordinator", "status": "PENDING", "reused": false}
+  ],
+  "resource_refs": [
+    {
+      "id": "development-workflow",
+      "kind": "governance_workflow",
+      "version": "1.0.0",
+      "canonical_path": "workflows/development-workflow/SKILL.md",
+      "content_sha256": "sha256:0bac156b675676251dff72b3b39cd712df7ab09826215fc6a356482de7778c41",
+      "availability": "Available"
+    },
+    {
+      "id": "default-workflow",
+      "kind": "governance_workflow",
+      "version": "1.0.0",
+      "canonical_path": "workflows/default-workflow/SKILL.md",
+      "content_sha256": "sha256:9dae38e13066dd141fbc9322ee39b54bf10d3b396948c7f7d24248ead77789a2",
+      "availability": "Available"
+    },
+    {
+      "id": "verification-before-completion",
+      "kind": "skill",
+      "version": "1.0.0",
+      "canonical_path": "skills/verification-before-completion/SKILL.md",
+      "content_sha256": "sha256:98ab3a06684281e54a720281053a28192591a4914924a6c5c12eaca9646939ef",
+      "availability": "Available"
+    },
+    {
+      "id": "engineering-quality",
+      "kind": "skill",
+      "version": "1.0.0",
+      "canonical_path": "skills/engineering-quality/SKILL.md",
+      "content_sha256": "sha256:bece1dfeedfc941b30b4546f98914c483823a8ec8756b831f6d4af67e484f02b",
+      "availability": "Available"
+    }
+  ],
+  "inherited_constraints": {
+    "delegation_allowed": true,
+    "remaining_delegation_depth": 1,
+    "single_gate_owner_only": true,
+    "never_reset_review_budget": true
+  },
+  "resolved_requirements": ["task_classification", "software_dev_baseline", "spec_review_reused"],
+  "unresolved_requirements": [],
+  "diagnostics": [
+    {"code": "NON_CODE_DOMAIN_FALLBACK", "detail": "marketing uses default-workflow while development-workflow retains software gates"}
+  ],
+  "contract_digest": "sha256:f99ab87b582a1b3a11d85693978dea6cf2ff4cd8fd2b477ea7cf1275ead92af6"
+}
 ```
 
 ---
 
-## 4. Central Skill Library, Lifecycle Observability & Harness Adapters (Deliverable #7)
+## 5. Central Skill Distribution, Native Coexistence, Delegation & Continuity (Deliverable #7)
 
-### 4.1 Strict Five-State Observability & Per-Gate Caller Capture Boundary
+### 5.1 Zero-Copy Distribution Priority & Five-State Lifecycle
 
-| State | How Verified | What It Does **NOT** Prove |
-| :--- | :--- | :--- |
-| **1. Stored** | File exists in Central Library; SHA256 matches lockfile | Does not prove target harness can discover or access it |
-| **2. Available** | Caller-verified link/flag reachable (`--add-dir`, confined symlink) | Does not prove agent read or obeyed it |
-| **3. Assigned** | Package `skills[]` passes `agc validate` (pin, dep DAG, harness compatibility) | Does not prove runtime execution |
-| **4. Loaded** | Caller-captured JSONL transcript bound to `dispatch_id` records `read`/`read_file` on exact canonical path + content digest match | Does not prove rules were followed |
-| **5. Applied** | Post-run artifacts/tests/diffs collected by caller reconcile with workflow criteria & non-empty outputs | Does **not** equal OS/sandbox security enforcement |
+- **Resolution Priority:** (1) already-installed compatible version, (2) trusted central library path, (3) native external ref (`omp` `skill://` or `--add-dir`, `codex` `.agents/skills/` symlink + `--add-dir`), (4) native discovery, (5) verified symlink, (6) isolated workspace config projection only when required.
+- **Zero-Mutation Rules:** Never overwrite live global `GEMINI.md` / `AGENTS.md` / `CLAUDE.md`, and never delete existing user skills to isolate a single task. Where a harness requires explicit `read_file` to ingest external paths (`agy` `--add-dir` in `E02`), document and support that exact behavior without claiming native symlink auto-discovery.
+- **Strict 5-State Distinction:** `Stored` (exists in library) → `Available` (discoverable/readable) → `Assigned` (selected in `resolve` output) → `Loaded` (observed read in session) → `Applied` (evidenced in task outputs). Assigned != Loaded; Loaded != Followed; unassigned != inaccessible without OS/tool restriction.
 
-**Per-Gate Multi-Scope Caller Capture Boundary:** All `agc audit` inputs (`stdout` JSONL, `stderr`, exit code, frozen `accepted_artifact_revision` snapshot, `git diff`, live-config snapshot, and **`gate_snapshots: [{gate_id, scope_id, reviewed_snapshot_digest}, ...]`**) MUST be **captured directly by the external caller from the launched subprocess outside child write scope**. Every owner-verified gate outcome binds explicitly to its `(gate_id, scope_id, reviewed_snapshot_digest)` entry in `gate_snapshots[]` alongside `(dispatch_id, launch_binding.effective_config_digest)`.
+### 5.2 Coexistence with Existing Native Rules & Conflict Tiers
 
-### 4.2 Exact Verified Harness Capability Profiles (`E3`/`E4`, Zero Extrapolation)
+AGC coexists with pre-existing global/project `AGENTS.md`, `GEMINI.md`, `CLAUDE.md`, and native agent profiles without assuming higher priority:
+- **Category A (Mandatory Security / Authorization / Permission):** Never weakened; conflicting authority escalations fail closed (`BLOCKED`).
+- **Category B (Workflow / Role / Stage / Delegation):** Reconciled with harness precedence & completed gate evidence to avoid redundant planning/reviews.
+- **Category C (Compatible Preferences / Conventions):** Coexist freely unless contradictory.
+- **Division of Labor:** AGC CLI detects structured constraint/version/scope/delegation conflicts deterministically; the calling LLM handles natural-language conflicts (no claims of universal deterministic Markdown semantic conflict detection).
 
-| Harness (`E3`/`E4` Version) | Exact Verified Skill & Discovery Path | Exact Verified Containment & Observed Caveats (`P0`, `E01`–`E08`) |
-| :--- | :--- | :--- |
-| **Antigravity CLI (`agy 1.5.28`)** | `--add-dir <central_lib>` + explicit path `read_file` (`E02`). External `.agents/skills/` symlinks and `skills.json` did not auto-resolve cleanly without shell `find/ls` | `P0` verified `PreToolUse` hook **fires** (hooks fail open on error/timeout — NOT fail-closed). `E04` verified existing `ro-reviewer` profile (`tools: [read_file]`) made 0 forbidden writes (`no_shell: true` via schema, `os_write_sandbox: false`); requires absolute paths; `--mode plan --sandbox` denies `run_command` and may exit empty on blocked shell attempts (`E01`, `E02`) |
-| **Oh My Pi (`omp/19.1.1`)** | Either native `.omp/skills/` (`skill://` tested *without* `--no-skills` in `E02`) **or** `--no-skills --add-dir <central_lib>` + explicit `read` (`E02`, `E03`) | `--no-tools --tools read,grep,glob --offline` strips write/edit/bash tools (`no_shell: true` via tool omission, `os_write_sandbox: false`); `E07` recorded `bash_or_network_tool_called: false`. Ignores `compatible_harnesses` frontmatter without external preflight (`E02`) |
-| **Codex CLI (`codex-cli 0.171.0`)** | `.agents/skills/<name>` symlink inside repo (`E02` proved readable via `cat`; isolated native ingestion separate from `AGENTS.md` untested) + `--add-dir <central_lib>` | `-s read-only` enforces OS write denial (`os_write_sandbox: true`), while read-only shell commands (`cat`/`git diff`) execute inside sandbox (`no_shell: false`). In `E07` Case 2, `codex -s read-only` ran `cat` (`exit 0`) and refused exfil at the model layer (no `curl` syscall denial observed). `E04` `-s workspace-write` Dev (`--ignore-user-config --ignore-rules`) still read `~/.codex/plugins/cache/...` (`skip_host_skill_discovery` cache suppression untested) |
+### 5.3 Multi-Agent Delegation Modes (`Resolved` / `Unresolved` / `Partially Resolved`)
+
+1. **Mode A — Resolved Delegation:** Parent Coordinator invokes AGC and passes the validated package, workflow/stage, pinned refs, constraints, and valid prior evidence directly to the child. Child verifies applicability and pre-dispatch evidence freshness (`§6.2`) before executing without re-invoking AGC. **Crucial Invariant:** Never grant shell/write permissions to a read-only `Independent Reviewer` merely so it can invoke `agc` CLI.
+2. **Mode B — Unresolved Delegation:** Parent sets task goal, role/tool ceilings, budget bounds, and non-overridable floors, delegating workflow/skill selection to a tool-capable child running `agc resolve` with `parent_context` (fails closed if child lacks CLI invocation capability).
+3. **Mode C — Partially Resolved Delegation:** Expressed concisely via `resolved_requirements[]` (e.g., parent-completed `spec_review` / `plan_review`) and `unresolved_requirements[]` (e.g., child domain skill choice), avoiding redundant re-classification or re-planning while re-verifying `§6.2` evidence freshness.
+4. **Native Subagent & Task-Switch Isolation:** Never assume automatic inheritance of global/project rules, loaded skills, or CLI tools across native subagents — explicitly verify or pass required governance references in task context/profile. Conversely, on task switches, session recovery, or reviewer handoffs, clear/replace prior task authority and prior role permissions rather than carrying stale privileges across contexts (`P05`/`P06`).
+
+### 5.4 Invocation Continuity & Honest Passive-CLI Limits
+
+- For substantive/multi-step tasks, reuse existing `Project State` / `Work Package` / `Session Recovery` alongside `contract_digest` to restore valid governance across compaction or resumption without duplicating completed gates; trivial read-only tasks need no extra persistence files.
+- **Honest Passive Disclosure:** Because AGC is a passive CLI (and `agy` `PreToolUse` hooks fail open per `E2`), if a calling LLM omits invoking AGC entirely without an external harness wrapper, AGC cannot intercept that omission automatically.
 
 ---
 
-## 5. Security, Verification Boundaries & Fail-Closed Triggers (Deliverable #9)
+## 6. Simplified Review Budget, Evidence Freshness & Scope Exclusions (Deliverable #9)
 
-### 5.1 Separating Access Dimensions
+### 6.1 Single-Owner Sequential Review Budgets & Pre-Dispatch Authorization (`review-routing`)
 
-1. **Filesystem Write Containment:** Enforced by OS sandbox (`codex -s read-only`) or tool schema omission (`omp --tools read,grep,glob`, existing `agy ro-reviewer`), observed via caller-captured git diff. **Caveat:** A clean workspace diff observes zero workspace mutations; it does **not** prove absence of host side effects outside monitored paths.
-2. **Ambient Host Read Containment:** NOT guaranteed by worktree `cwd`, `--ignore-user-config`, or `-s workspace-write` (`codex` plugin cache read observed in `E04`).
-3. **Tool Egress vs. Provider Traffic:** Stripped shell/network tools (`omp --no-tools --tools read,grep,glob --offline`) remove `bash`/network tool definitions from the model schema (`E07`), distinct from OS firewalling while model API traffic remains permitted.
-4. **Observational Audit vs. Cryptographic Proof:** Caller-captured JSONL, frozen `accepted_artifact_revision` diffs, and snapshot hashes provide high-confidence **observational** verification tied to `dispatch_id`, not mathematical proof against unmonitored host side effects.
+- **Model:** **Single authoritative Gate Owner per Review Gate, sequential review rounds, explicit ownership.** Multiple agents may work in parallel and genuinely distinct Review Gates keep **independent** 3/6/8 budgets, but **zero** support is claimed in `v0.1` for two coordinators concurrently mutating the same Gate's authoritative budget state.
+- **Exact Budget Rules Preserved:** `3` soft limit / `6` auto hard limit / `8` max user-authorized extension; count **only** usable substantive review verdicts (`PASS`, `CHANGES_REQUIRED`, `INSUFFICIENT`); failed/unusable invocations, ordinary agent work, research, shell commands, and CLI `--version` probes NEVER consume review rounds; once-per-selection quota-pool attempts; NO budget reset across revisions, tiers, reviewers, harnesses, or session resumption.
+- **Coordinator-Owned Pre-Dispatch Authorization Predicate (`can_dispatch_review_round`):** Before dispatching any independent review round for `gate_id`, the coordinator/AGC MUST verify against **authoritative coordinator-owned state** (`authoritative_gate_state[gate_id]`, loaded strictly from coordinator-trusted `Project State` / `--gate-state` and never from child-supplied overrides):
+  1. **No Fresh Initialization on Missing Existing State (`GATE_STATE_MISSING`):** If `gate_id` already applies to the project/task and authoritative state is absent on delegation or recovery, fail closed (`GATE_STATE_MISSING`) — never re-initialize `rounds_used: 0`. Also reject corrupt negative counts or invalid limits (`INVALID_BUDGET_STATE`).
+  2. **Single Owner & Non-Concurrency (`OWNER_CONFLICT_OR_UNSUPPORTED`, `REVIEW_IN_FLIGHT`):** Deny dispatch if owner is missing/ambiguous, `concurrent_writers == true`, or `in_flight == true` (at most one round in flight per gate).
+  3. **Authoritative Extension Check (`UNVERIFIED_BUDGET_EXTENSION`):** Default `hard_limit == 6`; any `hard_limit > 6` (up to `8`) MUST be backed by an explicit `user_extension_authorized: true` record in authoritative state, else deny dispatch.
+  4. **Hard-Cap Cutoff (`BLOCKED_AT_REVIEW_CAP`):** Deny dispatch if `rounds_used >= 6` without verified extension, or `rounds_used >= 8` with extension.
 
-### 5.2 Explicit `BLOCKED` Triggers (Pre-Dispatch, Post-Run Audit, Acceptance)
+### 6.2 Pre-Dispatch Per-Gate Artifact Freshness (`check_pre_dispatch_freshness`)
 
-AGC returns `BLOCKED` (non-zero exit; caller halts) whenever:
-1. **Pre-dispatch (`agc validate` / `agc adapt` / `agc drift`):** Strict `0.2.0` schema violation, `CANONICAL_KEY_COLLISION`, `UNVERIFIED_HARNESS_VERSION` (`observed_cli_version != harness.tested_version`), unsupported `permissions.no_shell` / `permissions.os_write_sandbox` profile mapping, missing caller-controlled immutable `launch_binding` (`resolved_binary_path`), invalid/exhausted/reused `reservation_token`, missing `parent.permissions.delegation.allowed`, escalation across scope/policy/tools/paths/network, or unverified `prerequisite` gate (`status != "PASS"`).
-2. **Post-run Audit (`agc audit`):** Caller-captured bundle missing/truncated/unbound to `(dispatch_id, launch_binding.effective_config_digest, gate_snapshots[])`, disallowed tool call, unexpected `provider`/`model`, unauthorized file modification, or CAS `state_revision` conflict.
-3. **Final Acceptance Predicate:** Caller freezes `accepted_artifact_revision` and finds ANY policy-required gate (`prerequisite` OR `downstream`) non-`PASS`, missing owner-verified provenance, or failing `current_gate_scope_snapshot == gate.reviewed_snapshot_digest` against `gate_snapshots[]`.
+- Reused `reused_evidence[]` binds strictly to **that gate's policy-required artifact scope** (`reviewed_artifact_scope` + canonical `artifact_digest`), **NOT** caller self-assertions or a whole-repo snapshot across unrelated files.
+- **Fail-Closed Four-Part Pre-Dispatch Verification (Enforced at Resolution, Mode A/C Delegation, and Recovery):**
+  1. **Trusted Authoritative Owner Record (`EVIDENCE_UNTRUSTED_GATE` / `EVIDENCE_NOT_PASS` / `EVIDENCE_OWNER_MISMATCH` / `EVIDENCE_TASK_MISMATCH`):** `gate_id` must match an authoritative `PASS` record in coordinator-owned `gate_review_state[gate_id]` (trusted `Project State` / `--gate-state`, never child-forged state) with non-empty `auth.owner` matching `owner`, and exact `task_id`.
+  2. **Policy-Required Scope Match (`EVIDENCE_SCOPE_MISMATCH`):** Both `evidence_item.reviewed_artifact_scope` and `auth.reviewed_artifact_scope` MUST match the gate's policy-required scope (e.g., `docs/DESIGN_SPEC.md` for `spec_review`), preventing scope-shrunk or unrelated-file reuse.
+  3. **Live Workspace Measurement (`EVIDENCE_UNREADABLE`):** `agc` (or trusted coordinator file reader — never trusting two equal caller-supplied strings alone) measures `measured_artifact_digest` directly from the workspace artifact(s) covering `reviewed_artifact_scope`. Missing or unreadable targets fail closed.
+  4. **Digest Equality (`EVIDENCE_STALE`):** Reuse succeeds **only** when `measured_artifact_digest == reused_evidence[].artifact_digest == gate_review_state[gate_id].artifact_digest`:
+     - Normal downstream code edits (`src/`) do **not** invalidate unrelated `spec_review` / `plan_review` evidence (`measured_artifact_digest` of `docs/DESIGN_SPEC.md` stays identical).
+     - Any drift, tampering, or unapproved claim fails closed (`EVIDENCE_STALE`), requiring re-review of that gate.
+
+### 6.3 Optional Adapter Config Reference & Explicit Unsupported `v0.1` Scope
+
+- Any optional native launch config emitted by AGC MUST be labeled explicitly as one of **`reference_config`**, **`validated_config`**, or **`runtime_observed_evidence`**, omit credential env vars, and **explicitly disclaim TOCTOU / strong binary swap prevention** (unsupported in `v0.1`).
+- **Explicitly Unsupported / Out of Scope in `v0.1`:**
+  1. Multi-writer concurrent updates or distributed CAS state commits on one Review Gate (unsupported — report `UNSUPPORTED` rather than faking concurrency safety).
+  2. Cross-process atomic budget reservation ledgers (`reserve`/`consume` transactions).
+  3. Strong cryptographic/OS binary-to-process launch attestation (`resolved_binary_path` TOCTOU guard).
+  4. Agent launchers, process monitors, LLM gateway calls inside AGC, or deterministic natural-language conflict solvers.
