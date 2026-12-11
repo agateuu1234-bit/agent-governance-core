@@ -16,10 +16,14 @@ Or create an executable wrapper anywhere on your `PATH` (for example `~/bin/agc`
 ```bash
 cat <<'EOF' > ~/bin/agc
 #!/usr/bin/env sh
-exec env PYTHONPATH="/path/to/agent-governance-core" python3 -m agc_core "$@"
+exec env PYTHONPATH="/path/to/agent-governance-core" python3 -P -m agc_core "$@"
 EOF
 chmod +x ~/bin/agc
 ```
+Using Python `-P` avoids `PYTHONPATH` / CWD shadowing when running `agc` inside another Python repository.
+
+#### Optional Least-Privilege Antigravity Sandbox Setup (User-Configured)
+On macOS, Antigravity's Standard Sandbox (`sandbox-exec`) blocks reading files outside the active workspace by default, which can cause a first-attempt `No module named agc_core` when `agc` lives under `~/.local/share/agc/`. AGC never modifies Antigravity's `settings.json` automatically. If you want read-only `discover`/`resolve`/`load` commands to run cleanly on attempt 1 inside Standard Sandbox Mode without disabling sandboxing, you may optionally add user-configured `read_file(...)` rules in `~/.gemini/antigravity-cli/settings.json` (`permissions.allow`) for `~/.local/bin/agc`, `~/.local/share/agc`, and your read-only external `--source-root` directories (keep network/mutating installs gated as normal).
 
 ### Option B — Editable `pip` install (when `setuptools` is installed)
 ```bash

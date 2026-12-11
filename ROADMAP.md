@@ -14,7 +14,8 @@
 | **Phase 3 — Architecture** (`WP-03`) | `0.3.0` formal architecture specification & Round 6–8 independent review (`R8-P1-01`–`R8-P1-04` fixed deterministically; review budget exhausted) | `phase3/architecture` (`7d921aad`) | **`BLOCKED_AT_EXTENDED_CAP_8_OF_8`** (`8/8`, `CHANGES_REQUIRED`) |
 | **Original Phase 4 / Phase 5** | Full `P01`–`P09` PoC & original Phase 5 MVP | `phase3/architecture` | **`HOLD` (Preserved / Unstarted)** |
 | **Minimal Integration Experiments** | `EXP-MIN-01` (`X01`–`X05`, `L2 PASS 1/6`) & `EXP-MIN-02` (`M01`–`M05`, `L2 PASS 1/6`) | `research/minimal-integration` (`b8fb5f6b`), `research/exp-min-02` (`99a889d4`) | **`DONE (PASS)`** |
-| **Contracted v0.1 Product (`WP-V01`)** | `AGC Core v0.1 — Lightweight Governance Resolver` (`agc_core`, shared `agc-integration`, hardening, discovery, install/rollback) | `feat/agc-core-v0.1` | **`IN_PROGRESS`** |
+| **Contracted v0.1 Product (`WP-V01`)** | `AGC Core v0.1 — Lightweight Governance Resolver` (`agc_core`, shared `agc-integration`, hardening, discovery, install/rollback) | `main` (`6e83139`) | **`DONE (MERGED PR #1)`** |
+| **Track B (`WP-TB-01`)** | `AGC Central Skills Lifecycle Management` (`skills_manager`, `skills-lock.json`, `computedHash`, license/security/ownership gates, atomic staging & rollback) | `feat/track-b-skills-lifecycle` | **`CANDIDATE_READY`** |
 
 ---
 
@@ -27,15 +28,14 @@
 - Proportionate per-project, per-task advisory snapshot persistence (`.agc/tasks/<task_id>.json`) validated against disk integrity AND current catalog rules.
 - Verified minimal native integration for `Antigravity` and `OMP` (plus Phase-2-bounded reference notes for `Codex`).
 
-### Track B — `Central Skills Management` (Future Scope — Not Built in v0.1)
-- Unified skill search, install from trusted sources, update, uninstall, provenance checks, version pinning, integrity, dependency/compatibility diagnostics, and third-party skill review.
-- **Core invariant:** *One centrally managed Skill, available on demand to compatible Agents* — never duplicating an `Agent x Skill` physical copy matrix as primary UX and never hijacking pre-existing user skills.
-- Evaluate reusing mature OSS skill tooling (`vercel-labs/skills`, `rulesync`) while preserving a single authoritative central library.
+### Track B — `Central Skills Management` (`WP-TB-01` Candidate Ready)
+- Implemented in `agc_core/skills_manager.py` + `agc skill <list|search|inspect|install|adopt|update|rollback|uninstall|verify>` with `<library>/skills-lock.json` (`agc-skills-lock/v1`), full-package `vercel-labs/skills` v2 `computedHash`, tri-state ownership (`managed` / `unmanaged_library` / `external`), license & fail-closed static security gates, atomic staging, symmetric `10`-revision rollback, and `agc load` full-package drift detection.
+- **Core invariant:** *One centrally managed Skill, available on demand to compatible Agents* — never duplicating an `Agent x Skill` physical copy matrix and never hijacking pre-existing external or unmanaged skills.
 
-### Track C — `AGC Studio` (Future Optional GUI — Not Built in v0.1)
-- Optional graphical management UI sharing the **exact same central library and core operations** as `agc_core` (zero second source of truth).
-- Manage central skills, inspect/edit/associate workflows, manage policies/roles, run harness compatibility diagnostics, and inspect Git diffs/rollbacks.
-- **Core invariant:** Agents use AGC passively via CLI without requiring `AGC Studio` to stay running.
+### Track C — `AGC Studio` (Future Optional GUI — Not Built in v0.1 / Track B)
+- Optional graphical management UI sharing the **exact same central library, `catalog.json`, `skills-lock.json`, and core `agc_core` logic** (`resolver` + `skills_manager`, zero second source of truth).
+- Planned capabilities: central skills browsing/install/update/rollback, workflow inspection/editing/association, governance policy management, agent integration & compatibility diagnostics, and version/diff/rollback/Git management.
+- **Core invariant:** Agents continue to use AGC passively via CLI without requiring `AGC Studio` to stay running.
 
 ### Track D — `Future Integration` (Deferred Pending Empirical Need)
 - Additional harnesses (`Claude Code`, `OpenCode`, `Kimi Code`) once empirically verified.
