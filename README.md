@@ -1,2 +1,80 @@
-# agent-governance-core
-An agent-agnostic governance, workflow resolution and skill distribution layer for single-agent and multi-agent systems.
+# Agent Governance Core (AGC) — v0.1
+
+**An agent-agnostic governance resolution, workflow routing, and skill validation layer for existing AI agents.**
+
+> **Core Principle:** *AGC adds governance capabilities to existing agents rather than building another agent system above them. Reuse proven capabilities; validate only the integration delta.*
+
+---
+
+## What AGC Core v0.1 Does
+
+AGC Core v0.1 is a lightweight, passive, deterministic **Python >= 3.11 standard-library CLI** (`agc` / `python3 -m agc_core`) paired with a shared **Integration Skill** ([`skills/agc-integration/SKILL.md`](skills/agc-integration/SKILL.md)).
+
+When a user interacts normally with a supported agent (such as Antigravity or OMP), the agent's lightweight workspace entry points it to the shared Integration Skill, which lets the agent:
+
+1. **Resolve (`resolve`)** applicable workflows (`development-workflow`, pluggable `domain-workflow`s, or `default-workflow` fallback), required skills, and transitive skill dependencies (`requires`) from a trusted `catalog.json` — while ensuring `development` and `mixed` work always retain software engineering governance.
+2. **Discover (`discover`)** open-ended professional skills by domain, harness compatibility, or keyword using compact metadata only (`name`, `description`, `domains`, `tags`, `requires`, `compatible_harnesses`) without flooding agent context with full `SKILL.md` bodies.
+3. **Persist & Recover (`--save` / `load`)** per-project, per-task advisory snapshots (`.agc/tasks/<task_id>.json`) that validate **both** disk SHA256 integrity and current catalog governance rules (detecting deleted required skills/workflows, newly added catalog requirements, path drift, version drift, task/workspace mismatch, and untrusted path tampering).
+
+---
+
+## Responsibility Boundaries & Explicit Non-Goals
+
+| Layer | Owner | Responsibility |
+|---|---|---|
+| **Existing Agent / LLM** | `agy`, `omp`, etc. | Natural-language understanding, domain/risk classification, semantic skill selection, planning, execution, and delegation decisions |
+| **AGC Core v0.1 (this repo)** | `agc_core` + `agc-integration` | Deterministic catalog/workflow resolution, metadata-only skill discovery, containment & hash/catalog validation, advisory snapshot persistence |
+| **Existing Workflows & Skills** | `workflow-routing`, `review-routing`, `engineering-quality`, `Superpowers`, etc. | Software engineering stages, TDD, code quality checks, independent reviewer selection, and review budgets |
+| **Native Harness / OS** | Harness sandboxes, tool allowlists | Runtime filesystem, shell, network, and read-only tool enforcement |
+
+**Explicit Non-Goals (v0.1):** AGC Core does **not** call LLM APIs, launch agents, replace orchestrators, schedule tasks, reimplement `review-routing` or review budgets, manage a database/CAS/daemon/MCP server, parse full YAML, or provide a GUI (planned separately as optional future `AGC Studio`).
+
+`RESOLVED`, `LOADED`, `DISCOVERED`, and `.agc/tasks/*.json` outputs are advisory resolution and integrity checks (`is_authorization_or_pass: false`) — never user authorization, OS security enforcement, or independent Review `PASS`.
+
+---
+
+## Quickstart
+
+Zero external runtime dependencies (Python >= 3.11 stdlib only):
+
+```bash
+# Discover open-ended professional skills (metadata only)
+python3 -m agc_core --library examples/library discover --domain video --harness agy
+
+# Resolve a development or non-development task
+python3 -m agc_core --library examples/library resolve \
+  --task-json '{"task_id":"add-healthcheck","work_class":"development","domains":["development"]}' \
+  --save .agc/tasks/add-healthcheck.json
+
+# Validate saved snapshot against both SHA256 hashes and current catalog rules
+python3 -m agc_core --library examples/library load \
+  --state .agc/tasks/add-healthcheck.json \
+  --task-id add-healthcheck
+```
+
+CLI exit codes:
+- `0`: `RESOLVED` / `LOADED` / `DISCOVERED`
+- `1`: `BLOCKED` (`AgcBlockedError` — missing catalog/asset, traversal/symlink escape, missing `skill_roots`, unapproved workflow, I/O error, task/workspace mismatch, incompatible harness)
+- `2`: `ERROR` (`INVALID_TASK_INPUT` JSON/schema error on `resolve`; `argparse` CLI usage errors also exit `2` on stderr)
+- `3`: `DRIFTED` (content SHA256, version, path, or catalog-requirement mismatch on `load`)
+
+---
+
+## Supported Harnesses (v0.1)
+
+- **Antigravity (`agy`):** Verified via `.agents/rules/agc-entry.md` ([`examples/integrations/antigravity-rule.md`](examples/integrations/antigravity-rule.md)) and shared Integration Skill.
+- **OMP (`omp`):** Verified via rules/context entry ([`examples/integrations/omp-entry.md`](examples/integrations/omp-entry.md)) and `bash` tool execution; read-only reviewers keep `--no-tools --tools read,grep,glob`.
+- **Codex (`codex-cli`):** Reference-only integration template ([`examples/integrations/codex-agents-reference.md`](examples/integrations/codex-agents-reference.md)) bounded to Phase 2 empirical findings.
+- **Untested / Not Yet Supported:** `Claude Code`, `OpenCode`, `Kimi Code` (no verified support claimed in v0.1).
+
+---
+
+## Documentation & Provenance
+
+- **Install, Preview & Rollback Guide:** [`docs/INSTALL_AND_ROLLBACK.md`](docs/INSTALL_AND_ROLLBACK.md)
+- **Implementation Plan (`WP-V01`):** [`docs/V0_1_IMPLEMENTATION_PLAN.md`](docs/V0_1_IMPLEMENTATION_PLAN.md)
+- **Roadmap & Future Tracks:** [`ROADMAP.md`](ROADMAP.md)
+- **Project Status & Decision Log:** [`PROJECT_STATUS.md`](PROJECT_STATUS.md), [`DECISION_LOG.md`](DECISION_LOG.md)
+- **License:** [`Apache-2.0`](LICENSE)
+
+**Preserved Research Provenance:** Early research, prior-art audits, Phase 2 harness experiments, the preserved `WP-03` architecture checkpoint (`BLOCKED_AT_EXTENDED_CAP_8_OF_8`), and `EXP-MIN-01` / `EXP-MIN-02` empirical baselines remain archived intact on branches `phase0/init`, `phase1/prior-art`, `phase2/experiments`, `phase3/architecture`, `research/minimal-integration`, and `research/exp-min-02`.

@@ -1,0 +1,149 @@
+# AGC Core v0.1 — Installation, Integration, Preview & Rollback Guide
+
+This guide covers all 9 operational steps to run AGC Core v0.1 locally, reference an existing governance/skill library without duplication, register third-party skills, preview configuration changes, and cleanly roll back.
+
+---
+
+## 1. CLI Installation or Local Reference
+
+AGC Core v0.1 requires **Python >= 3.11** and **zero third-party runtime packages**.
+
+### Option A — Direct local module invocation (zero install, works offline)
+```bash
+PYTHONPATH=/path/to/agent-governance-core python3 -m agc_core --help
+```
+Or create an executable wrapper anywhere on your `PATH` (for example `~/bin/agc`):
+```bash
+cat <<'EOF' > ~/bin/agc
+#!/usr/bin/env sh
+exec env PYTHONPATH="/path/to/agent-governance-core" python3 -m agc_core "$@"
+EOF
+chmod +x ~/bin/agc
+```
+
+### Option B — Editable `pip` install (when `setuptools` is installed)
+```bash
+pip install --no-build-isolation -e /path/to/agent-governance-core
+agc --help
+```
+
+---
+
+## 2. Central Library & `catalog.json` Setup
+
+Maintain **one** central library directory (for example `~/.agc-library` or `<repo>/examples/library`) containing:
+- `catalog.json` (`"schema": "agc-catalog/v1"`): explicitly registers trusted `workflows`, optional explicit `skills`, and `skill_roots` directories.
+- `workflows/<name>/SKILL.md`: approved workflows (`domain-workflow` or `default-workflow`).
+- `skills/<name>/SKILL.md`: centrally stored professional skills (`kind: integration-skill` is excluded from `discover` task recommendations).
+
+Starter reference: [`examples/library/catalog.json`](../examples/library/catalog.json).
+
+---
+
+## 3. Antigravity (`agy`) Minimal Rule Integration
+
+Copy [`examples/integrations/antigravity-rule.md`](../examples/integrations/antigravity-rule.md) into a project's `.agents/rules/agc-entry.md` (or a dedicated rule file) and replace `<AGC_INTEGRATION_SKILL_PATH>` and `<CENTRAL_LIBRARY_PATH>` with your local paths.
+
+- Keep global `~/.gemini/GEMINI.md` untouched during initial testing.
+- Antigravity automatically discovers `.agents/rules/*.md` (`trigger: always_on`) without modifying existing global governance.
+
+---
+
+## 4. OMP (`omp`) Minimal Integration
+
+Add the template in [`examples/integrations/omp-entry.md`](../examples/integrations/omp-entry.md) to your isolated OMP rules/context entry with your `--library` and `--source-root` paths.
+
+- Tool-enabled OMP workers invoke AGC via `bash`.
+- Read-only OMP reviewers (`--no-tools --tools read,grep,glob`) keep their strict read-only boundary and rely on parent-resolved context; never add `bash` or write tools to read-only reviewers.
+
+> **Codex Reference:** See [`examples/integrations/codex-agents-reference.md`](../examples/integrations/codex-agents-reference.md) for Phase-2-bounded `AGENTS.md` usage notes.
+
+---
+
+## 5. Referencing Existing Governance & Skills (`--source-root`)
+
+You do **not** need to copy existing production governance repositories or Superpowers into AGC's directory. Instead, map external read-only roots via `--source-root alias=/abs/path` (pointing to the canonical resolved directory, because `_resolve_safe_path` intentionally blocks symlinks escaping a root):
+
+```bash
+python3 -m agc_core \
+  --library /path/to/my-library \
+  --source-root gov=/path/to/real-governance/skills \
+  --source-root superpowers=/path/to/superpowers/skills \
+  resolve --task-json '{"task_id":"fix-api","work_class":"development","domains":["development"]}'
+```
+
+Portable catalog example: [`examples/catalog-with-existing-governance.json`](../examples/catalog-with-existing-governance.json).
+
+---
+
+## 6. Third-Party Professional Skill Registration & Discovery
+
+Standard third-party `SKILL.md` files (with only `name` and `description` frontmatter) work without adding custom AGC fields:
+
+1. Drop the skill directory (e.g. `release-notes-writer/SKILL.md` from [`examples/third-party-skill-example/SKILL.md`](../examples/third-party-skill-example/SKILL.md)) into a directory listed under `skill_roots` in `catalog.json`.
+2. Discover it cleanly without loading full bodies:
+   ```bash
+   python3 -m agc_core --library /path/to/my-library discover --query release
+   ```
+3. To validate compatibility/dependencies for a task, include `"selected_skills": ["release-notes-writer"]` in the `resolve` task JSON.
+
+---
+
+## 7. Minimal Normal Usage Flow
+
+```bash
+# 1. Discover optional task-specific skills (metadata only)
+python3 -m agc_core --library examples/library discover --domain video --harness agy
+
+# 2. Resolve and optionally persist per-task snapshot
+python3 -m agc_core --library examples/library resolve \
+  --task-json '{"task_id":"launch-video","work_class":"non-development","domains":["video"],"harness":"agy","selected_skills":["sample-video-storyboard"]}' \
+  --save .agc/tasks/launch-video.json
+
+# 3. Validate snapshot before resuming in a later session
+python3 -m agc_core --library examples/library load \
+  --state .agc/tasks/launch-video.json \
+  --task-id launch-video
+```
+
+---
+
+## 8. Configuration Change Preview (Before Applying)
+
+Before writing any workspace rule or updating `catalog.json`, render candidates in a temporary staging path and inspect the exact unified diff:
+
+```bash
+# Preview new or updated workspace Antigravity rule against existing file (if any)
+diff -u .agents/rules/agc-entry.md /tmp/agc-entry.staged.md || true
+
+# Preview catalog update before replacing catalog.json
+diff -u ~/.agc-library/catalog.json /tmp/catalog.staged.json || true
+
+# Dry-run catalog resolution against staged config without touching live state
+python3 -m agc_core --library /tmp/staged-library discover
+```
+
+Pre-existing user skills, global `GEMINI.md` / `AGENTS.md`, and unrelated rules are never modified or deleted by AGC.
+
+---
+
+## 9. Uninstall & Rollback
+
+Because AGC v0.1 modifies no global daemon, database, or existing user skill directories, rollback is deterministic and reversible:
+
+1. **Remove workspace integration & task state (per project):**
+   ```bash
+   rm -f .agents/rules/agc-entry.md
+   rm -rf .agc/
+   ```
+2. **Remove CLI wrapper or editable package:**
+   ```bash
+   rm -f ~/bin/agc
+   # Or if installed via pip:
+   pip uninstall -y agent-governance-core
+   ```
+3. **Remove isolated central library (only if dedicated to AGC and no longer needed):**
+   ```bash
+   rm -rf /path/to/my-agc-library
+   ```
+4. Pre-existing `~/.gemini/config/`, `~/.omp/`, `~/.codex/`, and external `--source-root` governance repositories remain untouched.
