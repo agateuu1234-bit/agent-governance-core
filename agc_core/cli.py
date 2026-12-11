@@ -8,6 +8,17 @@ import sys
 from typing import Any
 
 from .resolver import AgcBlockedError, discover_skills, load_state, parse_source_roots, resolve_task
+from .skills_manager import (
+    adopt_skill,
+    inspect_skill,
+    install_skill,
+    list_skills,
+    rollback_skill,
+    search_skills,
+    uninstall_skill,
+    update_skill,
+    verify_skills,
+)
 
 
 def _emit(payload: dict[str, Any], code: int) -> int:
@@ -46,7 +57,71 @@ def _build_parser() -> argparse.ArgumentParser:
     p_disc.add_argument("--domain", help="Filter by domain or tag.")
     p_disc.add_argument("--harness", help="Annotate and filter out skills incompatible with this harness.")
     p_disc.add_argument("--query", help="Case-insensitive keyword filter across name, description, domains, and tags.")
+
+    p_sk = sub.add_parser("skill", help="Manage centrally owned third-party skills in the central library.")
+    sk_sub = p_sk.add_subparsers(dest="skill_cmd", required=True)
+    sk_sub.add_parser("list", help="List centrally discoverable skills with ownership state.")
+
+    p_srch = sk_sub.add_parser("search", help="Search central skills or an external repository.")
+    p_srch.add_argument("--query", help="Case-insensitive keyword filter.")
+    p_srch.add_argument("--domain", help="Filter by domain or tag.")
+    p_srch.add_argument("--source", help="External git URL, owner/repo, or local directory.")
+
+    p_insp = sk_sub.add_parser("inspect", help="Inspect an external skill without installing or running scripts.")
+    p_insp.add_argument("--source", required=True, help="External git URL, owner/repo, or local directory.")
+    p_insp.add_argument("--skill", help="Target skill name inside a multi-skill repository.")
+    p_insp.add_argument("--ref", help="Git branch, tag, or commit SHA.")
+    p_insp.add_argument("--subpath", help="Relative skill directory inside source.")
+
+    p_inst = sk_sub.add_parser("install", help="Install a skill once into the central library.")
+    p_inst.add_argument("--source", required=True, help="External git URL, owner/repo, or local directory.")
+    p_inst.add_argument("--skill", help="Target skill name inside a multi-skill repository.")
+    p_inst.add_argument("--ref", help="Git branch, tag, or commit SHA.")
+    p_inst.add_argument("--subpath", help="Relative skill directory inside source.")
+    p_inst.add_argument("--allow-unlicensed", action="store_true", help="Explicitly permit skills with unknown license.")
+
+    p_adp = sk_sub.add_parser("adopt", help="Adopt an existing unmanaged_library skill into skills-lock.json.")
+    p_adp.add_argument("skill", help="Existing library skill name.")
+    p_adp.add_argument("--allow-unlicensed", action="store_true", help="Explicitly permit adopting an unlicensed skill.")
+
+    p_upd = sk_sub.add_parser("update", help="Update a managed skill and keep a rollback backup.")
+    p_upd.add_argument("skill", help="Managed skill name.")
+    p_upd.add_argument("--ref", help="Optional updated git branch, tag, or commit SHA.")
+    p_upd.add_argument("--source", help="Optional updated source git URL or local directory.")
+    p_upd.add_argument("--allow-unlicensed", action="store_true", default=None, help="Explicitly permit updated skill with unknown license.")
+
+    p_rb = sk_sub.add_parser("rollback", help="Roll back a managed skill to a recorded backup revision.")
+    p_rb.add_argument("skill", help="Managed skill name.")
+    p_rb.add_argument("--rev", "--to-rev", dest="rev", help="Specific revision ID from previous_revisions (defaults to latest).")
+
+    p_un = sk_sub.add_parser("uninstall", help="Uninstall a managed central skill.")
+    p_un.add_argument("skill", help="Managed skill name.")
+    p_un.add_argument("--keep-backup", action="store_true", help="Keep snapshot in .agc-backups after uninstall.")
+
+    p_ver = sk_sub.add_parser("verify", help="Verify managed skill package hashes against skills-lock.json.")
+    p_ver.add_argument("skill", nargs="?", help="Optional single skill name to verify.")
     return p
+
+
+def _run_skill_cmd(args: argparse.Namespace, lib_res: Path, roots: dict[str, Path]) -> tuple[int, dict[str, Any]]:
+    sc = args.skill_cmd
+    if sc == "list":
+        return 0, list_skills(lib_res, roots)
+    if sc == "search":
+        return 0, search_skills(lib_res, roots, args.query, args.source, args.domain)
+    if sc == "inspect":
+        return 0, inspect_skill(lib_res, roots, args.source, args.skill, args.ref, args.subpath)
+    if sc == "install":
+        return 0, install_skill(lib_res, roots, args.source, args.skill, args.ref, args.subpath, args.allow_unlicensed)
+    if sc == "adopt":
+        return 0, adopt_skill(lib_res, roots, args.skill, args.allow_unlicensed)
+    if sc == "update":
+        return 0, update_skill(lib_res, roots, args.skill, args.ref, args.source, args.allow_unlicensed)
+    if sc == "rollback":
+        return 0, rollback_skill(lib_res, args.skill, args.rev)
+    if sc == "uninstall":
+        return 0, uninstall_skill(lib_res, roots, args.skill, args.keep_backup)
+    return verify_skills(lib_res, roots, args.skill)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -60,6 +135,9 @@ def main(argv: list[str] | None = None) -> int:
             return _emit(payload, code)
         if args.cmd == "load":
             code, payload = load_state(lib_res, roots, args.state, args.task_id, args.workspace)
+            return _emit(payload, code)
+        if args.cmd == "skill":
+            code, payload = _run_skill_cmd(args, lib_res, roots)
             return _emit(payload, code)
         return _emit(discover_skills(lib_res, roots, args.domain, args.harness, args.query), 0)
     except AgcBlockedError as exc:

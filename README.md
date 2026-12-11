@@ -14,7 +14,7 @@ When a user interacts normally with a supported agent (such as Antigravity or OM
 
 1. **Resolve (`resolve`)** applicable workflows (`development-workflow`, pluggable `domain-workflow`s, or `default-workflow` fallback), required skills, and transitive skill dependencies (`requires`) from a trusted `catalog.json` — while ensuring `development` and `mixed` work always retain software engineering governance.
 2. **Discover (`discover`)** open-ended professional skills by domain, harness compatibility, or keyword using compact metadata only (`name`, `description`, `domains`, `tags`, `requires`, `compatible_harnesses`) without flooding agent context with full `SKILL.md` bodies.
-3. **Persist & Recover (`--save` / `load`)** per-project, per-task advisory snapshots (`.agc/tasks/<task_id>.json`) that validate **both** disk SHA256 integrity and current catalog governance rules (detecting deleted required skills/workflows, newly added catalog requirements, path drift, version drift, task/workspace mismatch, and untrusted path tampering).
+4. **Manage Central Skills (`skill ...`):** Search, inspect, install, adopt, update, roll back, uninstall, and verify centrally managed third-party skill packages (`skills-lock.json`, full-package `vercel-labs/skills` v2 `computedHash`, license & static security gates, atomic staging) without creating per-agent copies.
 
 ---
 
@@ -50,13 +50,17 @@ python3 -m agc_core --library examples/library resolve \
 python3 -m agc_core --library examples/library load \
   --state .agc/tasks/add-healthcheck.json \
   --task-id add-healthcheck
+# Manage central third-party skills without per-agent copies
+python3 -m agc_core --library examples/library skill list
+python3 -m agc_core --library examples/library skill inspect --source <owner/repo> --skill <name>
+python3 -m agc_core --library examples/library skill verify
 ```
 
 CLI exit codes:
-- `0`: `RESOLVED` / `LOADED` / `DISCOVERED`
-- `1`: `BLOCKED` (`AgcBlockedError` — missing catalog/asset, traversal/symlink escape, missing `skill_roots`, unapproved workflow, I/O error, task/workspace mismatch, incompatible harness)
+- `0`: `RESOLVED` / `LOADED` / `DISCOVERED` / `VERIFIED` / `skill` operation succeeded
+- `1`: `BLOCKED` (`AgcBlockedError` — missing catalog/asset, corrupt `skills-lock.json`, traversal/symlink escape, missing `skill_roots`, unapproved workflow/governance kind, failed license/security gate, external/unmanaged uninstall protection, I/O error, task/workspace mismatch, incompatible harness)
 - `2`: `ERROR` (`INVALID_TASK_INPUT` JSON/schema error on `resolve`; `argparse` CLI usage errors also exit `2` on stderr)
-- `3`: `DRIFTED` (content SHA256, version, path, or catalog-requirement mismatch on `load`)
+- `3`: `DRIFTED` (content or full-package SHA256, version, path, or catalog-requirement mismatch on `load` or `skill verify`)
 
 ---
 
@@ -72,7 +76,8 @@ CLI exit codes:
 ## Documentation & Provenance
 
 - **Install, Preview & Rollback Guide:** [`docs/INSTALL_AND_ROLLBACK.md`](docs/INSTALL_AND_ROLLBACK.md)
-- **Implementation Plan (`WP-V01`):** [`docs/V0_1_IMPLEMENTATION_PLAN.md`](docs/V0_1_IMPLEMENTATION_PLAN.md)
+- **Central Skills Lifecycle Guide (`Track B`):** [`docs/SKILLS_LIFECYCLE.md`](docs/SKILLS_LIFECYCLE.md)
+- **Plans & Verification Reports:** [`docs/V0_1_IMPLEMENTATION_PLAN.md`](docs/V0_1_IMPLEMENTATION_PLAN.md), [`docs/TRACK_B_IMPLEMENTATION_PLAN.md`](docs/TRACK_B_IMPLEMENTATION_PLAN.md), [`docs/VERIFICATION_TRACK_B.md`](docs/VERIFICATION_TRACK_B.md)
 - **Roadmap & Future Tracks:** [`ROADMAP.md`](ROADMAP.md)
 - **Project Status & Decision Log:** [`PROJECT_STATUS.md`](PROJECT_STATUS.md), [`DECISION_LOG.md`](DECISION_LOG.md)
 - **License:** [`Apache-2.0`](LICENSE)

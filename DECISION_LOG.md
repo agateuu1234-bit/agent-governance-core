@@ -76,3 +76,10 @@
 - **Evidence Tier:** `E2`/`E4`
 - **Decision:** Transition from exploratory research to a tightly contracted minimal product **`AGC Core v0.1 — Lightweight Governance Resolver`** grounded directly in `EXP-MIN-01`/`EXP-MIN-02` rather than the frozen `WP-03` `0.3.0` formal spec. Branch `feat/agc-core-v0.1` cleanly from `main` (`14b815f`) so the candidate PR contains only auditable v0.1 deliverables, zero external runtime dependencies (Python `>= 3.11` stdlib only), hardened `F1`/`F2`/`F5`/`F6` + catalog-validated `load` + metadata-only `discover`, clean rollback docs, and full-branch `L2` Pre-PR Review (`V01-PREPR`) while keeping historical research branches intact and `main` unmerged until explicit user approval.
 - **Rationale:** Ships a practical, verifiable, zero-dependency governance resolver without reviving over-engineered 0.3.0 specs or pulling unreviewed historical research commits into `main`.
+
+## `D-013` — Central Skills Lifecycle Design (`WP-TB-01`, `feat/track-b-skills-lifecycle`)
+- **Date:** 2026-12-11
+- **Status:** `ACCEPTED (TB-PLAN L2 PASS 2/6; WP-03 HELD BLOCKED)`
+- **Evidence Tier:** `E2`/`E3`/`E4`
+- **Decision:** Implement Track B Central Skills Lifecycle Management (`agc_core/skills_manager.py`, `agc skill <list|search|inspect|install|adopt|update|rollback|uninstall|verify>`) using Python `>= 3.11` stdlib + hermetic system `git` CLI (`0` new runtime deps, `$0.00`), reusing the `vercel-labs/skills` v2 `computedHash` algorithm, `<library>/skills-lock.json` (`agc-skills-lock/v1`), tri-state ownership (`managed` / `unmanaged_library` / `external`), fail-closed license and static security gates, hidden atomic `.agc-staging/`, symmetric `10`-revision `.agc-backups/`, and full-package `package_sha256` drift detection in `agc load`.
+- **Rationale:** Delivers deterministic single-copy central skill lifecycle management directly reusable by future `AGC Studio` UI without installing Node/npm runtime dependencies or creating `Agent × Skill` copies.
