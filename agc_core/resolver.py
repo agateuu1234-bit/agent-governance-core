@@ -157,6 +157,13 @@ def load_lockfile(lib_dir: Path) -> dict[str, dict[str, Any]]:
                 raise AgcBlockedError("CORRUPT_LOCKFILE", detail=f"Missing or invalid '{req_key}' for '{name}' in skills-lock.json.")
         if entry["name"] != name:
             raise AgcBlockedError("CORRUPT_LOCKFILE", detail=f"Lockfile key mismatch for '{name}'.")
+        revs = entry.get("previous_revisions", [])
+        if not isinstance(revs, list):
+            raise AgcBlockedError("CORRUPT_LOCKFILE", detail=f"Invalid previous_revisions for '{name}'.")
+        for rev in revs:
+            rid = rev.get("rev_id") if isinstance(rev, dict) else None
+            if not isinstance(rid, str) or not LOCK_NAME_RE.match(rid) or ".." in rid:
+                raise AgcBlockedError("CORRUPT_LOCKFILE", detail=f"Malformed or unsafe backup rev_id for '{name}'.")
         validated[name] = entry
     return validated
 

@@ -413,11 +413,16 @@ def _snapshot_dir_to_backup(lib_dir: Path, name: str, entry: dict[str, Any], ver
     }
 
 
-def _prune_backups(lib_dir: Path, name: str, revs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _plan_pruned_backups(lib_dir: Path, name: str, revs: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[Path]]:
+    bak_root = lib_dir / ".agc-backups" / name
+    prune_paths: list[Path] = []
     while len(revs) > MAX_BACKUP_REVISIONS:
         old = revs.pop(0)
-        shutil.rmtree(lib_dir / ".agc-backups" / name / old["rev_id"], ignore_errors=True)
-    return revs
+        rid = old.get("rev_id") if isinstance(old, dict) else None
+        if not isinstance(rid, str) or not SKILL_NAME_RE.match(rid) or ".." in rid:
+            raise AgcBlockedError("CORRUPT_LOCKFILE", skill=name, detail="Unsafe backup rev_id.")
+        prune_paths.append(resolve_safe_path(bak_root, rid))
+    return revs, prune_paths
 
 
 def _promote_dir_atomically(staging_src: Path, target_dir: Path) -> Path | None:
@@ -641,13 +646,15 @@ def update_skill(
         sk_dir, rel, _ = _select_skill_from_tree(repo_dir, name, None if source_override else cur.get("subpath"))
         meta = _validate_candidate_package(sk_dir, repo_dir, use_unlic, lock, roots, lib_dir, allow_overwrite=True)
         snap = _snapshot_dir_to_backup(lib_dir, name, cur, verify_expected=True)
+        revs, prune_paths = _plan_pruned_backups(lib_dir, name, list(cur.get("previous_revisions", [])) + [snap])
         undo_dir = _promote_dir_atomically(sk_dir, target_dir)
-        revs = _prune_backups(lib_dir, name, list(cur.get("previous_revisions", [])) + [snap])
         updated = _build_lock_entry(
             meta, src_type, norm_src, rel, use_ref, commit, use_unlic, cur.get("installed_utc") or _now_iso(), revs
         )
         lock[name] = updated
         _save_lockfile(lib_dir, lock)
+        for old_dir in prune_paths:
+            shutil.rmtree(old_dir, ignore_errors=True)
         if undo_dir:
             shutil.rmtree(undo_dir, ignore_errors=True)
         return {"status": "UPDATED", "is_authorization_or_pass": False, "skill": updated}
@@ -686,8 +693,8 @@ def rollback_skill(lib_dir: Path, roots: dict[str, Path], skill: str, rev_id: st
     target_dir = lib_dir / "skills" / name
     undo_dir: Path | None = None
     try:
+        new_revs, prune_paths = _plan_pruned_backups(lib_dir, name, revs + ([pre_snap] if pre_snap else []))
         undo_dir = _promote_dir_atomically(bak_src, target_dir)
-        new_revs = _prune_backups(lib_dir, name, revs + ([pre_snap] if pre_snap else []))
         restored = {
             **cur,
             "version": target_rev.get("version") or cur.get("version"),
@@ -703,6 +710,8 @@ def rollback_skill(lib_dir: Path, roots: dict[str, Path], skill: str, rev_id: st
         }
         lock[name] = restored
         _save_lockfile(lib_dir, lock)
+        for old_dir in prune_paths:
+            shutil.rmtree(old_dir, ignore_errors=True)
         if undo_dir:
             shutil.rmtree(undo_dir, ignore_errors=True)
         return {"status": "ROLLED_BACK", "is_authorization_or_pass": False, "skill": restored, "restored_rev_id": target_rev["rev_id"]}

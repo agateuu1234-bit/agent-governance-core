@@ -370,6 +370,27 @@ class SkillsManagerTests(unittest.TestCase):
         self.assertEqual(c_tl, 1)
         self.assertEqual(o_tl["reason"], "CORRUPT_LOCKFILE")
 
+        # Round 2 Major 1 / Minor 2: Unsafe or malformed previous_revisions[].rev_id blocked fail-closed
+        for bad_revs in ([{"rev_id": "../../escape"}], ["not-a-dict"]):
+            (trav_lock / "skills-lock.json").write_text(
+                json.dumps({
+                    "schema": "agc-skills-lock/v1",
+                    "skills": {
+                        "safe": {
+                            "name": "safe",
+                            "package_sha256": "abc",
+                            "skill_md_sha256": "def",
+                            "version": "1.0.0",
+                            "previous_revisions": bad_revs,
+                        }
+                    },
+                }),
+                encoding="utf-8",
+            )
+            c_br, o_br, _ = _run_cli(["--library", str(trav_lock), "skill", "rollback", "safe"])
+            self.assertEqual(c_br, 1)
+            self.assertEqual(o_br["reason"], "CORRUPT_LOCKFILE")
+
         c8, o8, _ = _run_cli(self._base_args() + ["skill", "adopt", "code-verify", "--allow-unlicensed"])
         self.assertEqual(c8, 0, o8)
         self.assertEqual(o8["skill"]["ownership"], "managed")
