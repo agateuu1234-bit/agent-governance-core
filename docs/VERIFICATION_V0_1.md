@@ -72,4 +72,4 @@ Executed in isolated `/tmp/agc-v01-delta*` directories with live subscriptions (
 
 - **`WP-03` (Preserved):** `BLOCKED_AT_EXTENDED_CAP_8_OF_8` (`8/8`, `CHANGES_REQUIRED`; untouched). Original Phase 4 (`P01`–`P09`) & Phase 5 remain `HOLD`.
 - **`V01-PLAN` (`L2`, Gate `WP-V01` Plan Review):** **`PASS`** (`1/6`, `opencode-go/glm-5.3`, `0` Critical, `0` Major, `2` Minor addressed, `3` Suggestions).
-- **`V01-PREPR` (`L2`, Full-Branch `main..HEAD` Pre-PR Review):** `PENDING` (to run on committed branch state before opening candidate PR).
+- **`V01-PREPR` (`L2`, Full-Branch `main..HEAD` Pre-PR Review):** **`PASS`** (`1/6`, `opencode-go/glm-5.3`, `0` Critical, `0` Major, `6` Minor, `3` Suggestions). Post-review non-blocking corner-case Minors #1 (`\x00` NUL-byte `ValueError`), #3 (non-dict `selected_skills` state validation), #5 (`README.md` exit `2` note), and #6 (`../..` + NUL-byte unit assertions) were patched and re-verified via the full test & privacy/link suite prior to opening the candidate PR.

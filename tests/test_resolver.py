@@ -379,6 +379,42 @@ class AgcCoreTests(unittest.TestCase):
         self.assertEqual(o8b["reason"], "CORRUPT_STATE_FILE")
 
     def test_traversal_symlink_escape_duplicate_and_invalid_inputs(self) -> None:
+        # Direct `..` traversal and NUL-byte path containment fail closed as structured JSON
+        self._edit_catalog(lambda c: c["workflows"].append({
+            "name": "trav-wf",
+            "kind": "domain-workflow",
+            "domains": ["trav"],
+            "work_classes": ["non-development"],
+            "required_skills": [],
+            "rel_path": "../../etc/passwd",
+        }))
+        c_tr, o_tr, _ = _run_cli([
+            "--library", str(self.lib),
+            "resolve", "--task-json", json.dumps({"task_id": "t-trav", "work_class": "non-development", "domains": ["trav"]}),
+        ])
+        self.assertEqual(c_tr, 1)
+        self.assertEqual(o_tr["reason"], "PATH_TRAVERSAL_BLOCKED")
+        shutil.copyfile(EXAMPLE_LIBRARY / "catalog.json", self.lib / "catalog.json")
+
+        st_nul = self.work / "nul.json"
+        _run_cli(["--library", str(self.lib), "resolve", "--task-json", json.dumps({"task_id": "t-nul", "work_class": "development", "domains": ["development"]}), "--save", str(st_nul)])
+        nul_data = json.loads(st_nul.read_text(encoding="utf-8"))
+        nul_data["workflows"][0]["rel_path"] = "a\x00b"
+        st_nul.write_text(json.dumps(nul_data), encoding="utf-8")
+        c_nul, o_nul, _ = _run_cli(["--library", str(self.lib), "load", "--state", str(st_nul)])
+        self.assertEqual(c_nul, 1)
+        self.assertEqual(o_nul["reason"], "PATH_TRAVERSAL_BLOCKED")
+
+        # Non-dict selected_skills item -> CORRUPT_STATE_FILE
+        bad_sel = self.work / "bad_sel.json"
+        bs_data = json.loads(st_nul.read_text(encoding="utf-8"))
+        bs_data["workflows"][0]["rel_path"] = "workflows/development-workflow/SKILL.md"
+        bs_data["selected_skills"] = [42]
+        bad_sel.write_text(json.dumps(bs_data), encoding="utf-8")
+        c_bs, o_bs, _ = _run_cli(["--library", str(self.lib), "load", "--state", str(bad_sel)])
+        self.assertEqual(c_bs, 1)
+        self.assertEqual(o_bs["reason"], "CORRUPT_STATE_FILE")
+
         outside = self.tmp / "outside.md"
         outside.write_text("---\nname: outside\n---\n", encoding="utf-8")
         sym_dir = self.lib / "workflows" / "sym-wf"

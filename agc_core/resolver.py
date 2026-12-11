@@ -130,15 +130,15 @@ def _as_str_list(val: Any) -> list[str]:
 
 
 def _resolve_safe_path(root: Path, rel_path: str) -> Path:
-    if not isinstance(rel_path, str) or not rel_path.strip() or rel_path != rel_path.strip():
-        raise AgcBlockedError("PATH_TRAVERSAL_BLOCKED", detail="Empty or whitespace-padded relative path.")
+    if not isinstance(rel_path, str) or not rel_path.strip() or rel_path != rel_path.strip() or "\x00" in rel_path:
+        raise AgcBlockedError("PATH_TRAVERSAL_BLOCKED", detail="Empty, padded, or NUL-containing relative path.")
     rel = Path(rel_path)
     if rel.is_absolute() or ".." in rel.parts:
         raise AgcBlockedError("PATH_TRAVERSAL_BLOCKED", rel_path=rel_path)
     try:
         root_res = root.resolve()
         target = (root_res / rel).resolve()
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         raise AgcBlockedError("IO_ERROR", detail=str(exc)) from exc
     if not target.is_relative_to(root_res):
         raise AgcBlockedError("PATH_TRAVERSAL_BLOCKED", rel_path=rel_path)
@@ -149,7 +149,7 @@ def parse_source_roots(lib_dir: Path, root_specs: list[str]) -> dict[str, Path]:
     """Validate and resolve `--library` and `--source-root alias=path` declarations."""
     try:
         lib_res = lib_dir.resolve()
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         raise AgcBlockedError("IO_ERROR", detail=str(exc)) from exc
     if not lib_res.is_dir():
         raise AgcBlockedError("MISSING_OR_INVALID_CATALOG", detail="Library directory not found.")
@@ -161,7 +161,7 @@ def parse_source_roots(lib_dir: Path, root_specs: list[str]) -> dict[str, Path]:
             raise AgcBlockedError("INVALID_SOURCE_ROOT", spec=spec)
         try:
             root_path = Path(raw_path).resolve()
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             raise AgcBlockedError("IO_ERROR", detail=str(exc)) from exc
         if not root_path.is_dir():
             raise AgcBlockedError("UNKNOWN_SOURCE_ROOT", source_root=alias)
@@ -571,7 +571,7 @@ def _parse_saved_state(state_path: Path) -> tuple[dict[str, Any], dict[str, Any]
         if not isinstance(raw, dict) or raw.get("schema") != STATE_SCHEMA:
             raise ValueError(f"Unsupported or missing state schema (expected {STATE_SCHEMA}).")
         raw_sel = raw.get("selected_skills", [])
-        if not isinstance(raw.get("workflows"), list) or not raw["workflows"] or not isinstance(raw.get("required_skills"), list) or not isinstance(raw_sel, list):
+        if not isinstance(raw.get("workflows"), list) or not raw["workflows"] or not isinstance(raw.get("required_skills"), list) or not isinstance(raw_sel, list) or any(not isinstance(s, dict) for s in raw_sel):
             raise ValueError("Invalid workflow or skill reference lists.")
         task = _validate_task({
             "task_id": raw.get("task_id"),
@@ -579,7 +579,7 @@ def _parse_saved_state(state_path: Path) -> tuple[dict[str, Any], dict[str, Any]
             "domains": raw.get("domains"),
             "harness": raw.get("harness"),
             "workspace": raw.get("workspace"),
-            "selected_skills": [s.get("name", "") for s in raw_sel if isinstance(s, dict)],
+            "selected_skills": [s.get("name", "") for s in raw_sel],
         })
         return raw, task
     except (json.JSONDecodeError, ValueError, TypeError) as exc:

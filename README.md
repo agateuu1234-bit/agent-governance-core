@@ -55,7 +55,7 @@ python3 -m agc_core --library examples/library load \
 CLI exit codes:
 - `0`: `RESOLVED` / `LOADED` / `DISCOVERED`
 - `1`: `BLOCKED` (`AgcBlockedError` — missing catalog/asset, traversal/symlink escape, missing `skill_roots`, unapproved workflow, I/O error, task/workspace mismatch, incompatible harness)
-- `2`: `ERROR` (`INVALID_TASK_INPUT` JSON/schema error on `resolve`)
+- `2`: `ERROR` (`INVALID_TASK_INPUT` JSON/schema error on `resolve`; `argparse` CLI usage errors also exit `2` on stderr)
 - `3`: `DRIFTED` (content SHA256, version, path, or catalog-requirement mismatch on `load`)
 
 ---

@@ -21,7 +21,7 @@ def _read_task_raw(args: argparse.Namespace) -> str:
     if args.task_file is not None:
         try:
             return args.task_file.read_text(encoding="utf-8")
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             raise AgcBlockedError("IO_ERROR", detail=str(exc)) from exc
     return sys.stdin.read()
 
