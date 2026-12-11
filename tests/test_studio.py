@@ -214,8 +214,9 @@ class StudioAcceptanceTests(unittest.TestCase):
         self.assertEqual(json.loads(body_host)["reason"], "FORBIDDEN_HOST")
 
         # POST missing CSRF or cross-origin Origin rejected with 403.
-        st_no_csrf, _, _ = self._raw_request("POST", "/api/skills/verify", body={}, headers={"Cookie": self.cookie})
+        st_no_csrf, _, body_csrf = self._raw_request("POST", "/api/skills/verify", body={}, headers={"Cookie": self.cookie})
         self.assertEqual(st_no_csrf, 403)
+        self.assertEqual(json.loads(body_csrf)["reason"], "CSRF_TOKEN_INVALID")
         st_bad_origin, _, body_ori = self._raw_request(
             "POST",
             "/api/skills/verify",
@@ -235,6 +236,13 @@ class StudioAcceptanceTests(unittest.TestCase):
         st_sym, payload_sym = self._api("GET", "/api/skills/local-note/files")
         self.assertEqual(st_sym, 403)
         self.assertEqual(payload_sym["reason"], "UNSAFE_SYMLINK")
+
+        # Cross-skill symlink inside library is also rejected (confined to skill_dir).
+        escape_link.unlink()
+        escape_link.symlink_to(self.lib / "skills" / "code-verify" / "SKILL.md")
+        st_cross, payload_cross = self._api("GET", "/api/skills/local-note/files")
+        self.assertEqual(st_cross, 403)
+        self.assertEqual(payload_cross["reason"], "UNSAFE_SYMLINK")
 
     def test_02_bidirectional_install_update_rollback_verify_and_close_gui(self) -> None:
         # Criterion #1: GUI & CLI see the exact same central library.

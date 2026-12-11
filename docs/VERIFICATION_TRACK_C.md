@@ -32,8 +32,8 @@ Additional security & read-only checks verified in `test_01` and `test_04`:
 - Non-loopback host (`0.0.0.0`) refused with `ValueError` in `create_studio_server` and CLI exit `2` (`NON_LOOPBACK_HOST_REFUSED`).
 - Unauthenticated `GET /api/overview` and bad `/?token=...` rejected with `401`.
 - Spoofed `Host: evil.example:8080` rejected with `403 FORBIDDEN_HOST`.
-- Missing `X-AGC-CSRF` and cross-origin `Origin: https://evil.example` rejected with `403 FORBIDDEN_CSRF` / `403 FORBIDDEN_ORIGIN`.
-- Path traversal (`../../catalog.json`) and out-of-root symlink inside a skill bundle rejected with `403 PATH_TRAVERSAL_BLOCKED` and `403 UNSAFE_SYMLINK`.
+- Missing `X-AGC-CSRF` and cross-origin `Origin: https://evil.example` rejected with `403 CSRF_TOKEN_INVALID` / `403 FORBIDDEN_ORIGIN`.
+- Path traversal (`../../catalog.json`), out-of-root symlinks, and cross-skill symlinks inside a library skill bundle rejected with `403 PATH_TRAVERSAL_BLOCKED` and `403 UNSAFE_SYMLINK`.
 - Disallowed governance doc id (`/etc/passwd`) rejected with `404 DOC_NOT_FOUND`.
 
 ---

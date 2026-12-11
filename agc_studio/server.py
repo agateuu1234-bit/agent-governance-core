@@ -365,7 +365,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         src = sk["source_root"]
         target_md = resolve_safe_path(roots[src], sk["rel_path"])
         sk_dir = target_md.parent
-        limit_root = (lib_dir / "skills") if src == "library" else roots[src]
+        limit_root = sk_dir if src == "library" else roots[src]
         return sk_dir, limit_root
 
     def _handle_get_api(self, path: str, query: dict[str, list[str]]) -> None:
@@ -541,30 +541,43 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
 
         self._send_json(404, {"status": "BLOCKED", "reason": "UNKNOWN_ENDPOINT", "is_authorization_or_pass": False})
 
+    def _send_unexpected_error(self, exc: Exception) -> None:
+        self._send_json(
+            500,
+            {
+                "status": "BLOCKED",
+                "reason": "UNEXPECTED_INTERNAL_ERROR",
+                "detail": str(exc),
+                "is_authorization_or_pass": False,
+            },
+        )
+
     def do_GET(self) -> None:  # noqa: N802
         if not self._check_host():
             return
         parsed = urlparse(self.path)
         query = parse_qs(parsed.query)
-        if parsed.path in {"/", "/index.html"}:
-            self._serve_index_or_auth(query)
-            return
-        if parsed.path == "/styles.css":
-            self._serve_static("styles.css", "text/css; charset=utf-8")
-            return
-        if parsed.path == "/app.js":
-            self._serve_static("app.js", "application/javascript; charset=utf-8")
-            return
-        if parsed.path.startswith("/api/"):
-            if not self._is_authenticated(allow_header=True):
-                self._send_json(401, {"status": "BLOCKED", "reason": "UNAUTHORIZED", "is_authorization_or_pass": False})
+        try:
+            if parsed.path in {"/", "/index.html"}:
+                self._serve_index_or_auth(query)
                 return
-            try:
+            if parsed.path == "/styles.css":
+                self._serve_static("styles.css", "text/css; charset=utf-8")
+                return
+            if parsed.path == "/app.js":
+                self._serve_static("app.js", "application/javascript; charset=utf-8")
+                return
+            if parsed.path.startswith("/api/"):
+                if not self._is_authenticated(allow_header=True):
+                    self._send_json(401, {"status": "BLOCKED", "reason": "UNAUTHORIZED", "is_authorization_or_pass": False})
+                    return
                 self._handle_get_api(parsed.path, query)
-            except AgcBlockedError as exc:
-                self._send_blocked(exc)
-            return
-        self._send_json(404, {"status": "BLOCKED", "reason": "UNKNOWN_ENDPOINT", "is_authorization_or_pass": False})
+                return
+            self._send_json(404, {"status": "BLOCKED", "reason": "UNKNOWN_ENDPOINT", "is_authorization_or_pass": False})
+        except AgcBlockedError as exc:
+            self._send_blocked(exc)
+        except Exception as exc:  # pragma: no cover - defensive fallback
+            self._send_unexpected_error(exc)
 
     def do_POST(self) -> None:  # noqa: N802
         if not self._check_host():
@@ -579,3 +592,5 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             self._handle_post_api(parsed.path)
         except AgcBlockedError as exc:
             self._send_blocked(exc)
+        except Exception as exc:  # pragma: no cover - defensive fallback
+            self._send_unexpected_error(exc)
