@@ -221,6 +221,13 @@ class AgcWrapperTests(unittest.TestCase):
         finally:
             wf_md.write_text(orig_md, encoding="utf-8")
 
+        # Wrapper also passes through `adapter` subcommands cleanly with AGC_HOME defaults.
+        proj_dir = self.tmp / "proj-wrap"
+        proj_dir.mkdir()
+        ad_res = self._run_bin(["adapter", "preview", "--agent", "codex", "--scope", "project", "--project-dir", str(proj_dir)])
+        self.assertEqual(ad_res.returncode, 0, ad_res.stderr)
+        self.assertEqual(json.loads(ad_res.stdout)["status"], "PREVIEW")
+
 
 if __name__ == "__main__":
     unittest.main()

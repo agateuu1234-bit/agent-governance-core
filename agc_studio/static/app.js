@@ -895,9 +895,10 @@
   }
 
   function agentStatusTone(st) {
-    if (st === "verified") return "ok";
-    if (st === "deployed") return "accent";
-    if (st === "not_configured") return "warn";
+    if (st === "currently_verified") return "ok";
+    if (st === "historically_verified" || st === "configured") return "accent";
+    if (st === "detected" || st === "drifted") return "warn";
+    if (st === "incompatible_or_unknown") return "err";
     return "neutral";
   }
 
@@ -924,6 +925,14 @@
       ]),
       el("h3", { text: "Verified Capabilities", style: "margin-top:10px;" }),
       el("ul", { className: "small" }, (ag.verified_capabilities || []).map((x) => el("li", { text: x }))),
+      ...(ag.drift_reasons && ag.drift_reasons.length ? [
+        el("h3", { text: "Drift / Attention Reasons" }),
+        el("ul", { className: "small" }, ag.drift_reasons.map((x) => el("li", { text: x }))),
+      ] : []),
+      ...(ag.conflicts && ag.conflicts.length ? [
+        el("h3", { text: "Native Conflicts" }),
+        el("ul", { className: "small" }, ag.conflicts.map((c) => el("li", { text: (c.code || "CONFLICT") + ": " + (c.detail || c.path || "") }))),
+      ] : []),
       el("h3", { text: "Unverified / Pending" }),
       el("ul", { className: "small muted" }, (ag.unverified_capabilities || []).map((x) => el("li", { text: x }))),
       el("h3", { text: "Normal Agent vs. Read-Only Reviewer" }),

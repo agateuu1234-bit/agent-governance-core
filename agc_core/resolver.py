@@ -884,14 +884,29 @@ def _expand_skill_deps(roots: list[str], skills: dict[str, dict[str, Any]], miss
     return ordered
 
 
+_HARNESS_ALIASES: dict[str, str] = {
+    "antigravity": "agy",
+    "agy": "agy",
+    "codex": "codex",
+    "omp": "omp",
+}
+
+
+def normalize_harness(harness: str | None) -> str | None:
+    if harness is None or not str(harness).strip():
+        return None
+    low = str(harness).strip().lower()
+    return _HARNESS_ALIASES.get(low, low)
+
+
 def _check_harness_compat(skill_names: list[str], skills: dict[str, dict[str, Any]], harness: str | None) -> None:
-    if not harness:
+    norm = normalize_harness(harness)
+    if not norm:
         return
-    h_low = harness.lower()
     for name in skill_names:
         compat = {h.lower() for h in skills[name]["compatible_harnesses"]}
-        if compat and h_low not in compat:
-            raise AgcBlockedError("INCOMPATIBLE_HARNESS", skill=name, harness=harness, compatible_harnesses=skills[name]["compatible_harnesses"])
+        if compat and norm not in compat:
+            raise AgcBlockedError("INCOMPATIBLE_HARNESS", skill=name, harness=norm, compatible_harnesses=skills[name]["compatible_harnesses"])
 
 
 def _match_workflows(workflows: dict[str, dict[str, Any]], wc: str, doms: list[str]) -> tuple[dict[str, dict[str, Any]], bool]:
@@ -1346,6 +1361,7 @@ def load_state(
     expected_task_id: str | None = None,
     expected_workspace: str | None = None,
     profile_path: Path | None = None,
+    expected_harness: str | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """Load and validate an advisory snapshot against disk integrity AND current catalog/profile rules."""
     load_lockfile(lib_dir)
@@ -1358,7 +1374,25 @@ def load_state(
     if expected_workspace and task_raw["workspace"] != expected_workspace.strip():
         return 1, {"status": "BLOCKED", "reason": "WORKSPACE_MISMATCH", "is_authorization_or_pass": False, "expected": expected_workspace.strip(), "actual": task_raw["workspace"]}
 
+    norm_expected_harness = normalize_harness(expected_harness)
+    saved_harness_raw = task_raw.get("harness")
+    saved_harness_norm = normalize_harness(saved_harness_raw)
+    harness_meta = {
+        "saved_harness": saved_harness_raw,
+        "current_harness": norm_expected_harness,
+        "harness_changed": bool(norm_expected_harness and saved_harness_norm != norm_expected_harness),
+        "harness_compatibility_reverified": bool(norm_expected_harness),
+    }
+
     clean_state, rebound, drifted = _build_clean_state(raw, task_raw, roots)
+    saved_skill_names = list(dict.fromkeys(
+        ref["name"]
+        for ref in (clean_state["required_skills"] + clean_state["selected_skills"])
+        if ref["name"] in bundle["skills"]
+    ))
+    if norm_expected_harness:
+        _check_harness_compat(saved_skill_names, bundle["skills"], norm_expected_harness)
+
     profile_drift, docs_drifted = _compare_profile_and_docs(raw, bundle)
     if profile_drift or docs_drifted:
         return 3, {
@@ -1373,6 +1407,7 @@ def load_state(
             "catalog_schema": bundle["catalog_schema"],
             "governance_mode": bundle["governance_mode"],
             "profile_id": bundle["profile_id"],
+            **harness_meta,
             "note": ADVISORY_NOTE,
             "state": clean_state,
         }
@@ -1388,6 +1423,18 @@ def load_state(
             raise AgcBlockedError("UNAPPROVED_WORKFLOW_IN_STATE", name=wf_ref["name"])
 
     recomputed = _compute_resolution(workflows, skills, task, enforce_managed_integrity=False, bundle=bundle)
+    if norm_expected_harness:
+        recomp_skill_names = [
+            ref["name"]
+            for ref in (recomputed.get("required_skills", []) + recomputed.get("selected_skills", []))
+            if ref["name"] in skills
+        ]
+        _check_harness_compat(
+            list(dict.fromkeys([*saved_skill_names, *recomp_skill_names])),
+            skills,
+            norm_expected_harness,
+        )
+
     seen_drifted = {d.get("name") for d in drifted if isinstance(d, dict)}
     for sk_key in ("required_skills", "selected_skills"):
         for sk_ref in recomputed.get(sk_key, []):
@@ -1420,6 +1467,7 @@ def load_state(
         "classification_value": task.get("classification_value"),
         "policy_docs": _policy_doc_refs(bundle),
         "workflows": clean_state["workflows"],
+        **harness_meta,
         "note": ADVISORY_NOTE,
         "state": clean_state,
     }
