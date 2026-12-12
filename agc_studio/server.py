@@ -8,8 +8,10 @@ from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hmac
 import json
+import os
 from pathlib import Path
 import secrets
+import selectors
 import sys
 import threading
 import time
@@ -335,25 +337,58 @@ def create_studio_server(config: StudioConfig) -> StudioHTTPServer:
     return StudioHTTPServer(("127.0.0.1", config.port), config)
 
 
+def _emit_stderr_best_effort(payload: dict[str, Any]) -> None:
+    """Emit compact JSON shutdown telemetry to stderr without blocking shutdown."""
+    stream = sys.stderr
+    if stream is None or getattr(stream, "closed", False):
+        return
+    raw_text = json.dumps(payload, separators=(",", ":")) + "\n"
+    try:
+        fd = stream.fileno()
+    except Exception:
+        fd = None
+    if isinstance(fd, int) and fd >= 0:
+        sel: selectors.BaseSelector | None = None
+        try:
+            sel = selectors.DefaultSelector()
+            sel.register(fd, selectors.EVENT_WRITE)
+            if not sel.select(timeout=0.0):
+                return
+            os.write(fd, raw_text.encode("utf-8"))
+        except Exception:
+            pass
+        finally:
+            if sel is not None:
+                try:
+                    sel.close()
+                except Exception:
+                    pass
+        return
+
+    def _write() -> None:
+        try:
+            stream.write(raw_text)
+            stream.flush()
+        except Exception:
+            pass
+
+    t = threading.Thread(target=_write, name="agc-stderr-telemetry", daemon=True)
+    t.start()
+    t.join(timeout=0.05)
+
+
 def run_studio(server: StudioHTTPServer, drain_timeout: float = 30.0, commit_grace: float = 2.0) -> bool:
     """Serve requests until interrupted, draining/cancelling active mutations cleanly before exit."""
     drained = True
 
     def _emit_commit_wait_timeout(in_commit_count: int) -> None:
-        try:
-            print(
-                json.dumps({
-                    "status": "SHUTDOWN_COMMIT_WAIT_TIMEOUT",
-                    "in_commit": in_commit_count,
-                    "drain_timeout_seconds": drain_timeout,
-                    "commit_grace_seconds": commit_grace,
-                    "is_authorization_or_pass": False,
-                }),
-                file=sys.stderr,
-                flush=True,
-            )
-        except OSError:
-            pass
+        _emit_stderr_best_effort({
+            "status": "SHUTDOWN_COMMIT_WAIT_TIMEOUT",
+            "in_commit": in_commit_count,
+            "drain_timeout_seconds": drain_timeout,
+            "commit_grace_seconds": commit_grace,
+            "is_authorization_or_pass": False,
+        })
 
     try:
         server.serve_forever(poll_interval=0.25)
@@ -367,20 +402,13 @@ def run_studio(server: StudioHTTPServer, drain_timeout: float = 30.0, commit_gra
         finally:
             server.server_close()
         if not drained:
-            try:
-                print(
-                    json.dumps({
-                        "status": "SHUTDOWN_DRAIN_TIMEOUT",
-                        "inflight_mutations": server.inflight_mutations,
-                        "drain_timeout_seconds": drain_timeout,
-                        "commit_grace_seconds": commit_grace,
-                        "is_authorization_or_pass": False,
-                    }),
-                    file=sys.stderr,
-                    flush=True,
-                )
-            except OSError:
-                pass
+            _emit_stderr_best_effort({
+                "status": "SHUTDOWN_DRAIN_TIMEOUT",
+                "inflight_mutations": server.inflight_mutations,
+                "drain_timeout_seconds": drain_timeout,
+                "commit_grace_seconds": commit_grace,
+                "is_authorization_or_pass": False,
+            })
     return drained
 
 

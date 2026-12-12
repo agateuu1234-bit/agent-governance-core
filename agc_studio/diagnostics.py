@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+import difflib
 import hashlib
 import json
 import os
@@ -140,53 +141,234 @@ def read_bounded_text_preview(path: Path, max_bytes: int = MAX_READ_BYTES) -> tu
     return _read_text_snippet(path, max_bytes=max_bytes)
 
 
-def _read_git_meta(path: Path, *, skip_content_status: bool = False) -> dict[str, Any] | None:
+def _git_ro_env() -> dict[str, str]:
+    env = dict(os.environ)
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    return env
+
+
+def _git_cmd(git_bin: str, repo_or_dir: Path, *args: str) -> list[str]:
+    return [git_bin, "-C", str(repo_or_dir), "-c", "core.fsmonitor=false", *args]
+
+
+def _resolve_git_context(path: Path) -> tuple[str, Path, str, str, str] | str | None:
+    """Return (git_bin, repo_root, rel_posix, branch, commit_short), 'GIT_DIFF_SIZE_PROBE_FAILED', or None."""
     if not path.exists():
         return None
     target_dir = path if path.is_dir() else path.parent
     git_bin = "/usr/bin/git" if Path("/usr/bin/git").is_file() else "git"
+    env = _git_ro_env()
     try:
         top = subprocess.run(
-            [git_bin, "-C", str(target_dir), "rev-parse", "--show-toplevel"],
-            capture_output=True,
-            text=True,
-            timeout=GIT_TIMEOUT_S,
-            check=False,
+            _git_cmd(git_bin, target_dir, "rev-parse", "--show-toplevel"),
+            capture_output=True, text=True, timeout=GIT_TIMEOUT_S, env=env, check=False,
         )
-        if top.returncode != 0:
+        if top.returncode != 0 or not top.stdout.strip():
             return None
         repo_root = Path(top.stdout.strip())
         branch = subprocess.run(
-            [git_bin, "-C", str(repo_root), "rev-parse", "--abbrev-ref", "HEAD"],
-            capture_output=True,
-            text=True,
-            timeout=GIT_TIMEOUT_S,
-            check=False,
+            _git_cmd(git_bin, repo_root, "rev-parse", "--abbrev-ref", "HEAD"),
+            capture_output=True, text=True, timeout=GIT_TIMEOUT_S, env=env, check=False,
         ).stdout.strip()
         commit = subprocess.run(
-            [git_bin, "-C", str(repo_root), "rev-parse", "--short", "HEAD"],
-            capture_output=True,
-            text=True,
-            timeout=GIT_TIMEOUT_S,
-            check=False,
+            _git_cmd(git_bin, repo_root, "rev-parse", "--short", "HEAD"),
+            capture_output=True, text=True, timeout=GIT_TIMEOUT_S, env=env, check=False,
         ).stdout.strip()
-        if skip_content_status:
-            return {
-                "branch": branch or None,
-                "commit_short": commit or None,
-                "dirty": None,
-                "status_omitted_reason": "DOCUMENT_EXCEEDS_PREVIEW_BUDGET",
-            }
-        status = subprocess.run(
-            [git_bin, "-C", str(repo_root), "status", "--porcelain", "--", str(path)],
-            capture_output=True,
-            text=True,
-            timeout=GIT_TIMEOUT_S,
-            check=False,
-        ).stdout.strip()
-        return {"branch": branch or None, "commit_short": commit or None, "dirty": bool(status)}
+        try:
+            rel_posix = path.resolve().relative_to(repo_root.resolve()).as_posix()
+        except ValueError:
+            rel_posix = path.name
+        return git_bin, repo_root, rel_posix, branch, commit
     except (OSError, subprocess.SubprocessError):
+        return "GIT_DIFF_SIZE_PROBE_FAILED"
+
+
+def _read_git_blob_bounded(git_bin: str, repo_root: Path, oid: str) -> tuple[bytes | None, str | None]:
+    """Read a git object via `cat-file blob` (filter-free) with hard timeout and byte cap."""
+    proc: subprocess.Popen[bytes] | None = None
+    sel: selectors.BaseSelector | None = None
+    try:
+        proc = subprocess.Popen(
+            _git_cmd(git_bin, repo_root, "cat-file", "blob", oid),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            env=_git_ro_env(),
+        )
+        if proc.stdout is None:
+            return None, "GIT_DIFF_READ_FAILED"
+        fd = proc.stdout.fileno()
+        os.set_blocking(fd, False)
+        sel = selectors.DefaultSelector()
+        sel.register(fd, selectors.EVENT_READ)
+        deadline = time.monotonic() + GIT_TIMEOUT_S
+        buf = bytearray()
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                _kill_proc_group(proc)
+                return None, "GIT_DIFF_TIMEOUT"
+            if not sel.select(timeout=rem):
+                _kill_proc_group(proc)
+                return None, "GIT_DIFF_TIMEOUT"
+            try:
+                chunk = os.read(fd, 65536)
+            except BlockingIOError:
+                continue
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if len(buf) > MAX_READ_BYTES:
+                _kill_proc_group(proc)
+                return None, "DOCUMENT_EXCEEDS_PREVIEW_BUDGET"
+        rem = max(0.05, deadline - time.monotonic())
+        try:
+            proc.wait(timeout=rem)
+        except subprocess.TimeoutExpired:
+            _kill_proc_group(proc)
+            return None, "GIT_DIFF_TIMEOUT"
+        if proc.returncode != 0:
+            return None, "GIT_DIFF_READ_FAILED"
+        return bytes(buf), None
+    except (OSError, subprocess.SubprocessError):
+        if proc is not None and proc.poll() is None:
+            _kill_proc_group(proc)
+        return None, "GIT_DIFF_READ_FAILED"
+    finally:
+        if sel is not None:
+            try:
+                sel.close()
+            except OSError:
+                pass
+        if proc is not None and proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+
+
+def _probe_index_and_head(
+    git_bin: str, repo_root: Path, rel_posix: str
+) -> tuple[list[tuple[int, str]], str | None, str | None]:
+    """Return ([(stage, oid), ...], head_oid, error_reason) with strict blob-size probing."""
+    env = _git_ro_env()
+    try:
+        ls_res = subprocess.run(
+            _git_cmd(git_bin, repo_root, "ls-files", "-s", "--", f":(literal){rel_posix}"),
+            capture_output=True, text=True, timeout=GIT_TIMEOUT_S, env=env, check=False,
+        )
+        head_res = subprocess.run(
+            _git_cmd(git_bin, repo_root, "rev-parse", "--verify", "--quiet", f"HEAD:{rel_posix}"),
+            capture_output=True, text=True, timeout=GIT_TIMEOUT_S, env=env, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return [], None, "GIT_DIFF_SIZE_PROBE_FAILED"
+    if ls_res.returncode != 0:
+        return [], None, "GIT_DIFF_SIZE_PROBE_FAILED"
+    head_oid = head_res.stdout.strip() if head_res.returncode == 0 and head_res.stdout.strip() else None
+
+    entries: list[tuple[int, str]] = []
+    seen_oids: list[str] = []
+    for line in (ls_res.stdout or "").splitlines():
+        if not line.strip():
+            continue
+        parts = line.split()
+        if len(parts) < 3:
+            return [], head_oid, "GIT_DIFF_SIZE_PROBE_FAILED"
+        try:
+            stage = int(parts[2])
+        except ValueError:
+            return [], head_oid, "GIT_DIFF_SIZE_PROBE_FAILED"
+        oid = parts[1]
+        entries.append((stage, oid))
+        if oid not in seen_oids:
+            seen_oids.append(oid)
+    if head_oid and head_oid not in seen_oids:
+        seen_oids.append(head_oid)
+    for oid in seen_oids:
+        try:
+            sz_res = subprocess.run(
+                _git_cmd(git_bin, repo_root, "cat-file", "-s", oid),
+                capture_output=True, text=True, timeout=GIT_TIMEOUT_S, env=env, check=False,
+            )
+            if sz_res.returncode != 0:
+                return entries, head_oid, "GIT_DIFF_SIZE_PROBE_FAILED"
+            if int((sz_res.stdout or "").strip()) > MAX_READ_BYTES:
+                return entries, head_oid, "DOCUMENT_EXCEEDS_PREVIEW_BUDGET"
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return entries, head_oid, "GIT_DIFF_SIZE_PROBE_FAILED"
+    return entries, head_oid, None
+
+
+def _read_worktree_bytes_bounded(path: Path) -> tuple[bytes | None, str | None]:
+    try:
+        if path.stat().st_size > MAX_READ_BYTES:
+            return None, "DOCUMENT_EXCEEDS_PREVIEW_BUDGET"
+        with path.open("rb") as fh:
+            data = fh.read(MAX_READ_BYTES + 1)
+        if len(data) > MAX_READ_BYTES:
+            return None, "DOCUMENT_EXCEEDS_PREVIEW_BUDGET"
+        return data, None
+    except OSError:
+        return None, "GIT_DIFF_SIZE_PROBE_FAILED"
+
+
+def _read_git_meta(path: Path, *, skip_content_status: bool = False) -> dict[str, Any] | None:
+    ctx = _resolve_git_context(path)
+    if ctx is None or isinstance(ctx, str):
         return None
+    git_bin, repo_root, rel_posix, branch, commit = ctx
+    if skip_content_status:
+        return {
+            "branch": branch or None,
+            "commit_short": commit or None,
+            "dirty": None,
+            "status_omitted_reason": "DOCUMENT_EXCEEDS_PREVIEW_BUDGET",
+        }
+    if not path.is_file():
+        return {"branch": branch or None, "commit_short": commit or None, "dirty": False}
+    wt_bytes, wt_err = _read_worktree_bytes_bounded(path)
+    if wt_err is not None or wt_bytes is None:
+        return {
+            "branch": branch or None,
+            "commit_short": commit or None,
+            "dirty": None,
+            "status_omitted_reason": wt_err or "GIT_DIFF_SIZE_PROBE_FAILED",
+        }
+    entries, head_oid, probe_err = _probe_index_and_head(git_bin, repo_root, rel_posix)
+    if probe_err is not None:
+        return {
+            "branch": branch or None,
+            "commit_short": commit or None,
+            "dirty": None,
+            "status_omitted_reason": probe_err,
+        }
+    if not entries:
+        if head_oid is None:
+            try:
+                ign = subprocess.run(
+                    _git_cmd(git_bin, repo_root, "check-ignore", "-q", "--", f":(literal){rel_posix}"),
+                    capture_output=True, timeout=GIT_TIMEOUT_S, env=_git_ro_env(), check=False,
+                )
+                if ign.returncode == 0:
+                    return {"branch": branch or None, "commit_short": commit or None, "dirty": False}
+            except (OSError, subprocess.SubprocessError):
+                pass
+        return {"branch": branch or None, "commit_short": commit or None, "dirty": True}
+    if len(entries) > 1 or entries[0][0] != 0:
+        return {"branch": branch or None, "commit_short": commit or None, "dirty": True}
+    idx_oid = entries[0][1]
+    if head_oid != idx_oid:
+        return {"branch": branch or None, "commit_short": commit or None, "dirty": True}
+    blob, blob_err = _read_git_blob_bounded(git_bin, repo_root, idx_oid)
+    if blob_err is not None or blob is None:
+        return {
+            "branch": branch or None,
+            "commit_short": commit or None,
+            "dirty": None,
+            "status_omitted_reason": blob_err or "GIT_DIFF_READ_FAILED",
+        }
+    return {"branch": branch or None, "commit_short": commit or None, "dirty": (wt_bytes != blob)}
 
 
 def _pgid_alive(pgid: int) -> bool:
@@ -234,134 +416,48 @@ def _kill_proc_group(proc: subprocess.Popen[bytes]) -> None:
             pass
 
 
-def _probe_git_diff_blob_sizes(git_bin: str, path: Path) -> str | None:
-    try:
-        if path.is_file() and path.stat().st_size > MAX_READ_BYTES:
-            return "DOCUMENT_EXCEEDS_PREVIEW_BUDGET"
-    except OSError:
-        return "GIT_DIFF_SIZE_PROBE_FAILED"
-    try:
-        ls_res = subprocess.run(
-            [git_bin, "-C", str(path.parent), "ls-files", "-s", "--", str(path)],
-            capture_output=True,
-            text=True,
-            timeout=GIT_TIMEOUT_S,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return "GIT_DIFF_SIZE_PROBE_FAILED"
-    if ls_res.returncode != 0:
-        return "GIT_DIFF_SIZE_PROBE_FAILED"
-    ls_lines = [line for line in (ls_res.stdout or "").splitlines() if line.strip()]
-    if not ls_lines:
-        return "NOT_TRACKED_IN_INDEX"
-    oids: list[str] = []
-    for line in ls_lines:
-        parts = line.split()
-        if len(parts) < 2:
-            return "GIT_DIFF_SIZE_PROBE_FAILED"
-        if parts[1] not in oids:
-            oids.append(parts[1])
-    for oid in oids:
-        try:
-            sz_res = subprocess.run(
-                [git_bin, "-C", str(path.parent), "cat-file", "-s", oid],
-                capture_output=True,
-                text=True,
-                timeout=GIT_TIMEOUT_S,
-                check=False,
-            )
-            if sz_res.returncode != 0:
-                return "GIT_DIFF_SIZE_PROBE_FAILED"
-            if int((sz_res.stdout or "").strip()) > MAX_READ_BYTES:
-                return "DOCUMENT_EXCEEDS_PREVIEW_BUDGET"
-        except (OSError, ValueError, subprocess.SubprocessError):
-            return "GIT_DIFF_SIZE_PROBE_FAILED"
-    return None
-
-
 def _read_git_diff_with_reason(path: Path) -> tuple[str | None, str | None]:
-    if not path.exists():
+    if not path.is_file():
         return None, None
-    git_bin = "/usr/bin/git" if Path("/usr/bin/git").is_file() else "git"
-    probe_reason = _probe_git_diff_blob_sizes(git_bin, path)
-    if probe_reason == "NOT_TRACKED_IN_INDEX":
+    wt_bytes, wt_err = _read_worktree_bytes_bounded(path)
+    if wt_err is not None or wt_bytes is None:
+        return None, wt_err or "GIT_DIFF_SIZE_PROBE_FAILED"
+    ctx = _resolve_git_context(path)
+    if ctx is None:
         return None, None
-    if probe_reason is not None:
-        return None, probe_reason
-    proc: subprocess.Popen[bytes] | None = None
-    sel: selectors.BaseSelector | None = None
-    try:
-        proc = subprocess.Popen(
-            [git_bin, "-C", str(path.parent), "diff", "--", str(path)],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-        if proc.stdout is None:
-            return None, "GIT_DIFF_READ_FAILED"
-        fd = proc.stdout.fileno()
-        os.set_blocking(fd, False)
-        sel = selectors.DefaultSelector()
-        sel.register(fd, selectors.EVENT_READ)
-        deadline = time.monotonic() + GIT_TIMEOUT_S
-        buf = bytearray()
-        truncated = False
-        timed_out = False
-        while True:
-            rem = deadline - time.monotonic()
-            if rem <= 0:
-                timed_out = True
-                break
-            events = sel.select(timeout=rem)
-            if not events:
-                timed_out = True
-                break
-            try:
-                chunk = os.read(fd, 65536)
-            except BlockingIOError:
-                continue
-            if not chunk:
-                break
-            buf.extend(chunk)
-            if len(buf) > MAX_READ_BYTES:
-                truncated = True
-                break
-        sel.close()
-        sel = None
-        proc.stdout.close()
-        if truncated:
-            _kill_proc_group(proc)
-            text = bytes(buf[:MAX_READ_BYTES]).decode("utf-8", errors="replace")
-            return ((text + "\n... [diff preview truncated]") if text.strip() else None), None
-        if timed_out:
-            _kill_proc_group(proc)
-            return None, "GIT_DIFF_TIMEOUT"
-        rem = max(0.05, deadline - time.monotonic())
-        try:
-            proc.wait(timeout=rem)
-        except subprocess.TimeoutExpired:
-            _kill_proc_group(proc)
-            return None, "GIT_DIFF_TIMEOUT"
-        if proc.returncode == 0 and buf:
-            text = bytes(buf).decode("utf-8", errors="replace")
-            return (text if text.strip() else None), None
-    except (OSError, subprocess.SubprocessError):
-        if proc is not None and proc.poll() is None:
-            _kill_proc_group(proc)
-        return None, "GIT_DIFF_READ_FAILED"
-    finally:
-        if sel is not None:
-            try:
-                sel.close()
-            except OSError:
-                pass
-        if proc is not None and proc.stdout is not None:
-            try:
-                proc.stdout.close()
-            except OSError:
-                pass
-    return None, None
+    if isinstance(ctx, str):
+        return None, ctx
+    git_bin, repo_root, rel_posix, _, _ = ctx
+    entries, head_oid, probe_err = _probe_index_and_head(git_bin, repo_root, rel_posix)
+    if probe_err is not None:
+        return None, probe_err
+    if not entries and not head_oid:
+        return None, None
+    base_oid = entries[0][1] if (len(entries) == 1 and entries[0][0] == 0) else (head_oid or entries[0][1])
+    base_bytes, blob_err = _read_git_blob_bounded(git_bin, repo_root, base_oid)
+    if blob_err is not None or base_bytes is None:
+        return None, blob_err or "GIT_DIFF_READ_FAILED"
+    if wt_bytes == base_bytes:
+        if head_oid and head_oid != base_oid:
+            base_bytes, blob_err = _read_git_blob_bounded(git_bin, repo_root, head_oid)
+            if blob_err is not None or base_bytes is None:
+                return None, blob_err or "GIT_DIFF_READ_FAILED"
+        else:
+            return None, None
+    if b"\x00" in base_bytes or b"\x00" in wt_bytes:
+        return f"Binary files a/{rel_posix} and b/{rel_posix} differ\n", None
+    base_lines = base_bytes.decode("utf-8", errors="replace").splitlines(keepends=True)
+    wt_lines = wt_bytes.decode("utf-8", errors="replace").splitlines(keepends=True)
+    diff_text = "".join(
+        difflib.unified_diff(base_lines, wt_lines, fromfile=f"a/{rel_posix}", tofile=f"b/{rel_posix}")
+    )
+    if not diff_text.strip():
+        return None, None
+    raw_diff = diff_text.encode("utf-8")
+    if len(raw_diff) > MAX_READ_BYTES:
+        clipped = raw_diff[:MAX_READ_BYTES].decode("utf-8", errors="replace")
+        return (clipped + "\n... [diff preview truncated]"), None
+    return diff_text, None
 
 
 def _read_git_diff(path: Path) -> str | None:

@@ -439,6 +439,45 @@ def _build_skill_entry(
     return entry
 
 
+def _is_wf_kind(val: Any) -> bool:
+    return isinstance(val, str) and val in WF_KINDS
+
+
+def _require_catalog_str(entry: dict[str, Any], key: str, label: str, *, default: str | None = None) -> str:
+    if key not in entry and default is not None:
+        return default
+    val = entry.get(key)
+    if not isinstance(val, str) or not val.strip():
+        raise AgcBlockedError("MISSING_OR_INVALID_CATALOG", detail=f"Invalid {label} '{key}'.")
+    return val if key == "rel_path" else val.strip()
+
+
+def _validate_workflow_catalog_entry(wf: Any) -> tuple[str, str, str, str]:
+    if not isinstance(wf, dict):
+        raise AgcBlockedError("MISSING_OR_INVALID_CATALOG", detail="Invalid workflow catalog entry.")
+    name = _require_catalog_str(wf, "name", "workflow")
+    rel_path = _require_catalog_str(wf, "rel_path", "workflow")
+    kind = _require_catalog_str(wf, "kind", "workflow")
+    if not _is_wf_kind(kind):
+        raise AgcBlockedError("MISSING_OR_INVALID_CATALOG", detail="Invalid workflow catalog entry.")
+    src = _require_catalog_str(wf, "source_root", "workflow", default="library")
+    return name, rel_path, kind, src
+
+
+def _validate_skill_catalog_entry(sk: Any) -> tuple[str, str, str, str | None]:
+    if not isinstance(sk, dict):
+        raise AgcBlockedError("MISSING_OR_INVALID_CATALOG", detail="Invalid skill catalog entry.")
+    name = _require_catalog_str(sk, "name", "skill")
+    rel_path = _require_catalog_str(sk, "rel_path", "skill")
+    src = _require_catalog_str(sk, "source_root", "skill", default="library")
+    raw_kind = sk.get("kind")
+    if raw_kind is not None:
+        if not isinstance(raw_kind, str) or not raw_kind.strip():
+            raise AgcBlockedError("MISSING_OR_INVALID_CATALOG", detail="Invalid skill 'kind'.")
+        raw_kind = raw_kind.strip()
+    return name, rel_path, src, raw_kind
+
+
 def _scan_skill_root(
     roots: dict[str, Path],
     sr: Any,
@@ -447,7 +486,7 @@ def _scan_skill_root(
 ) -> None:
     if not isinstance(sr, dict) or not isinstance(sr.get("subdir"), str) or not sr["subdir"].strip():
         raise AgcBlockedError("MISSING_OR_INVALID_CATALOG", detail="Invalid skill_roots entry.")
-    src = str(sr.get("source_root", "library"))
+    src = _require_catalog_str(sr, "source_root", "skill_roots", default="library")
     if src not in roots:
         raise AgcBlockedError("UNKNOWN_SOURCE_ROOT", source_root=src)
     base = _resolve_safe_path(roots[src], sr["subdir"])
@@ -463,7 +502,7 @@ def _scan_skill_root(
             continue
         target = _resolve_safe_path(root_res, (Path(sr["subdir"]) / md.parent.name / "SKILL.md").as_posix())
         meta = _parse_frontmatter(target)
-        if meta.get("kind") in WF_KINDS:
+        if _is_wf_kind(meta.get("kind")):
             continue  # Ignore unapproved workflow claims inside skill directories.
         name = str(meta.get("name") or md.parent.name).strip()
         _register_unique(
@@ -475,21 +514,19 @@ def _scan_skill_root(
 def _load_catalog_workflows(raw_workflows: list[Any], roots: dict[str, Path]) -> dict[str, dict[str, Any]]:
     workflows: dict[str, dict[str, Any]] = {}
     for wf in raw_workflows:
-        if not isinstance(wf, dict) or not wf.get("name") or not wf.get("rel_path") or wf.get("kind") not in WF_KINDS:
-            raise AgcBlockedError("MISSING_OR_INVALID_CATALOG", detail="Invalid workflow catalog entry.")
-        src = str(wf.get("source_root", "library"))
-        target = _load_asset_ref(roots, src, str(wf["rel_path"]))
+        wf_name, wf_rel, wf_kind, src = _validate_workflow_catalog_entry(wf)
+        target = _load_asset_ref(roots, src, wf_rel)
         meta = _parse_frontmatter(target)
         _register_unique(workflows, {
-            "name": str(wf["name"]).strip(),
+            "name": wf_name,
             "version": str(wf.get("version") or meta.get("version") or "unpinned").strip(),
-            "kind": str(wf["kind"]),
+            "kind": wf_kind,
             "domains": _as_str_list(wf.get("domains")),
             "work_classes": _as_str_list(wf.get("work_classes")),
             "required_skills": _as_str_list(wf.get("required_skills")),
             "optional_skills": _as_str_list(wf.get("optional_skills")),
             "source_root": src,
-            "rel_path": str(wf["rel_path"]),
+            "rel_path": wf_rel,
             "path": str(target),
             "sha256": _sha256(target),
         })
@@ -503,16 +540,14 @@ def _load_catalog_skills(
 ) -> dict[str, dict[str, Any]]:
     skills: dict[str, dict[str, Any]] = {}
     for sk in cat.get("skills", []) or []:
-        if not isinstance(sk, dict) or not sk.get("name") or not sk.get("rel_path"):
-            raise AgcBlockedError("MISSING_OR_INVALID_CATALOG", detail="Invalid skill catalog entry.")
-        src = str(sk.get("source_root", "library"))
-        target = _load_asset_ref(roots, src, str(sk["rel_path"]))
+        sk_name, sk_rel, src, sk_kind = _validate_skill_catalog_entry(sk)
+        target = _load_asset_ref(roots, src, sk_rel)
         meta = _parse_frontmatter(target)
-        if sk.get("kind") in WF_KINDS or meta.get("kind") in WF_KINDS:
-            raise AgcBlockedError("UNAPPROVED_WORKFLOW_IN_SKILLS", name=str(sk["name"]))
+        if _is_wf_kind(sk_kind) or _is_wf_kind(meta.get("kind")):
+            raise AgcBlockedError("UNAPPROVED_WORKFLOW_IN_SKILLS", name=sk_name)
         _register_unique(
             skills,
-            _build_skill_entry(str(sk["name"]).strip(), src, str(sk["rel_path"]), target, meta, sk, roots, lock_skills),
+            _build_skill_entry(sk_name, src, sk_rel, target, meta, sk, roots, lock_skills),
         )
     for sr in cat.get("skill_roots", []) or []:
         _scan_skill_root(roots, sr, skills, lock_skills)
@@ -548,14 +583,11 @@ def resolve_catalog_workflow_path(lib_dir: Path, roots: dict[str, Path], name: s
     seen: set[str] = set()
     matched: Path | None = None
     for wf in cat["workflows"]:
-        if not isinstance(wf, dict) or not wf.get("name") or not wf.get("rel_path") or wf.get("kind") not in WF_KINDS:
-            raise AgcBlockedError("MISSING_OR_INVALID_CATALOG", detail="Invalid workflow catalog entry.")
-        wf_name = str(wf["name"]).strip()
+        wf_name, wf_rel, _, src = _validate_workflow_catalog_entry(wf)
         if wf_name in seen:
             raise AgcBlockedError("DUPLICATE_CATALOG_ASSET", name=wf_name)
         seen.add(wf_name)
-        src = str(wf.get("source_root", "library"))
-        target = _load_asset_ref(roots, src, str(wf["rel_path"]))
+        target = _load_asset_ref(roots, src, wf_rel)
         if wf_name == name:
             matched = target
     if matched is None:
@@ -582,14 +614,11 @@ def resolve_catalog_skill_dir_with_prefix(
         return res
 
     for sk in cat.get("skills", []) or []:
-        if not isinstance(sk, dict) or not sk.get("name") or not sk.get("rel_path"):
-            raise AgcBlockedError("MISSING_OR_INVALID_CATALOG", detail="Invalid skill catalog entry.")
-        src = str(sk.get("source_root", "library"))
-        target = _load_asset_ref(roots, src, str(sk["rel_path"]))
+        sk_name, sk_rel, src, sk_kind = _validate_skill_catalog_entry(sk)
+        target = _load_asset_ref(roots, src, sk_rel)
         meta, raw, eof = _read_fm_cached(target)
-        if sk.get("kind") in WF_KINDS or meta.get("kind") in WF_KINDS:
-            raise AgcBlockedError("UNAPPROVED_WORKFLOW_IN_SKILLS", name=str(sk["name"]))
-        sk_name = str(sk["name"]).strip()
+        if _is_wf_kind(sk_kind) or _is_wf_kind(meta.get("kind")):
+            raise AgcBlockedError("UNAPPROVED_WORKFLOW_IN_SKILLS", name=sk_name)
         if sk_name in seen:
             raise AgcBlockedError("DUPLICATE_CATALOG_ASSET", name=sk_name)
         seen.add(sk_name)
@@ -603,7 +632,7 @@ def resolve_catalog_skill_dir_with_prefix(
     for sr in cat.get("skill_roots", []) or []:
         if not isinstance(sr, dict) or not isinstance(sr.get("subdir"), str) or not sr["subdir"].strip():
             raise AgcBlockedError("MISSING_OR_INVALID_CATALOG", detail="Invalid skill_roots entry.")
-        src = str(sr.get("source_root", "library"))
+        src = _require_catalog_str(sr, "source_root", "skill_roots", default="library")
         if src not in roots:
             raise AgcBlockedError("UNKNOWN_SOURCE_ROOT", source_root=src)
         base = _resolve_safe_path(roots[src], sr["subdir"])
@@ -619,7 +648,7 @@ def resolve_catalog_skill_dir_with_prefix(
                 continue
             target = _resolve_safe_path(root_res, (Path(sr["subdir"]) / md.parent.name / "SKILL.md").as_posix())
             meta, raw, eof = _read_fm_cached(target)
-            if meta.get("kind") in WF_KINDS:
+            if _is_wf_kind(meta.get("kind")):
                 continue
             sk_name = str(meta.get("name") or md.parent.name).strip()
             if sk_name in seen:

@@ -157,32 +157,30 @@ Because AGC v0.1 modifies no global daemon, database, or existing user skill dir
    rm -f .agents/rules/agc-entry.md
    rm -rf .agc/
    ```
-## Atomic Release Activation & Manifest-Synchronized Rollback (`agc-release.py`)
+## Maintenance-Window Release Activation & Rollback (`agc-release.py`)
 
-For locked multi-release installations under `~/.local/share/agc/releases/<release>/`:
+For locked multi-release installations under `~/.local/share/agc/releases/`:
 
 ```bash
-# Always run agc-release.py from a v0.3.1+ release directory so snapshot/rollback remain available
-# both before upgrading from v0.3-649cb90 and after rolling back to pre-GUI releases like v0.2.2-9c97910.
-AGC_RELEASE_HELPER=~/.local/share/agc/releases/<v0.3.1-release>/examples/integrations/agc-release.py
+# Run agc-release.py from a v0.3.1+ release directory during a quiet maintenance window
+# (stop active AGC Studio / mutation commands first; running unrelated agent reads are unaffected).
+RELEASE_NAME="v0.3.1-merge_sha_prefix"
+MERGE_COMMIT_SHA="full_or_short_merge_commit_sha"
+AGC_RELEASE_HELPER="$HOME/.local/share/agc/releases/$RELEASE_NAME/examples/integrations/agc-release.py"
 
-# Record a snapshot for the live active release manifest under ~/.local/share/agc/manifests/<release>.json
-python3 "$AGC_RELEASE_HELPER" snapshot --release v0.3-649cb90
+# Activate a release (updates current symlink, INSTALL_MANIFEST.json, manifests/<release>.json,
+# agc, and Studio launchers; requires --commit and backs up the prior manifest first)
+python3 "$AGC_RELEASE_HELPER" activate --release "$RELEASE_NAME" --version 0.3.1 --commit "$MERGE_COMMIT_SHA"
 
-# Seed a historical non-active release snapshot explicitly (requires --version and --commit)
-python3 "$AGC_RELEASE_HELPER" snapshot --release v0.2.2-9c97910 --version 0.2.2 --commit 9c97910
-
-# Atomically activate a release (updates current symlink, INSTALL_MANIFEST.json, agc, and Studio launchers; requires --commit for a new release)
-python3 "$AGC_RELEASE_HELPER" activate --release <release> --version 0.3.1 --commit <merge_commit_sha>
-
-# Atomically roll back to a snapshotted release (removes agc-studio launchers if pre-GUI; library/ stays untouched)
-python3 "$AGC_RELEASE_HELPER" rollback --to v0.3-649cb90
-
-# Recover an incomplete transaction strictly from disk backups (.release-tx-*/tx_meta.json)
-python3 "$AGC_RELEASE_HELPER" recover
+# Roll back to a previously recorded release (uses manifests/<release>.json or previous_releases,
+# or pass --version and --commit explicitly for historical pre-snapshot releases such as v0.2.2)
+TARGET_RELEASE="v0.3-649cb90"
+python3 "$AGC_RELEASE_HELPER" rollback --to "$TARGET_RELEASE"
 ```
 
-`agc-release.py` acquires `<AGC_HOME>/.agc-release.lock`, resolves any prior `"committed"` transaction journal or blocks if a `"pending"` journal remains (`PENDING_TRANSACTION_EXISTS`), confines release/manifest paths, validates protected roots bidirectionally, verifies `AGC Studio.app` bundle ownership (`CFBundleIdentifier`) before modifying or removing it, swaps existing bundles atomically via native kernel directory exchange (`renamex_np` on macOS / `renameat2` on Linux; failing closed with `ATOMIC_EXCHANGE_UNSUPPORTED` when unavailable), persists absolute recovery destinations and `"pending"`/`"committed"` state in `.release-tx-*/tx_meta.json`, backs up replaced launchers and any existing `AGC Studio.app` bundle until full content/root-mode/raw-symlink verification passes, never modifies `<AGC_HOME>/library/`, `catalog.json`, or `skills-lock.json`, and fails closed (`RELEASE_LOCK_BUSY`, `RELEASE_COMMIT_REQUIRED`, `RELEASE_IDENTITY_MISMATCH`, `MISSING_MANIFEST_SNAPSHOT`, `PENDING_TRANSACTION_EXISTS`, `RELEASE_RECOVERY_INCOMPLETE`) if preconditions or recovery fail. If a hard `SIGKILL` or restore failure leaves `.release-tx-*` on disk, run `python3 "$AGC_RELEASE_HELPER" recover` from a fresh process (which restores a `"pending"` transaction or cleans an already-`"committed"` journal without reverting the newer release).
+`agc-release.py` operates inside a maintenance window: it acquires `<AGC_HOME>/.agc-release.lock`, fails closed (`LIBRARY_MUTATION_INPROGRESS`) if `<AGC_HOME>/library/.agc-lock` is currently held, validates path confinement and protected roots, checks `AGC Studio.app` ownership (`CFBundleIdentifier`) before replacing or removing it, stages any new `AGC Studio.app` outside the live bundle before swapping, backs up the prior `INSTALL_MANIFEST.json` to `INSTALL_MANIFEST.json.prev` and `manifests/<prev_release>.json`, never modifies `<AGC_HOME>/library/`, `catalog.json`, or `skills-lock.json`, and fails closed (`RELEASE_LOCK_BUSY`, `RELEASE_COMMIT_REQUIRED`, `RELEASE_IDENTITY_MISMATCH`, `RELEASE_SNAPSHOT_MISSING`, `UNRECOGNIZED_APP_BUNDLE`, `RELEASE_VERIFICATION_FAILED`) if preconditions or post-switch verification fail.
+
+Each single target (`current` symlink, `INSTALL_MANIFEST.json`, `manifests/<release>.json`, `bin/agc`, `bin/agc-studio`, `AGC Studio.command`) is written via staging temp-file/temp-symlink + `os.replace`, which provides **per-path** replacement atomicity rather than cross-file multi-target transactional atomicity. If an abnormal interruption during the maintenance window leaves `current` and `INSTALL_MANIFEST.json` out of sync, restore `"$HOME/.local/share/agc/INSTALL_MANIFEST.json.prev"` if needed and re-run `activate` or `rollback --to <known_release>`.
 
 2. **Remove CLI wrapper (and revert `GEMINI.md` entry / clean up any legacy symlink if present):**
    ```bash

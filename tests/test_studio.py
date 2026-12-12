@@ -744,6 +744,67 @@ class StudioAcceptanceTests(unittest.TestCase):
         self.assertEqual(srv_err.inflight_mutations, 0)
         self.assertGreaterEqual(close_spy.call_count, 1)
 
+        # R6 Major 8: closed StringIO, blocked Event sink, and full os.pipe() never stall shutdown
+        closed_err = io.StringIO()
+        closed_err.close()
+
+        class _BlockingStderr:
+            def __init__(self, gate: threading.Event) -> None:
+                self.gate = gate
+
+            def write(self, _s: str) -> int:
+                self.gate.wait(timeout=5.0)
+                return len(_s)
+
+            def flush(self) -> None:
+                pass
+
+        block_gate = threading.Event()
+        pipe_r, pipe_w = os.pipe()
+        os.set_blocking(pipe_w, False)
+        try:
+            while True:
+                try:
+                    os.write(pipe_w, b"X" * 4096)
+                except BlockingIOError:
+                    break
+        except OSError:
+            pass
+        full_pipe_stream = os.fdopen(pipe_w, "w", buffering=1)
+        try:
+            for sink_name, err_sink in (
+                ("closed_stringio", closed_err),
+                ("blocking_event", _BlockingStderr(block_gate)),
+                ("full_os_pipe", full_pipe_stream),
+            ):
+                srv_nb = create_studio_server(cfg)
+                self.assertTrue(srv_nb.begin_mutation(), sink_name)
+                nb_worker = threading.Thread(
+                    target=lambda s=srv_nb: (s.cancel_event.wait(timeout=5.0), time.sleep(0.08), s.end_mutation()),
+                    daemon=True,
+                )
+                nb_worker.start()
+                req_t = threading.Thread(target=lambda s=srv_nb: (time.sleep(0.02), s.request_shutdown()), daemon=True)
+                t0 = time.monotonic()
+                with redirect_stderr(err_sink):
+                    req_t.start()
+                    drained_nb = run_studio(srv_nb, drain_timeout=0.04, commit_grace=0.04)
+                elapsed_nb = time.monotonic() - t0
+                nb_worker.join(timeout=2.0)
+                req_t.join(timeout=2.0)
+                self.assertFalse(drained_nb, sink_name)
+                self.assertLess(elapsed_nb, 1.5, f"{sink_name} stalled shutdown: {elapsed_nb:.2f}s")
+        finally:
+            block_gate.set()
+            try:
+                full_pipe_stream.close()
+            except OSError:
+                pass
+            try:
+                os.close(pipe_r)
+            except OSError:
+                pass
+
     def test_07_http_origin_cookie_and_token_precedence_boundaries(self) -> None:
         origin = f"http://127.0.0.1:{self.port}"
         payload = {"skill": "nonexistent-skill"}
@@ -1571,35 +1632,31 @@ class StudioAcceptanceTests(unittest.TestCase):
             ts.join(timeout=2.0)
             srv_sym.server_close()
 
-        # _read_git_diff retains capped preview on oversized output AND enforces deadline on stalled pipe
+        # _read_git_diff retains capped preview on oversized unified diff AND enforces deadline on stalled cat-file blob pipe
         real_popen = subprocess.Popen
         small_diff_repo = self.tmp / "small_diff_repo"
         small_diff_repo.mkdir()
         subprocess.run(["git", "init", "-q"], cwd=small_diff_repo, check=True)
         subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=small_diff_repo, check=True)
         subprocess.run(["git", "config", "user.name", "Test User"], cwd=small_diff_repo, check=True)
+        big_diff_target = small_diff_repo / "big_diff.md"
+        big_diff_target.write_text("a\n" * 70000, encoding="utf-8")
         dummy_target = small_diff_repo / "tracked.md"
         dummy_target.write_text("# small\n", encoding="utf-8")
-        subprocess.run(["git", "add", "tracked.md"], cwd=small_diff_repo, check=True)
+        subprocess.run(["git", "add", "big_diff.md", "tracked.md"], cwd=small_diff_repo, check=True)
         subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=small_diff_repo, check=True)
-
-        def big_diff_popen(cmd, *args, **kwargs):
-            if isinstance(cmd, (list, tuple)) and "diff" in cmd:
-                return real_popen(
-                    [sys.executable, "-c", "import sys; sys.stdout.write('+' * 300000); sys.stdout.flush()"],
-                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True,
-                )
-            return real_popen(cmd, *args, **kwargs)
-
-        with mock.patch("agc_studio.diagnostics.subprocess.Popen", side_effect=big_diff_popen):
-            diff_big = studio_diag._read_git_diff(dummy_target)
+        big_diff_target.write_text("b\n" * 70000, encoding="utf-8")
+        diff_big = studio_diag._read_git_diff(big_diff_target)
         self.assertIsNotNone(diff_big)
         assert diff_big is not None
         self.assertTrue(diff_big.endswith("... [diff preview truncated]"))
         self.assertLessEqual(len(diff_big.encode("utf-8")), MAX_READ_BYTES + 64)
 
+        def _is_blob_cmd(cmd: object) -> bool:
+            return isinstance(cmd, (list, tuple)) and "cat-file" in cmd and "blob" in cmd
+
         def stall_diff_popen(cmd, *args, **kwargs):
-            if isinstance(cmd, (list, tuple)) and "diff" in cmd:
+            if _is_blob_cmd(cmd):
                 return real_popen(
                     [sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"],
                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True,
@@ -1632,7 +1689,7 @@ class StudioAcceptanceTests(unittest.TestCase):
         )
 
         def stall_pgid_popen(cmd, *args, **kwargs):
-            if isinstance(cmd, (list, tuple)) and "diff" in cmd:
+            if _is_blob_cmd(cmd):
                 proc = real_popen(
                     [sys.executable, "-c", leader_code, child_code, str(diff_child_pid_file)],
                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True,
@@ -1709,12 +1766,12 @@ class StudioAcceptanceTests(unittest.TestCase):
         (c_home / ".gemini" / "config").mkdir(parents=True)
         (c_home / ".gemini" / "config" / "GEMINI.md").symlink_to(conflict_gem)
 
-        def _forbid_git_diff_popen(cmd, *args, **kwargs):
-            if isinstance(cmd, (list, tuple)) and "diff" in cmd:
-                raise AssertionError(f"Unexpected git diff Popen: {cmd}")
+        def _forbid_status_or_diff_popen(cmd, *args, **kwargs):
+            if isinstance(cmd, (list, tuple)) and ("diff" in cmd or "status" in cmd):
+                raise AssertionError(f"Forbidden git status/diff Popen: {cmd}")
             return real_popen(cmd, *args, **kwargs)
 
-        with mock.patch("agc_studio.diagnostics.subprocess.Popen", side_effect=_forbid_git_diff_popen):
+        with mock.patch("agc_studio.diagnostics.subprocess.Popen", side_effect=_forbid_status_or_diff_popen):
             c_doc = studio_diag.read_whitelisted_gov_file(
                 "gemini_md", self.lib, {"library": self.lib, "ext": self.ext}, home_dir=c_home
             )
@@ -1722,18 +1779,52 @@ class StudioAcceptanceTests(unittest.TestCase):
         self.assertIsNone(c_doc["git_diff"])
         self.assertEqual(c_doc.get("git_diff_omitted_reason"), "DOCUMENT_EXCEEDS_PREVIEW_BUDGET")
 
+        # R6 Major 6: adversarial .gitattributes filter.evil.clean + diff.external NEVER execute, and .git/index mtime stays unchanged
+        adv_repo = self.tmp / "adv_filter_repo"
+        adv_repo.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=adv_repo, check=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=adv_repo, check=True)
+        subprocess.run(["git", "config", "user.name", "Test User"], cwd=adv_repo, check=True)
+        adv_marker = self.tmp / "adv_git_exec.marker"
+        (adv_repo / ".gitattributes").write_text("*.md filter=evil diff=evil\n", encoding="utf-8")
+        (adv_repo / "GEMINI.md").write_text("# clean base\n", encoding="utf-8")
+        subprocess.run(["git", "add", ".gitattributes", "GEMINI.md"], cwd=adv_repo, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=adv_repo, check=True)
+        subprocess.run(["git", "config", "filter.evil.clean", f"touch {adv_marker} && cat"], cwd=adv_repo, check=True)
+        subprocess.run(["git", "config", "diff.external", f"touch {adv_marker} && true"], cwd=adv_repo, check=True)
+        (adv_repo / "GEMINI.md").write_text("# modified locally\n", encoding="utf-8")
+        adv_home = self.tmp / "adv_home"
+        (adv_home / ".gemini" / "config").mkdir(parents=True)
+        (adv_home / ".gemini" / "config" / "GEMINI.md").symlink_to(adv_repo / "GEMINI.md")
+        idx_mtime_before = (adv_repo / ".git" / "index").stat().st_mtime_ns
+        adv_doc = studio_diag.read_whitelisted_gov_file(
+            "gemini_md", self.lib, {"library": self.lib, "ext": self.ext}, home_dir=adv_home
+        )
+        idx_mtime_after = (adv_repo / ".git" / "index").stat().st_mtime_ns
+        self.assertFalse(adv_marker.exists(), "Git filter.evil.clean or diff.external executed during read-only inspection!")
+        self.assertEqual(idx_mtime_before, idx_mtime_after, ".git/index mtime changed during read-only inspection!")
+        self.assertTrue((adv_doc.get("git") or {}).get("dirty"))
+        self.assertIn("-# clean base", adv_doc.get("git_diff") or "")
+        self.assertIn("+# modified locally", adv_doc.get("git_diff") or "")
+
         with mock.patch("agc_studio.diagnostics.subprocess.run", side_effect=subprocess.TimeoutExpired(["git"], 1.0)), \
              mock.patch("agc_studio.diagnostics.subprocess.Popen", side_effect=AssertionError("Unexpected git diff Popen after failed size probe")):
             fail_diff, fail_reason = studio_diag._read_git_diff_with_reason(dummy_target)
         self.assertIsNone(fail_diff)
         self.assertEqual(fail_reason, "GIT_DIFF_SIZE_PROBE_FAILED")
 
-        # R5 Major 5: malformed catalog container fields ("skills": true / "skill_roots": 123) fail cleanly with HTTP 200 catalog_error + release_consistency
+        # R5 Major 5 & R6 Major 7: malformed catalog container fields AND unhashable skill/workflow kind return HTTP 200 MISSING_OR_INVALID_CATALOG
         bad_field_lib = self.tmp / "bad_field_lib"
         shutil.copytree(self.lib, bad_field_lib)
         orig_cat = json.loads((bad_field_lib / "catalog.json").read_text(encoding="utf-8"))
-        for bad_key, bad_val in (("skills", True), ("skill_roots", 123)):
-            bad_cat = dict(orig_cat, **{bad_key: bad_val})
+        bad_variants = [
+            dict(orig_cat, skills=True),
+            dict(orig_cat, skill_roots=123),
+            dict(orig_cat, skills=[{"name": "bad-sk", "rel_path": "skills/nonexistent/SKILL.md", "kind": ["domain-workflow"]}]),
+            dict(orig_cat, skills=[{"name": "bad-sk2", "rel_path": "skills/nonexistent/SKILL.md", "kind": {"bad": 1}}]),
+            dict(orig_cat, workflows=[{"name": "bad-wf", "rel_path": "workflows/default.md", "kind": ["domain-workflow"]}]),
+        ]
+        for bad_cat in bad_variants:
             (bad_field_lib / "catalog.json").write_text(json.dumps(bad_cat, indent=2) + "\n", encoding="utf-8")
             srv_bf = create_studio_server(
                 StudioConfig(library_dir=bad_field_lib, source_specs=[f"ext={self.ext}"], manifest_path=big_manifest, home_dir=self.home)

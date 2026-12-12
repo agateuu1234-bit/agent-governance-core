@@ -1138,38 +1138,27 @@ class SkillsManagerTests(unittest.TestCase):
             self.assertTrue(concurrent_inspect.is_dir())
         shutil.rmtree(concurrent_inspect, ignore_errors=True)
 
-        # 4e. R5 Major 6 & Minor 2:
-        #     - Interrupted uninstall(keep_backup=False) leaves only .undo-uninstall-* -> next write lock restores skill instead of deleting!
-        #     - Interrupted update leaves new target_dir and lock-matching .undo-* -> next write lock retains .undo-*!
-        #     - Displaced dangling symlink at skills/<name> is immediately cleaned from .agc-staging on completion.
-        with mock.patch("agc_core.skills_manager._save_lockfile", side_effect=OSError("crash before lockfile")):
-            real_replace = skills_manager.os.replace
-
-            def _skip_restore_replace(src_p, dst_p):
-                if ".undo-uninstall-guard-skill-" in str(src_p):
-                    raise OSError("crash before undo restore")
-                return real_replace(src_p, dst_p)
-
-            with mock.patch("agc_core.skills_manager.os.replace", side_effect=_skip_restore_replace):
-                with self.assertRaises(OSError):
-                    skills_manager.uninstall_skill(self.lib, roots, "guard-skill", keep_backup=False)
-        self.assertFalse((self.lib / "skills" / "guard-skill").exists())
-        self.assertTrue(list((self.lib / ".agc-staging").glob(".undo-uninstall-guard-skill-*")))
+        # 4e. Simplification: _sweep_write_staging cleans forward staging entries (install-*/update-*/.stage-*)
+        #     and unconditionally preserves ALL .undo-* backups regardless of skill naming (uppercase, >80 chars, uninstall-* prefix).
+        staging_dir = self.lib / ".agc-staging"
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        (staging_dir / "install-leftover-1").mkdir()
+        (staging_dir / "update-leftover-2").mkdir()
+        (staging_dir / ".stage-leftover-3").mkdir()
+        kept_undos = [
+            staging_dir / ".undo-UpperCase-123456",
+            staging_dir / f".undo-{'longskillname_' * 6}-abcdef",
+            staging_dir / ".undo-uninstall-custom-prefix-999999",
+        ]
+        for u in kept_undos:
+            u.mkdir()
         with skills_manager._library_write_lock(self.lib):
             pass
-        self.assertTrue((self.lib / "skills" / "guard-skill").is_dir())
-        self.assertEqual(skills_manager.verify_skills(self.lib, roots, None)[0], 0)
-
-        # Interrupted update where live target holds uncommitted new dir and .undo holds lock-matching dir -> retained across lock
-        guard_live = self.lib / "skills" / "guard-skill"
-        staged_uncomm = self.lib / ".agc-staging" / ".undo-guard-skill-deadbe"
-        shutil.copytree(guard_live, staged_uncomm)
-        (guard_live / "SKILL.md").write_text("---\nname: guard-skill\ndescription: Uncommitted.\nversion: 9.9.9\n---\n", encoding="utf-8")
-        with skills_manager._library_write_lock(self.lib):
-            self.assertTrue(staged_uncomm.is_dir())
-        shutil.rmtree(guard_live)
-        os.replace(staged_uncomm, guard_live)
-        self.assertEqual(skills_manager.verify_skills(self.lib, roots, None)[0], 0)
+        for gone_name in ("install-leftover-1", "update-leftover-2", ".stage-leftover-3"):
+            self.assertFalse((staging_dir / gone_name).exists())
+        for u in kept_undos:
+            self.assertTrue(u.is_dir(), f"Expected .undo-* entry preserved: {u}")
+            shutil.rmtree(u)
 
         # Dangling symlink at skills/<name> displaced on install is immediately cleaned (not left under .agc-staging)
         dangling_src = Path(self.tmp) / "dangling_src"

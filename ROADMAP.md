@@ -19,7 +19,7 @@
 | **Native Integration Semantics** | Shared `skills/agc-integration/SKILL.md` on-demand loading & recovery precedence alignment (paired with global `GEMINI.md` / `AGENTS.md`) | `main` (`d8c5ee2`) | **`DONE (MERGED PR #3, v0.2.1)`** |
 | **Minimal Native Entry & Default CLI** | `examples/integrations/agc-wrapper.py` (`--library` / `--source-root` defaults via `INSTALL_MANIFEST.json`) & direct `stable current` doc semantics | `main` (`f50af98`) | **`DONE (MERGED PR #5 & #6, v0.2.2)`** |
 | **Track C (`WP-TC-01`)** | `AGC Studio GUI MVP` (`agc_studio/` stdlib localhost desktop UI reusing `agc_core` directly, 7 views, read-only diagnostics) | `main` (`649cb90`) | **`DONE (MERGED PR #4, v0.3)`** |
-| **Hardening (`WP-V031-01`)** | `AGC v0.3.1 Correctness & Hardening Closure` (inspect-to-install commit/hash pinning, fail-closed agent diagnostics, bounded previews, strict Origin precedence, `agc-release.py`, `0.3.1` version single-source, git clone shutdown cancellation) | `fix/agc-v031-hardening` | **`IN_PROGRESS (PRE-PR)`** |
+| **Hardening (`WP-V031-01`)** | `AGC v0.3.1 Correctness & Hardening Closure` (inspect-to-install commit/hash pinning, fail-closed agent diagnostics, filter-free Git plumbing, bounded previews, strict Origin precedence, maintenance-window `agc-release.py`, `0.3.1` version single-source, git clone shutdown cancellation + non-blocking stderr telemetry) | `fix/agc-v031-hardening` | **`IN_PROGRESS (PRE-PR)`** |
 
 ---
 
@@ -45,4 +45,5 @@
 ### Track D — `Future Integration` (Deferred Pending Empirical Need)
 - Additional harnesses (`Claude Code`, `OpenCode`, `Kimi Code`) once empirically verified.
 - Native lifecycle/compaction hooks and more reliable high-token compaction recovery where harnesses provide verifiable hooks.
+- **Agent-Neutral & Governance-Neutral Evolution (`D-017`, `v0.4+` Direction):** Keep AGC decoupled from both specific agent harnesses and any single opinionated governance rule set while preserving its passive CLI + optional Studio GUI architecture (not started in `v0.3.1`).
 - Optional visual workflow editing and `Orca` / `T3 Code` ecosystem integrations.
