@@ -60,13 +60,11 @@ Starter reference: [`examples/library/catalog.json`](../examples/library/catalog
 
 Copy [`examples/integrations/antigravity-rule.md`](../examples/integrations/antigravity-rule.md) into a project's `.agents/rules/agc-entry.md` (or a dedicated rule file) and replace `<AGC_INTEGRATION_SKILL_PATH>` and `<CENTRAL_LIBRARY_PATH>` with your local paths.
 
-For minimal global Antigravity integration (name-only `agc-integration` trigger in `~/.gemini/config/GEMINI.md` without hardcoded paths), register **only** the single authoritative Shared Integration Skill as a symlink under Antigravity's native global skills directory (`~/.gemini/config/skills/`):
+For minimal global Antigravity integration in `agy 1.5.29`, note that **native skill name discovery** (seeing a skill name in `<skills>`) and **actual `read_file` loading** are distinct capabilities:
 
-```bash
-mkdir -p ~/.gemini/config/skills/agc-integration
-ln -sfn ~/.local/share/agc/current/skills/agc-integration/SKILL.md ~/.gemini/config/skills/agc-integration/SKILL.md
-```
-
+- While symlinks under `~/.gemini/config/skills/<name>/SKILL.md` are discovered by name (and readable in interactive TUI), headless `agy -p` enforces a read boundary across symlinks resolving outside `~/.gemini/config/` (and `agy 1.5.29` does not load `skills.json`).
+- **Recommended approach:** Point your global `GEMINI.md` directly to the single stable canonical path `~/.local/share/agc/current/skills/agc-integration/SKILL.md` (resolved cleanly in both interactive TUI and headless `agy -p` without copying files, creating hardlinks, or editing `settings.json`).
+- Because the `~/.local/bin/agc` wrapper injects `--library` and trusted `--source-root` defaults automatically, `GEMINI.md` needs no CLI paths, `--library`, `--source-root`, or duplicated CLI templates.
 - Keep all central domain skills (`content-strategy`, `copywriting`, etc.) in the central library rather than registering them as permanent native skills.
 - Keep global `~/.gemini/GEMINI.md` untouched during initial testing; for isolated project testing, Antigravity automatically discovers `.agents/rules/*.md` (`trigger: always_on`) without modifying existing global governance.
 
@@ -159,9 +157,10 @@ Because AGC v0.1 modifies no global daemon, database, or existing user skill dir
    rm -f .agents/rules/agc-entry.md
    rm -rf .agc/
    ```
-2. **Remove CLI wrapper or native skill symlink (if registered):**
+2. **Remove CLI wrapper (and revert `GEMINI.md` entry / clean up any legacy symlink if present):**
    ```bash
-   rm -f ~/.local/bin/agc ~/.gemini/config/skills/agc-integration/SKILL.md
+   rm -f ~/.local/bin/agc
+   rm -f ~/.gemini/config/skills/agc-integration/SKILL.md
    rmdir ~/.gemini/config/skills/agc-integration 2>/dev/null || true
    # Or if installed via pip:
    pip uninstall -y agent-governance-core
