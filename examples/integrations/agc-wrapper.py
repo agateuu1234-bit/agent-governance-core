@@ -18,7 +18,7 @@ from pathlib import Path
 import sys
 from typing import Any
 
-_SUBCOMMANDS = frozenset({"resolve", "load", "discover", "skill"})
+_SUBCOMMANDS = frozenset({"resolve", "load", "discover", "skill", "adapter"})
 
 
 class WrapperConfigError(RuntimeError):

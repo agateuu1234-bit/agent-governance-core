@@ -895,10 +895,24 @@
   }
 
   function agentStatusTone(st) {
-    if (st === "verified") return "ok";
-    if (st === "deployed") return "accent";
-    if (st === "not_configured") return "warn";
+    if (st === "currently_verified") return "ok";
+    if (st === "wiring_verified" || st === "historically_verified" || st === "configured") return "accent";
+    if (st === "detected" || st === "drifted") return "warn";
+    if (st === "incompatible_or_unknown") return "err";
     return "neutral";
+  }
+
+  function agentStatusLabel(st) {
+    if (st === "currently_verified") return "LIVE VERIFIED";
+    if (st === "wiring_verified") return "WIRING VERIFIED (STATIC)";
+    return String(st || "unknown").toUpperCase();
+  }
+
+  function verificationLevelLabel(ag) {
+    if (ag.status === "currently_verified") return "Live execution attested (advisory)";
+    if (ag.status === "wiring_verified") return "Static wiring only — no live run evidence";
+    if (ag.status === "historically_verified") return "Historical attestation (stale)";
+    return "Unverified";
   }
 
   function renderAgents() {
@@ -912,18 +926,28 @@
     const cards = el("div", { className: "grid-cards" }, (data.agents || []).map((ag) => el("div", { className: "card" }, [
       el("div", { className: "row-wrap", style: "justify-content:space-between;margin-bottom:8px;" }, [
         el("h2", { text: ag.name }),
-        pill(ag.status.toUpperCase(), agentStatusTone(ag.status)),
+        pill(agentStatusLabel(ag.status), agentStatusTone(ag.status)),
       ]),
       el("div", { className: "kv-grid" }, [
         el("div", { className: "kv-key", text: "Installed / Version" }), el("span", { text: ag.installed ? (ag.version || ag.binary_path) : "Not found on PATH" }),
         el("div", { className: "kv-key", text: ag.native_entry_label }), el("code", { text: ag.native_entry_path + " [" + ag.native_entry_state.kind + "]" }),
         el("div", { className: "kv-key", text: "AGC Entry Wired" }), pill(ag.agc_wired ? "Yes" : "No", ag.agc_wired ? "ok" : "warn"),
-        el("div", { className: "kv-key", text: "CLI Path" }), el("code", { text: ag.cli_path + (ag.cli_exists ? " (exists)" : " (missing)") }),
+        el("div", { className: "kv-key", text: "CLI Path" }), el("code", { text: ag.cli_path + (ag.cli_executable ? " (executable)" : (ag.cli_exists ? " (not executable)" : " (missing)")) }),
+        el("div", { className: "kv-key", text: "Verification Level" }), el("span", { text: verificationLevelLabel(ag) }),
+        el("div", { className: "kv-key", text: "Live Execution Evidence" }), el("code", { text: ag.evidence_ref || "None recorded" }),
         el("div", { className: "kv-key", text: "Integration Skill" }), el("code", { text: ag.integration_skill_path }),
         el("div", { className: "kv-key", text: "Central Library" }), el("code", { text: ag.central_library_path }),
       ]),
-      el("h3", { text: "Verified Capabilities", style: "margin-top:10px;" }),
+      el("h3", { text: "Reference / Historical Baseline Notes", style: "margin-top:10px;" }),
       el("ul", { className: "small" }, (ag.verified_capabilities || []).map((x) => el("li", { text: x }))),
+      ...(ag.drift_reasons && ag.drift_reasons.length ? [
+        el("h3", { text: "Drift / Attention Reasons" }),
+        el("ul", { className: "small" }, ag.drift_reasons.map((x) => el("li", { text: x }))),
+      ] : []),
+      ...(ag.conflicts && ag.conflicts.length ? [
+        el("h3", { text: "Native Conflicts" }),
+        el("ul", { className: "small" }, ag.conflicts.map((c) => el("li", { text: (c.code || "CONFLICT") + ": " + (c.detail || c.path || "") }))),
+      ] : []),
       el("h3", { text: "Unverified / Pending" }),
       el("ul", { className: "small muted" }, (ag.unverified_capabilities || []).map((x) => el("li", { text: x }))),
       el("h3", { text: "Normal Agent vs. Read-Only Reviewer" }),

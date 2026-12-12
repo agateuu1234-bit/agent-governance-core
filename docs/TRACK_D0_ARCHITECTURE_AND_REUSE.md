@@ -326,3 +326,40 @@ Analytics explicitly rejects weak proxies:
 3. **Decision 3 — AI Adapter Backend (`AI-min` / `E3`):** `AI-min` prioritizes user-authorized `codex exec` first and `omp` second (order adjustable based on verified capability, ToS, quota, and interface evidence). Never make Codex, OMP, or any vendor an irreplaceable Core dependency; never auto-purchase APIs or alter existing model/permission configs. Logical roles (`Main Agent`, `Governance Analyst`, `Workflow Extractor`, `Prompt Optimizer`, `Independent Reviewer`) may reuse the same backend, while AI analysis != Independent Review `PASS`. Not implemented in D1.
 4. **Decision 4 — Existing Hardening Issues:** Never reopen `V031-PREPR`, never bulk-merge or cherry-pick `3fc4ae0`, and never adopt `agc-release.py`. Route residual defects by functional ownership: `Agent Diagnostics -> D2 Adapter`; `Inspect-to-Install -> standalone limited Skills Manager fix`; `Bounded Preview -> GUI file preview`; `HTTP Origin/CSRF -> standalone limited security fix`; `Manifest/Version Consistency -> actual install/release approach`; `Shutdown/Backup Cleanup -> lifecycle module`. Only include a fix in an active WP if it directly affects that WP's correctness, security, or acceptance; keep unimplemented fixes marked unresolved and subject any reused candidate logic to fresh assessment, verification, and independent review.
 5. **Decision 5 — D0 Closure & `WP-D1-01` Authorization:** Authorized to finalize, review (`D0-REVIEW` same gate/budget), open, and merge the D0 pure-docs PR to `main` (via expected HEAD protection) without modifying live `v0.3-649cb90`, followed by separate authorization for `WP-D1-01` only (zero authorization for D2, D3, E1, E2, or E3).
+
+---
+
+## 10. Confirmed Product Requirements & Scope Boundaries (`2026-12-12` Sync — Requirements Only, Unimplemented)
+
+> [!NOTE]
+> This section records user-confirmed product requirements synchronized at `WP-D2-01` closure. Recording requirements here is **NOT** implementation authorization; each future capability still requires separate scoped WP authorization and verification.
+
+### 10.1 Governance Onboarding (Basic Access vs. Optional Intelligence Strictly Separated)
+First-time onboarding supports three user-selectable paths without mandating personal governance rules or splitting existing Markdown:
+1. **`Preserve` (Zero Extra AI):** Deterministically discover/scan supported agent entries, directories, standard Skill metadata, explicit references, and register them in `Catalog` (`v2`). Users may reference an existing whole Markdown file verbatim without splitting or extracting workflows, choose `skills_only`, or manually associate workflows. Only minimal entry pointers/configs are added without rewriting original prose.
+2. **`Minimal Adaptation` (Zero Extra AI):** Deterministically convert known entry formats, paths, references, and delimited managed blocks via built-in Config Adapters while validating overrides, size limits, permissions, and compatibility (with preview, confirmation, atomic backup, and restore). Arbitrary natural-language rewriting is prohibited; unmappable or ambiguous semantics are surfaced as `unknown`/incompatible for manual user association or optional AI analysis — never silently degraded.
+3. **`Governance Refactor` (Optional AI):** Runs **only** upon explicit user selection over user-authorized scope, emitting structured semantic findings, candidate Catalog/Profile drafts, split/merge proposals, and candidate Diffs backed by `file:line:sha256` citations while preserving unknowns.
+- Basic Onboarding (`Preserve` + `Minimal Adaptation` + manual GUI classification/binding + external workflow format/license/safety/compatibility checks) MUST be independently deliverable with **zero** extra AI APIs or JSON expertise required.
+
+### 10.2 Visual Profile Designer (Declarative Binding Only)
+- Shares the Catalog resource browser with Workflow Designer while mutating ONLY structured Profile files (e.g., `profile.json`), using stable resource identifiers (never duplicating Markdown/Skill prose and never invoking AI prompts per drag/drop).
+- Users can drag/select Workflows onto task classifications, domains, and `default` routes; UI clarifies that `routes[].workflows` is a matched resource set (multiple non-default routes may match; `default` applies only when none match) rather than an ordered execution engine.
+- Catalog registration (importing assets) and Profile binding (enabling routes) remain distinct steps; required rules/gates cannot be accidentally stripped without explicit warning, and conflicts/unknowns are surfaced clearly.
+
+### 10.3 Visual Workflow Designer (Graph Semantics & Single-Authority Invariant)
+- Models internal execution steps, conditional decisions, Skill references, sub-workflows, branches, bounded/explicit loops, return paths, and termination.
+- **Semantics Rule:** Directed edges and conditions define workflow semantics — canvas coordinates affect visual layout only (dropping onto an edge inserts along that edge). Profile references only the Workflow ID, not internal node order. No speculative universal Workflow DSL or runtime execution engine.
+- Zero-AI support covers manual graph assembly, supported structured import, deterministic template Markdown rendering, and structural checks (missing refs, invalid edges, unreachable branches, missing loop exit conditions). Loops are valid workflow structures (distinct from resource dependency cycles, which remain blocked).
+- **Single-Authority Invariant (No Competing Dual SSOT):**
+  - *Existing Markdown Workflows:* Original Markdown stays authoritative; the graph is a derived view (manual linking or optional AI extraction). Edits emit reviewable Markdown diffs/patches only, staying read-only or confirmation-gated whenever lossless round-tripping cannot be guaranteed.
+  - *GUI-Created Workflows:* May persist one minimal structured authoritative definition that deterministically generates Agent-readable Markdown/SKILL output registered in `Catalog`; derived Markdown is never edited independently as a second source of truth.
+
+### 10.4 Isolated Optional Intelligence (`Standard` vs. `Intelligence` Boundary)
+- `Standard` (deterministic Core, CLI, Config/Trace, Basic Onboarding, Manual Designers) and `Intelligence` (optional AI analysis) represent a capability boundary inside **one** product, never separate paid tiers or forced runtime dependencies.
+- Default OFF; uses user-authorized backends (`codex exec`, `omp`, local models, or explicit opt-in APIs within verified ToS/quota limits without automatic purchases). Single-document extraction prefers single-shot zero-tool calls; multi-file inspection uses real OS/Harness read-only isolation (never prompt-only boundaries) and disables if isolation cannot be verified.
+- AI outputs structured proposals/diffs ONLY with **zero** direct write access to AGC source, installed releases, Integration Skill, live governance, permissions, auth, or Reviewer isolation. After user confirmation of an exact diff, deterministic code validates path whitelists, schema, references, SHA-256 freshness, backups, and conflicts before writing.
+- Share one governance semantic extraction/analysis capability across Intelligent Onboarding, NL Workflow graph extraction, Conflict checking, and Prompt optimization rather than building four separate AI subsystems.
+
+### 10.5 Confirmed Product Boundary & Governance Invariants
+- **One** AGC package, **one** CLI (`agc`), **one** optional Studio GUI, **one** shared `agc-integration` Skill, **one** logical Central Library, **three** logical Adapters (`Config`, `Trace`, `AI`).
+- Preserve user MD, Skills, Workflows, and YAML in place; AGC manages governance without prescribing user rules. Runtime decisions/classifications/semantic branches belong to the Main Agent; security isolation belongs to native Harness/OS boundaries; AGC outputs are never authorization, Review PASS, or proof of live compliance without corroborating observed trace/tool evidence (`E/M/U/NA/AU`).

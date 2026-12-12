@@ -10,7 +10,15 @@ import stat
 import subprocess
 from typing import Any, Callable
 
-from agc_core.resolver import AgcBlockedError, load_catalog, load_governance_bundle, load_lockfile, resolve_safe_path
+from agc_core.config_adapter import (
+    check_entry_wiring,
+    default_verification_path,
+    evaluate_agent_status,
+    is_executable_file,
+    load_verifications_store,
+    verify_adapter,
+)
+from agc_core.resolver import AgcBlockedError, load_catalog, load_governance_bundle, load_lockfile, resolve_safe_path, sha256_file
 
 MAX_READ_BYTES = 256 * 1024
 MAX_HASH_BYTES = 2 * 1024 * 1024
@@ -160,16 +168,6 @@ def load_manifest_summary(manifest_path: Path | None) -> dict[str, Any] | None:
         return None
 
 
-def _entry_mentions_agc(path: Path) -> bool:
-    if not path.is_file():
-        return False
-    try:
-        text = path.read_text(encoding="utf-8", errors="ignore")
-        return ("agc-integration" in text) or ("agc_core" in text) or ("/.local/bin/agc" in text)
-    except OSError:
-        return False
-
-
 def _resolve_cli_and_skill(
     lib_dir: Path, home: Path, manifest: dict[str, Any] | None, which_fn: Callable[[str], str | None]
 ) -> tuple[Path, Path]:
@@ -191,109 +189,217 @@ def _resolve_cli_and_skill(
     return cli_path, skill_path
 
 
-def _agent_status(
-    installed: bool, entry_state: dict[str, Any], entry_has_agc: bool, empirical_verified: bool, wired_deps: bool
-) -> str:
-    if not installed and not entry_state.get("exists"):
-        return "unknown_or_unsupported"
-    if not entry_has_agc:
-        return "not_configured"
-    if installed and empirical_verified and wired_deps:
-        return "verified"
-    return "deployed"
+def _diag_payload_from_verify(
+    res: dict[str, Any],
+    *,
+    name: str,
+    native_entry_label: str,
+    central_library_path: Path,
+    verified_capabilities: list[str],
+    unverified_capabilities: list[str],
+    normal_vs_reviewer: dict[str, str],
+    permission_guidance: str,
+) -> dict[str, Any]:
+    return {
+        "id": res["agent"],
+        "name": name,
+        "installed": res["installed"],
+        "binary_path": res["binary_path"],
+        "version": res["version"],
+        "status": res["status"],
+        "entry_present": res["entry_present"],
+        "native_entry_label": native_entry_label,
+        "native_entry_path": res["target_path"],
+        "native_entry_state": res["target_state"],
+        "agc_wired": res["agc_wired"],
+        "cli_path": res["cli_path"],
+        "cli_exists": res["cli_exists"],
+        "cli_executable": res["cli_executable"],
+        "integration_skill_path": res["integration_skill_path"],
+        "integration_skill_exists": res["integration_skill_exists"],
+        "central_library_path": str(central_library_path),
+        "verification_level": res["verification_level"],
+        "live_execution_verified": res["live_execution_verified"],
+        "evidence_ref": res["evidence_ref"],
+        "drift_reasons": res["drift_reasons"],
+        "conflicts": res["conflicts"],
+        "verification_evidence": res["verification_evidence"],
+        "verified_capabilities": verified_capabilities,
+        "unverified_capabilities": unverified_capabilities,
+        "normal_vs_reviewer": normal_vs_reviewer,
+        "permission_guidance": permission_guidance,
+    }
 
 
 def _build_antigravity_diag(
     home: Path,
-    lib_dir: Path,
-    cli_path: Path,
-    skill_path: Path,
-    which_fn: Callable[[str], str | None],
-    version_fn: Callable[[str], str | None],
-) -> dict[str, Any]:
-    binary = which_fn("agy")
-    version = version_fn(binary) if binary else None
-    entry_path = home / ".gemini" / "config" / "GEMINI.md"
-    entry_state = inspect_path_state(entry_path)
-    entry_has_agc = _entry_mentions_agc(entry_path)
-    wired = cli_path.exists() and skill_path.exists()
-    status = _agent_status(bool(binary), entry_state, entry_has_agc, True, wired)
-    return {
-        "id": "antigravity",
-        "name": "Antigravity (agy)",
-        "installed": bool(binary),
-        "binary_path": binary,
-        "version": version,
-        "status": status,
-        "native_entry_label": "Global GEMINI.md",
-        "native_entry_path": str(entry_path),
-        "native_entry_state": entry_state,
-        "agc_wired": entry_has_agc,
-        "cli_path": str(cli_path),
-        "cli_exists": cli_path.exists(),
-        "integration_skill_path": str(skill_path),
-        "integration_skill_exists": skill_path.exists(),
-        "central_library_path": str(lib_dir),
-        "verified_capabilities": [
-            "Autonomous discovery & resolution via direct stable-current Shared Integration Skill and default CLI wrapper (PR #5 / PR #6 / Prj_Review PR #18)",
-            "On-demand mandatory vs. optional skill loading and non-development routing",
-            "Advisory snapshot save/load recovery via agc load --state",
-        ],
-        "unverified_capabilities": [
-            "Deterministic native Auto-Compact lifecycle hook (compaction recovery remains best-effort LLM-triggered)",
-        ],
-        "normal_vs_reviewer": {
-            "normal_agent": "Reads global GEMINI.md + agc-integration Skill; invokes agc discover/resolve/load autonomously.",
-            "reviewer": "Runs as delegated OMP/subagent read-only reviewer per review-routing; never escalates permissions for AGC.",
-        },
-        "permission_guidance": (
-            "Native Sandbox & ~/.gemini/antigravity-cli/settings.json remain untouched by AGC Studio. "
-            "If Antigravity Seatbelt blocks access to ~/.local/share/agc or library roots, run agc commands with user-approved sandbox settings or workspace access."
-        ),
-    }
-
-
-def _build_omp_diag(
-    home: Path,
+    env_map: dict[str, str],
     lib_dir: Path,
     cli_path: Path,
     skill_path: Path,
     manifest: dict[str, Any] | None,
     which_fn: Callable[[str], str | None],
     version_fn: Callable[[str], str | None],
+    is_executable_fn: Callable[[str], bool],
 ) -> dict[str, Any]:
-    binary = which_fn("omp")
-    version = version_fn(binary) if binary else None
+    res = verify_adapter(
+        "antigravity",
+        scope="global",
+        home_dir=home,
+        env=env_map,
+        lib_dir=lib_dir,
+        manifest=manifest,
+        cli_path=cli_path,
+        skill_path=skill_path,
+        which_fn=which_fn,
+        version_fn=version_fn,
+        is_executable_fn=is_executable_fn,
+    )
+    return _diag_payload_from_verify(
+        res,
+        name="Antigravity (agy)",
+        native_entry_label="Global GEMINI.md",
+        central_library_path=lib_dir,
+        verified_capabilities=[
+            "Autonomous discovery & resolution via Shared Integration Skill and default CLI wrapper",
+            "On-demand mandatory vs. optional skill loading and non-development routing",
+            "Advisory snapshot save/load recovery via agc load --state --harness agy",
+        ],
+        unverified_capabilities=[
+            "Deterministic native Auto-Compact lifecycle hook (compaction recovery remains best-effort LLM-triggered)",
+        ],
+        normal_vs_reviewer={
+            "normal_agent": "Reads global GEMINI.md + agc-integration Skill; invokes agc discover/resolve/load autonomously.",
+            "reviewer": "Runs as delegated non-author read-only reviewer per review-routing; never escalates permissions for AGC.",
+        },
+        permission_guidance=(
+            "Native Sandbox & ~/.gemini/antigravity-cli/settings.json remain untouched by AGC Studio. "
+            "If Antigravity Seatbelt blocks access to ~/.local/share/agc or library roots, run agc commands with user-approved sandbox settings or workspace access."
+        ),
+    )
+
+
+def _build_omp_diag(
+    home: Path,
+    env_map: dict[str, str],
+    lib_dir: Path,
+    cli_path: Path,
+    skill_path: Path,
+    manifest: dict[str, Any] | None,
+    which_fn: Callable[[str], str | None],
+    version_fn: Callable[[str], str | None],
+    is_executable_fn: Callable[[str], bool],
+) -> dict[str, Any]:
+    raw_bin = which_fn("omp")
+    binary_exec = bool(raw_bin and is_executable_fn(raw_bin))
+    installed = binary_exec
+    version = version_fn(raw_bin) if installed and raw_bin else None
     entry_path = home / ".omp" / "agent" / "AGENTS.md"
     entry_state = inspect_path_state(entry_path)
-    entry_has_agc = _entry_mentions_agc(entry_path)
-    wired = cli_path.exists() and skill_path.exists()
+    agc_wired, wiring_error = check_entry_wiring(entry_path, "omp")
+    cli_exists = cli_path.exists()
+    cli_executable = bool(cli_exists and is_executable_fn(str(cli_path)))
+    live_cli_resolved: str | None = None
+    live_cli_sha: str | None = None
+    if cli_executable:
+        try:
+            resolved_cli = cli_path.resolve()
+            live_cli_resolved = str(resolved_cli)
+            live_cli_sha = sha256_file(resolved_cli)
+        except OSError:
+            cli_executable = False
+            live_cli_resolved = None
+            live_cli_sha = None
+    skill_exists = skill_path.is_file() and not os.path.islink(skill_path)
+    wired_deps = cli_executable and skill_exists
+    live_skill_sha = sha256_file(skill_path) if skill_exists else None
+    agc_home_env = (env_map.get("AGC_HOME") or "").strip()
+    agc_home = Path(agc_home_env).expanduser() if agc_home_env else lib_dir.parent
+    current_link = agc_home / "current"
+    live_release_target: str | None = None
+    try:
+        if current_link.exists():
+            live_release_target = str(current_link.resolve())
+    except OSError:
+        live_release_target = None
+
     omp_manifest_verified = bool(
         manifest and isinstance(manifest.get("verified_agents"), list) and "omp" in manifest["verified_agents"]
     )
-    status = _agent_status(bool(binary), entry_state, entry_has_agc, omp_manifest_verified, wired)
+    ver_path = default_verification_path("global", None, lib_dir, home, env_map)
+    store = load_verifications_store(ver_path)
+    active_rec = store.get("records", {}).get("omp:global")
+    if not isinstance(active_rec, dict):
+        active_rec = None
+
+    status, drift_reasons = evaluate_agent_status(
+        installed=installed,
+        binary_present_not_executable=bool(raw_bin and not binary_exec),
+        binary_version=version,
+        entry_state=entry_state,
+        agc_wired=agc_wired,
+        wiring_error=wiring_error,
+        wired_deps_ok=wired_deps,
+        conflicts=[],
+        active_record=active_rec,
+        historical_verified=omp_manifest_verified,
+        live_cli_path=cli_path,
+        live_skill_sha256=live_skill_sha,
+        cli_exists=cli_exists,
+        cli_executable=cli_executable,
+        live_binary_path=raw_bin,
+        live_target_path=str(entry_path),
+        live_scope="global",
+        live_cli_sha256=live_cli_sha,
+        live_cli_resolved_path=live_cli_resolved,
+        live_skill_path=skill_path,
+        live_release_target=live_release_target,
+    )
+    out_level = (
+        "live_execution"
+        if status == "currently_verified"
+        else ("static_wiring" if status == "wiring_verified" else ("historical" if status == "historically_verified" else "none"))
+    )
+    out_evidence_ref = (
+        active_rec.get("evidence_ref")
+        if isinstance(active_rec, dict) and status == "currently_verified"
+        else None
+    )
     return {
         "id": "omp",
         "name": "OMP (oh-my-pi)",
-        "installed": bool(binary),
-        "binary_path": binary,
+        "installed": installed,
+        "binary_path": raw_bin,
         "version": version,
         "status": status,
+        "entry_present": bool(entry_state.get("exists")),
         "native_entry_label": "OMP Global AGENTS.md",
         "native_entry_path": str(entry_path),
         "native_entry_state": entry_state,
-        "agc_wired": entry_has_agc,
+        "agc_wired": agc_wired,
         "cli_path": str(cli_path),
-        "cli_exists": cli_path.exists(),
+        "cli_exists": cli_exists,
+        "cli_executable": cli_executable,
         "integration_skill_path": str(skill_path),
-        "integration_skill_exists": skill_path.exists(),
+        "integration_skill_exists": skill_exists,
         "central_library_path": str(lib_dir),
+        "verification_level": out_level,
+        "live_execution_verified": status == "currently_verified",
+        "evidence_ref": out_evidence_ref,
+        "drift_reasons": drift_reasons,
+        "conflicts": [],
+        "verification_evidence": {
+            "source": "agent-verifications.json" if active_rec else ("manifest" if omp_manifest_verified else None),
+            "record_key": "omp:global",
+            "recorded": active_rec,
+            "historical_manifest_flag": omp_manifest_verified,
+        },
         "verified_capabilities": [
             "Mode A/B/C role boundary & read-only Independent Reviewer isolation (E01-E08, EXP-MIN-02)",
             "Shared Central Library read-only access for compatible skills",
         ],
         "unverified_capabilities": [
-            "Long-running autonomous normal-agent session post-global AGENTS.md deployment",
+            "Long-running autonomous normal-agent session post-global AGENTS.md deployment (Track D3 scope)",
         ],
         "normal_vs_reviewer": {
             "normal_agent": "Reads ~/.omp/agent/AGENTS.md; runs agc via bash within inherited authorization.",
@@ -308,49 +414,49 @@ def _build_omp_diag(
 
 def _build_codex_diag(
     home: Path,
+    env_map: dict[str, str],
     lib_dir: Path,
     cli_path: Path,
     skill_path: Path,
+    manifest: dict[str, Any] | None,
     which_fn: Callable[[str], str | None],
     version_fn: Callable[[str], str | None],
+    is_executable_fn: Callable[[str], bool],
 ) -> dict[str, Any]:
-    binary = which_fn("codex")
-    version = version_fn(binary) if binary else None
-    entry_path = home / ".codex" / "AGENTS.md"
-    entry_state = inspect_path_state(entry_path)
-    entry_has_agc = _entry_mentions_agc(entry_path)
-    status = _agent_status(bool(binary), entry_state, entry_has_agc, False, cli_path.exists() and skill_path.exists())
-    return {
-        "id": "codex",
-        "name": "Codex CLI",
-        "installed": bool(binary),
-        "binary_path": binary,
-        "version": version,
-        "status": status,
-        "native_entry_label": "Codex AGENTS.md",
-        "native_entry_path": str(entry_path),
-        "native_entry_state": entry_state,
-        "agc_wired": entry_has_agc,
-        "cli_path": str(cli_path),
-        "cli_exists": cli_path.exists(),
-        "integration_skill_path": str(skill_path),
-        "integration_skill_exists": skill_path.exists(),
-        "central_library_path": str(lib_dir),
-        "verified_capabilities": [
+    res = verify_adapter(
+        "codex",
+        scope="global",
+        home_dir=home,
+        env=env_map,
+        lib_dir=lib_dir,
+        manifest=manifest,
+        cli_path=cli_path,
+        skill_path=skill_path,
+        which_fn=which_fn,
+        version_fn=version_fn,
+        is_executable_fn=is_executable_fn,
+    )
+    return _diag_payload_from_verify(
+        res,
+        name="Codex CLI",
+        native_entry_label="Codex AGENTS.md",
+        central_library_path=lib_dir,
+        verified_capabilities=[
             "Bounded read-only sandbox containment check (`codex -s read-only`, Phase 2 E01-E08)",
+            "Config adapter detect/locate/render/preview/deploy/verify/restore with AGENTS.override.md & CODEX_HOME guards",
         ],
-        "unverified_capabilities": [
-            "Full Track A/B dynamic AGC integration loop (not globally deployed)",
+        unverified_capabilities=[
+            "Global ~/.codex/AGENTS.md deployment (explicit opt-in required; project-scoped isolated handoff validated in D2)",
         ],
-        "normal_vs_reviewer": {
-            "normal_agent": "Reference integration pattern via ~/.codex/AGENTS.md (currently not deployed by default).",
-            "reviewer": "Uses native `-s read-only` containment; must not expand write or shell permissions for AGC.",
+        normal_vs_reviewer={
+            "normal_agent": "Reads project/CODEX_HOME AGENTS.md -> agc-integration Skill; runs agc discover/resolve/load --harness codex.",
+            "reviewer": "Uses native `-s read-only` containment; excluded from self-reviewing OpenAI/GPT-authored artifacts.",
         },
-        "permission_guidance": (
-            "AGC Studio never modifies ~/.codex/config.toml or ~/.codex/AGENTS.md. "
-            "Deploy only after explicit per-project or user verification."
+        permission_guidance=(
+            "AGC Studio never modifies ~/.codex/config.toml or ~/.codex/AGENTS.md without explicit confirmation. "
+            "Deploy only after previewing unified diff and inspecting any AGENTS.override.md conflicts."
         ),
-    }
+    )
 
 
 def collect_agent_diagnostics(
@@ -360,18 +466,22 @@ def collect_agent_diagnostics(
     home_dir: Path | None = None,
     which_fn: Callable[[str], str | None] | None = None,
     version_fn: Callable[[str], str | None] | None = None,
+    is_executable_fn: Callable[[str], bool] | None = None,
+    env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Collect read-only Agent Integration diagnostics for Antigravity, OMP, and Codex."""
+    """Collect read-only honest 7-state Agent Integration diagnostics for Antigravity, OMP, and Codex."""
     home = home_dir if home_dir is not None else Path.home()
+    env_map = dict(env) if env is not None else dict(os.environ)
     which = which_fn if which_fn is not None else _default_which
     get_ver = version_fn if version_fn is not None else _default_version
+    is_exec = is_executable_fn if is_executable_fn is not None else is_executable_file
     manifest = load_manifest_summary(manifest_path)
     cli_path, skill_path = _resolve_cli_and_skill(lib_dir, home, manifest, which)
 
     agents = [
-        _build_antigravity_diag(home, lib_dir, cli_path, skill_path, which, get_ver),
-        _build_omp_diag(home, lib_dir, cli_path, skill_path, manifest, which, get_ver),
-        _build_codex_diag(home, lib_dir, cli_path, skill_path, which, get_ver),
+        _build_antigravity_diag(home, env_map, lib_dir, cli_path, skill_path, manifest, which, get_ver, is_exec),
+        _build_omp_diag(home, env_map, lib_dir, cli_path, skill_path, manifest, which, get_ver, is_exec),
+        _build_codex_diag(home, env_map, lib_dir, cli_path, skill_path, manifest, which, get_ver, is_exec),
     ]
     return {
         "status": "OK",

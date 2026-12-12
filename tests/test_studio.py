@@ -130,7 +130,15 @@ class StudioAcceptanceTests(unittest.TestCase):
         fake_cli.write_text("#!/bin/sh\n", encoding="utf-8")
         fake_cli.chmod(0o755)
 
-        fake_bins = {"agy": "/usr/local/bin/agy", "omp": "/usr/local/bin/omp", "codex": "/usr/local/bin/codex"}
+        fake_bins_dir = self.tmp / "fake-bins"
+        fake_bins_dir.mkdir(parents=True)
+        fake_bins: dict[str, str] = {}
+        for cmd in ("agy", "omp", "codex"):
+            bp = fake_bins_dir / cmd
+            bp.write_text(f"#!/bin/sh\necho '{cmd} 1.0.0-test'\n", encoding="utf-8")
+            bp.chmod(0o755)
+            fake_bins[cmd] = str(bp)
+
         self.config = StudioConfig(
             library_dir=self.lib,
             source_specs=[f"ext={self.ext}"],
@@ -479,27 +487,123 @@ class StudioAcceptanceTests(unittest.TestCase):
         self.assertEqual(st_bad_doc, 404)
         self.assertEqual(bad_doc["reason"], "DOC_NOT_FOUND")
 
-        # Agents diagnostics distinguish verified / deployed / not_configured / unknown_or_unsupported.
+        # Agents diagnostics distinguish accurate 7-state statuses without hardcoded verified=True.
         st_ag, ag = self._api("GET", "/api/agents")
         self.assertEqual(st_ag, 200)
         self.assertFalse(ag["native_permissions_modified"])
         statuses = {a["id"]: a["status"] for a in ag["agents"]}
-        self.assertEqual(statuses["antigravity"], "verified")
-        self.assertEqual(statuses["omp"], "deployed")
-        self.assertEqual(statuses["codex"], "not_configured")
+        self.assertEqual(statuses["antigravity"], "configured")
+        self.assertEqual(statuses["omp"], "configured")
+        self.assertEqual(statuses["codex"], "detected")
 
-        # Verify unknown_or_unsupported state when binary and config are absent.
+        # Verify not_installed state when binary and config are absent.
         empty_home = self.tmp / "empty-home"
         empty_home.mkdir()
+        from agc_core.config_adapter import verify_adapter
         from agc_studio.diagnostics import collect_agent_diagnostics
 
-        diag_unknown = collect_agent_diagnostics(
+        diag_empty = collect_agent_diagnostics(
             self.lib,
             {"library": self.lib},
             home_dir=empty_home,
             which_fn=lambda _cmd: None,
         )
-        self.assertEqual({a["id"]: a["status"] for a in diag_unknown["agents"]}["codex"], "unknown_or_unsupported")
+        self.assertEqual({a["id"]: a["status"] for a in diag_empty["agents"]}["codex"], "not_installed")
+
+        # Verify historically_verified via manifest and currently_verified via agent-verifications.json.
+        (self.home / ".codex").mkdir(parents=True)
+        (self.home / ".codex" / "AGENTS.md").write_text("# Codex\nUse agc-integration\n", encoding="utf-8")
+        hist_manifest = self.tmp / "HIST_MANIFEST.json"
+        hist_manifest.write_text(
+            json.dumps({
+                "schema": "agc-install-manifest/v1",
+                "verified_agents": ["omp"],
+                "native_skill_registrations": {"antigravity": {"mode": "copy"}},
+            }),
+            encoding="utf-8",
+        )
+        # Default --record produces wiring_verified (static only); live_execution + evidence_ref produces currently_verified.
+        skill_path = REPO_ROOT / "skills" / "agc-integration" / "SKILL.md"
+        fake_cli = self.home / ".local" / "bin" / "agc"
+        v_static = verify_adapter(
+            "codex",
+            scope="global",
+            home_dir=self.home,
+            lib_dir=self.lib,
+            cli_path=fake_cli,
+            skill_path=skill_path,
+            which_fn=self.config.which_fn,
+            version_fn=self.config.version_fn,
+            record=True,
+            confirm=True,
+        )
+        self.assertEqual(v_static["status"], "wiring_verified")
+        self.assertFalse(v_static["live_execution_verified"])
+        diag_static = collect_agent_diagnostics(
+            self.lib,
+            {"library": self.lib},
+            manifest_path=hist_manifest,
+            home_dir=self.home,
+            which_fn=self.config.which_fn,
+            version_fn=self.config.version_fn,
+        )
+        codex_static = next(a for a in diag_static["agents"] if a["id"] == "codex")
+        self.assertEqual(codex_static["status"], "wiring_verified")
+        self.assertFalse(codex_static["live_execution_verified"])
+
+        verify_adapter(
+            "codex",
+            scope="global",
+            home_dir=self.home,
+            lib_dir=self.lib,
+            cli_path=fake_cli,
+            skill_path=skill_path,
+            which_fn=self.config.which_fn,
+            version_fn=self.config.version_fn,
+            record=True,
+            confirm=True,
+            verification_level="live_execution",
+            evidence_ref="docs/VERIFICATION_TRACK_D2.md",
+        )
+        diag_ver = collect_agent_diagnostics(
+            self.lib,
+            {"library": self.lib},
+            manifest_path=hist_manifest,
+            home_dir=self.home,
+            which_fn=self.config.which_fn,
+            version_fn=self.config.version_fn,
+        )
+        ver_statuses = {a["id"]: a["status"] for a in diag_ver["agents"]}
+        self.assertEqual(ver_statuses["antigravity"], "historically_verified")
+        self.assertEqual(ver_statuses["omp"], "historically_verified")
+        self.assertEqual(ver_statuses["codex"], "currently_verified")
+        codex_live = next(a for a in diag_ver["agents"] if a["id"] == "codex")
+        self.assertTrue(codex_live["live_execution_verified"])
+        self.assertEqual(codex_live["evidence_ref"], "docs/VERIFICATION_TRACK_D2.md")
+
+        # Verify drifted when Codex entry mutates after record, and incompatible_or_unknown when broken symlink.
+        (self.home / ".codex" / "AGENTS.md").write_text("# Codex\nUse agc-integration\nDrifted\n", encoding="utf-8")
+        diag_drift = collect_agent_diagnostics(
+            self.lib,
+            {"library": self.lib},
+            manifest_path=hist_manifest,
+            home_dir=self.home,
+            which_fn=self.config.which_fn,
+            version_fn=self.config.version_fn,
+        )
+        self.assertEqual({a["id"]: a["status"] for a in diag_drift["agents"]}["codex"], "drifted")
+
+        (self.home / ".codex" / "AGENTS.md").unlink()
+        (self.home / ".codex" / "AGENTS.md").symlink_to(self.tmp / "does-not-exist.md")
+        diag_bad = collect_agent_diagnostics(
+            self.lib,
+            {"library": self.lib},
+            manifest_path=hist_manifest,
+            home_dir=self.home,
+            which_fn=self.config.which_fn,
+            version_fn=self.config.version_fn,
+        )
+        self.assertEqual({a["id"]: a["status"] for a in diag_bad["agents"]}["codex"], "incompatible_or_unknown")
 
         # Criterion #11: agc_core has zero coupling to agc_studio.
         core_texts = "\n".join(p.read_text(encoding="utf-8") for p in (REPO_ROOT / "agc_core").glob("*.py"))

@@ -1,10 +1,10 @@
 # Project Status — Agent Governance Core (AGC)
 
 - **Last Updated:** 2026-12-12
-- **Current Phase:** `WP-D1-01 Closure Ready for Merge & Controlled v0.4 Deployment` (`WP-TC-01` merged via PR #4 @ `649cb90`; `WP-V031-01` closed on archived backup branch `origin/fix/agc-v031-hardening` as `BLOCKED_AT_EXTENDED_CAP_8_OF_8`; `Track D0` [`WP-D0-01`] squash-merged via PR #8 @ `8bbd216`; `WP-D1-01` closure commit `9e4d26cf` achieved `D1-PREPR L2 PASS 3/6`, `36/36` unit tests `OK`, PR #9 authorized for squash-merge and controlled local `v0.4` deployment)
+- **Current Phase:** `WP-D2-01 Closure Ready for Merge & Controlled v0.5 Deployment` (`WP-TC-01` merged via PR #4 @ `649cb90`; `WP-V031-01` closed on archived backup branch `origin/fix/agc-v031-hardening` as `BLOCKED_AT_EXTENDED_CAP_8_OF_8`; `Track D0` [`WP-D0-01`] squash-merged via PR #8 @ `8bbd216`; `WP-D1-01` squash-merged via PR #9 @ `36fad2e` and deployed locally as `v0.4-36fad2e`; `WP-D2-01` closure commit `ead06762` achieved `D2-PREPR L2 PASS 3/6`, `46/46` unit tests `OK`, PR #10 authorized for squash-merge and controlled local `v0.5` deployment)
 - **Repository:** `agateuu1234-bit/agent-governance-core` (Public, `Apache-2.0`)
-- **Active Branch:** `feat/wp-d1-governance-neutral-core` (branched from `main` @ `8bbd216`, reviewed closure code HEAD `9e4d26cf5c696f1e3c5771428ab6bd775e2f3c5a`); preserved unmerged backup branch on `origin`: `fix/agc-v031-hardening` (`7f648e09b7e78dd98449674b8c5fe468fe54e2f8` docs tip / `3fc4ae055e593e68fd39f5d0ee1d498a270f82b5` reviewed code HEAD)
-- **PR / Review State:** `WP-D1-01` PR #9 authorized for expected-HEAD squash merge & controlled `v0.4` deploy (`D1-PLAN` `L2 PASS 2/6` + `D1-PREPR` `L2 PASS 3/6`) | **`WP-03` (Preserved):** `8/8` (`BLOCKED_AT_EXTENDED_CAP_8_OF_8`, `CHANGES_REQUIRED`, zero Round 9) | **`EXP-MIN-01`:** `PASS` (`1/6`) | **`EXP-MIN-02`:** `PASS` (`1/6`) | **`V01-PLAN`:** `PASS` (`1/6`) | **`V01-PREPR`:** `PASS` (`1/6`, PR #1) | **`TB-PLAN`:** `PASS` (`2/6`) | **`TB-PREPR`:** `PASS` (`4/6`, PR #2) | **`Phase I Semantics` (`PR #3`):** `L2 PASS` (`1/6`) | **`Minimal Entry Wrapper` (`PR #5`):** `L2 PASS` (`2/6`) | **`Docs Fix` (`PR #6`):** `L2 PASS` (`1/6`) | **`TC-PLAN` (`L2`, `WP-TC-01`):** `PASS` (`2/6`) | **`TC-PREPR`:** `PASS` (`4/6`, PR #4 merged @ `649cb90`) | **`V031-PLAN` (`L2`):** `PASS` (`2/6`) | **`V031-PREPR` (`L3 Flagship`, `WP-V031-01`):** `8/8` (`BLOCKED_AT_EXTENDED_CAP_8_OF_8`, `CHANGES_REQUIRED`, closed without merge or deployment) | **`DOCS-V031-CLOSURE` (`PR #7`):** `L1 PASS` (`1/6`, docs only) | **`D0-REVIEW` (`L2`, `WP-D0-01`, PR #8):** `PASS` (`2/6`, R1 `1/6` + R2 `2/6`) | **`D1-PLAN` (`L2`, `WP-D1-01`):** `PASS` (`2/6`, R1 `REVISE` -> R2 `PASS`) | **`D1-PREPR` (`L2`, `WP-D1-01`):** `PASS` (`3/6`, R1 `CHANGES_REQUIRED` -> R2 `PASS` @ `319c90e8` -> R3 targeted closure `PASS` @ `9e4d26cf`)
+- **Active Branch:** `feat/wp-d2-config-adapter` (branched from `main` @ `36fad2ed586cea15d6ec27fee443b226a0d3f6c6`); preserved unmerged backup branch on `origin`: `fix/agc-v031-hardening` (`7f648e09b7e78dd98449674b8c5fe468fe54e2f8` docs tip / `3fc4ae055e593e68fd39f5d0ee1d498a270f82b5` reviewed code HEAD)
+- **PR / Review State:** `WP-D2-01` PR #10 authorized for expected-HEAD squash merge & controlled `v0.5` deploy (`D2-PLAN` `L2 PASS 3/6` + `D2-PREPR` `L2 PASS 3/6` @ `ead06762`) | **`WP-03` (Preserved):** `8/8` (`BLOCKED_AT_EXTENDED_CAP_8_OF_8`, `CHANGES_REQUIRED`, zero Round 9) | **`EXP-MIN-01`:** `PASS` (`1/6`) | **`EXP-MIN-02`:** `PASS` (`1/6`) | **`V01-PLAN`:** `PASS` (`1/6`) | **`V01-PREPR`:** `PASS` (`1/6`, PR #1) | **`TB-PLAN`:** `PASS` (`2/6`) | **`TB-PREPR`:** `PASS` (`4/6`, PR #2) | **`Phase I Semantics` (`PR #3`):** `L2 PASS` (`1/6`) | **`Minimal Entry Wrapper` (`PR #5`):** `L2 PASS` (`2/6`) | **`Docs Fix` (`PR #6`):** `L2 PASS` (`1/6`) | **`TC-PLAN` (`L2`, `WP-TC-01`):** `PASS` (`2/6`) | **`TC-PREPR`:** `PASS` (`4/6`, PR #4 merged @ `649cb90`) | **`V031-PLAN` (`L2`):** `PASS` (`2/6`) | **`V031-PREPR` (`L3 Flagship`, `WP-V031-01`):** `8/8` (`BLOCKED_AT_EXTENDED_CAP_8_OF_8`, `CHANGES_REQUIRED`, closed without merge or deployment) | **`DOCS-V031-CLOSURE` (`PR #7`):** `L1 PASS` (`1/6`, docs only) | **`D0-REVIEW` (`L2`, `WP-D0-01`, PR #8):** `PASS` (`2/6`, R1 `1/6` + R2 `2/6`) | **`D1-PLAN` (`L2`, `WP-D1-01`):** `PASS` (`2/6`) | **`D1-PREPR` (`L2`, `WP-D1-01`, PR #9):** `PASS` (`3/6`, merged @ `36fad2e`, deployed `v0.4-36fad2e`) | **`D2-PLAN` (`L2`, `WP-D2-01`):** `PASS` (`3/6`) | **`D2-PREPR` (`L2`, `WP-D2-01`):** `PASS` (`3/6`, R1 `0C/1M/6m/3s` -> R2 `PASS` `0C/0M/0m/2s` @ `432e3389` -> R3 targeted closure `PASS` `0C/0M/0m/5s` @ `ead06762`)
 
 ---
 
@@ -25,7 +25,8 @@
 | **WP-TC-01** | **Track C — AGC Studio GUI MVP** | `DONE (MERGED PR #4 @ 649cb90)` | `W2 — Standard`; `TC-PLAN` `PASS` (`2/6`); `TC-PREPR` `PASS` (`4/6`); squash-merged via PR #4 into `main` (`649cb90`) and deployed as live production `v0.3-649cb90`. |
 | **WP-V031-01** | **AGC v0.3.1 Hardening Closure** | `BLOCKED_AT_EXTENDED_CAP_8_OF_8 (CLOSED — NOT MERGED)` | `fix/agc-v031-hardening` (reviewed code HEAD `3fc4ae0`); `V031-PLAN` `PASS` (`2/6`); `V031-PREPR` reached `8/8` (`CHANGES_REQUIRED`: `1C/6M/4m`); `41/41` unit tests pass on `3fc4ae0` (not an independent PASS). Closed cleanly without merge/deployment; evidence & reuse inventory archived in `docs/WP_V031_01_CLOSURE_HANDOFF.md` and `.agc/archive/wp-v031-01/`. |
 | **WP-D0-01** | **Track D0 — Product, Architecture & Reuse Design** | `DONE (MERGED PR #8 @ 8bbd216)` | Pure-docs PR #8 squash-merged (`D0-REVIEW` `L2 PASS 2/6`); delivers `docs/TRACK_D0_ARCHITECTURE_AND_REUSE.md` + confirmed 5 user decisions & architecture clarification (`D-019`). |
-| **WP-D1-01** | **Track D1 — Minimal Governance-Neutral Core** | `CLOSING_FOR_MERGE_AND_V04_DEPLOY (D1-PREPR L2 PASS 3/6)` (`feat/wp-d1-governance-neutral-core` @ `9e4d26cf`) | `W2 — Standard`; `D1-PLAN` `L2 PASS` (`2/6`); `D1-PREPR` `L2 PASS` (`3/6`, R3 `0C/0M/0m/1s` on targeted closure fixes for `SKILL.md` neutrality, canonical/rebound `policy_docs.path`, and unhashable JSON type guards); implements `agc-catalog/v2` + optional `profile.json` (`agc-profile/v1`), strict `v1` compat, Studio/wrapper/`SKILL.md` alignment, and Profiles A–D acceptance (`36/36` unit tests `OK`). Authorized for PR #9 squash-merge and controlled local `v0.4` deployment, followed by `WP-D2-01` planning. Advisory snapshot: `.agc/tasks/wp-d1-governance-neutral-core.json` (gitignored, not authorization/PASS). |
+| **WP-D1-01** | **Track D1 — Minimal Governance-Neutral Core** | `MERGED_AND_DEPLOYED (PR #9 @ 36fad2e; v0.4-36fad2e)` | `W2 — Standard`; `D1-PLAN` `L2 PASS` (`2/6`); `D1-PREPR` `L2 PASS` (`3/6`); squash-merged via PR #9 (`36fad2e`) and deployed locally as `v0.4-36fad2e` while keeping `v0.3-649cb90` rollback snapshot, live `v1` catalog/lockfile, and all global agent entries untouched. |
+| **WP-D2-01** | **Track D2 — Minimal Universal Config Adapter** | `APPROVED_FOR_MERGE_AND_V05_DEPLOY (D2-PREPR L2 PASS 3/6)` (`feat/wp-d2-config-adapter`, reviewed code HEAD `ead06762`, PR #10) | `W2 — Standard`; `D2-PLAN` `L2 PASS` (`3/6`); `D2-PREPR` `L2 PASS` (`3/6`, R3 targeted closure `0C/0M/0m/5s` @ `ead06762`); implements `1.1` profile-neutral shell-safe rendering, `1.2` static `wiring_verified` vs. attested `currently_verified` + full CLI/binary/release bindings, `1.3` portability baseline/Kimi/author corrections, `46/46` unit tests `OK`, and Section A–E requirements persistence (`docs/TRACK_D0_ARCHITECTURE_AND_REUSE.md` §10). Live `v0.4-36fad2e`, live `v1` library, `Prj_Review`, and global entries remain untouched prior to squash-merge & controlled `v0.5` deployment. |
 
 ---
 
@@ -52,37 +53,35 @@
   - `Discover` wraps `agc_core.skills_manager.search_skills` on explicit GitHub/Git/local sources (not a global internet index); visual workflow/policy editing is deferred post-MVP.
   - Untested harnesses (`Claude Code`, `OpenCode`, `Kimi Code`) are not claimed as supported; `Codex` is documented strictly as a Phase-2-bounded reference integration.
   - Current-environment agent verification status in `v0.3-649cb90` still reflects Track C MVP diagnostics; `T5` verified `agc load --state` recovery while leaving a post-recovery `workflow-routing/SKILL.md` read gap.
-- **Current Action / Handoff (`WP-V031-01` STOPPED):**
-  - **`WP-V031-01` is formally closed.** Installed live production and `pinned_commit` remain locked on `v0.3-649cb90` (`649cb90ddd9debd8b3830a4da665efc4073e10dd`), distinct from subsequent pure-docs state sync commits on `main`, with all protected governance/central-library baselines untouched.
-  - Candidate branch `fix/agc-v031-hardening` (`7f648e0` docs tip / `3fc4ae0` reviewed code commit) is backed up on `origin` without a PR or merge; all 8 `V031-PREPR` reports are preserved locally in `.agc/archive/wp-v031-01/` and documented in `docs/WP_V031_01_CLOSURE_HANDOFF.md`.
-  - **Current Stage (`WP-D1-01` MERGE & CONTROLLED DEPLOYMENT, THEN `WP-D2-01`):** Verified (`36/36` unit tests `OK` outside sandbox; `0` new deps), `D1-PREPR` `L2 PASS` (`3/6` @ `9e4d26cf`), authorized for PR #9 expected-HEAD squash merge and controlled local `v0.4` deployment (preserving `v0.3-649cb90`, live `v1` catalog/lockfile, and all global entries untouched). `WP-D2-01` (Minimal Universal Config Adapter: Antigravity <-> Codex) is authorized to plan and implement sequentially after D1 merge + 6 deployment acceptance checks pass.
+- **Current Stage & Authoritative Four-Way State Boundary (`WP-D2-01` Closing):**
+  - **Implemented & Authorized for `v0.5` Deployment (Post R3 PASS + PR #10 Merge):** Core `v0.1`–`v0.4` (`catalog/v1` + `v2` + `profile/v1`, Skills Manager, AGC Studio MVP) plus `D2` Config Adapter (`detect/locate/render/preview/deploy/verify/restore`), `resolve`/`load --harness` re-verification, cumulative-author `filter_independent_reviewers` helper, profile-neutral command rendering, and honest multi-state diagnostics separating `wiring_verified` (static) from `currently_verified` (attested `live_execution` + `evidence_ref`).
+  - **Implemented / Verified in Isolation Only (Not Production-Proven):** Isolated project-level `Antigravity -> Codex -> Antigravity` handoff (`docs/VERIFICATION_TRACK_D2.md`); symlinked `GEMINI.md` mutating deploy remains intentionally blocked (`SYMLINK_TARGET`); live multi-model independent `review-routing` with Codex as primary author has not been run end-to-end yet; Windows locking & 256k auto-compaction remain unverified.
+  - **Personal Governance Migration (Pending User Authorization):** `docs/PERSONAL_GOVERNANCE_PORTABILITY_D2.md` external diffs (shared `COMMON_RULES` + thin harness overlay + Codex global pointer + `review-models.yaml` cumulative-author note) remain **Pending User Authorization — NOT Applied**; external `Prj_Review`, `~/.gemini/config/GEMINI.md`, `~/.omp/agent/AGENTS.md`, and empty `~/.codex/AGENTS.md` remain untouched.
+  - **Confirmed Product Requirements (Not Authorized for Implementation):** `docs/TRACK_D0_ARCHITECTURE_AND_REUSE.md` §10 (`A. Governance Onboarding` 3 modes, `B. Visual Profile Designer`, `C. Visual Workflow Designer`, `D. Isolated Optional Intelligence`, `E. Unified Product Boundary`), `D3`, `E2-MVP`, `E1 / AI-min`, and `E3` are persisted requirements only (`0` implementation authorized).
+  - **Accurate Next-Session Starting Point:** After PR #10 merge & `v0.5` deploy, the next proposed step is an isolated **personal governance cross-agent pilot (`D2-P`, unstarted, awaiting authorization)** to validate shared rules + real independent Review execution before any production migration.
 
 ---
 
-## 4. Active Review Record (`WP-D1-01` / `D1-PLAN` & `D1-PREPR`)
+## 4. Active Review Record (`WP-D2-01` / `D2-PLAN` & `D2-PREPR`)
 
 ```text
-Review: WP-D1-01 Implementation Plan Review (D1-PLAN) — Round 1 & Round 2 over docs/TRACK_D1_IMPLEMENTATION_PLAN.md
+Review: WP-D2-01 Implementation Plan Review (D2-PLAN) — docs/TRACK_D2_IMPLEMENTATION_PLAN.md
 Tier: L2 — Deep
-Reviewer requested: omp / opencode-go / glm-5.3 / high (read-only: --no-tools --tools read,grep,glob)
-Runtime observed: R1 & R2 both omp/19.1.1, provider=opencode-go, model=glm-5.3, stopReason=stop, tools=[glob, grep, read], errors=none
-Reason: Governance-neutral schema boundary, v1 compatibility, fail-closed security, Studio/wrapper/skills_manager alignment
-Outcome: R1 REVISE (1C/4M/5m/3s) -> R2 PASS (0C/0M/2m/3s; remaining 2m/3s folded before implementation)
-Rounds: 2 / 3 / 6
-Failed invocations: 0
-Fallback / escalation: none
-Budget extensions: none
+Outcome: PASS
+Rounds: 3 / 3 / 6
 Unresolved blockers: none
 
-Review: WP-D1-01 Pre-PR Code & Security Review (D1-PREPR) — Round 1 (diff over main @ 8bbd216), Round 2 (319c90e8ff83d10bbfa1de056e2576b84a6f903b), & Round 3 Targeted Closure (9e4d26cf5c696f1e3c5771428ab6bd775e2f3c5a)
+Review: WP-D2-01 Pre-PR Code & Security Review (D2-PREPR) — Round 1, Round 2 (432e3389e8b45542a2ee781ec70a2f590895560f), & Round 3 Targeted Closure (ead06762eb75230522ed6143b460a9111eb365d2)
 Tier: L2 — Deep
-Reviewer requested: omp / opencode-go / glm-5.3 / high (read-only: --no-tools --tools read,grep,glob)
-Runtime observed: R1, R2, & R3 all omp/19.1.1, provider=opencode-go, model=glm-5.3, stopReason=stop, tools=[glob, grep, read], errors=none
-Reason: Catalog/profile SSOT boundary, fail-closed security, v1 backward compat, Studio/wrapper/skills_manager changes, Profiles A–D tests, plus R3 targeted closure (SKILL.md neutrality, policy_docs canonical path/rebind, unhashable JSON type guards)
-Outcome: R1 CHANGES_REQUIRED (0C/1M/3m/3s) -> R2 PASS (0C/0M/2m/1s) -> R3 PASS (0C/0M/0m/1s)
+Reviewer requested: omp / opencode-go / glm-5.3 / high (read-only: --no-context-files --no-rules --no-skills --no-tools --tools read,grep,glob)
+Runtime observed: R1, R2, & R3 all opencode-go/glm-5.3 (omp --tools read,grep,glob --offline)
+Reason: Minimal Config Adapter (detect/locate/render/preview/deploy/verify/restore), harness compatibility re-verification on resolve/load, honest 8-state Agent Diagnostics (wiring_verified vs currently_verified), cumulative-author Reviewer family filter, profile-neutral shell-safe rendering, Section A–E requirements sync, and 46/46 regression tests
+Outcome: R1 CHANGES_REQUIRED (0C/1M/6m/3s) -> R2 PASS (0C/0M/0m/2s @ 432e3389) -> R3 PASS (0C/0M/0m/5s @ ead06762; advisory-only s1 7->8 state labels, s2 VERIFICATION_TRACK_D2 45->46 count, s3/s4 schema render-hint fallback, s5 deploy mkdir/restore orig_file OSError)
 Rounds: 3 / 3 / 6
 Failed invocations: 0
 Fallback / escalation: none
 Budget extensions: none
-Unresolved blockers: none (R2 non-blocking observations documented in docs/TRACK_D1_IMPLEMENTATION_PLAN.md §3.1/§3.3)
+Unresolved blockers: none (all R1 M1, m1–m6, s2 resolved cleanly; pre-existing Bounded Preview s3 left out of scope)
 ```
+
+*(Historical `WP-D1-01` records preserved: `D1-PLAN` `L2 PASS 2/6`, `D1-PREPR` `L2 PASS 3/6`, PR #9 merged @ `36fad2e`, deployed `v0.4-36fad2e`.)*
