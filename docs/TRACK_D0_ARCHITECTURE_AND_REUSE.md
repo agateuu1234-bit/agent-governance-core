@@ -2,15 +2,16 @@
 
 - **Date:** 2026-12-12
 - **Work Package:** `WP-D0-01` (`W3 / Research & Architecture Design`, Docs-Only)
-- **Status:** `COMPLETED_AWAITING_USER_APPROVAL` (Authorized for D0 research & design only; zero runtime code changed; zero D1/Track E implementation authorized)
-- **Authoritative Input:** `AGC_TRACK_D0_START_PROMPT_FINAL.md` and `AGC_NEXT_PHASE_HANDOFF_FINAL.md` (2026-12-12)
+- **Status:** `ACCEPTED_CLOSED (D0-REVIEW L2 PASS; AUTHORED -> USER DECISIONS RECORDED 2026-12-12)` (Docs-only closure; zero runtime code changed; `WP-D1-01` authorized separately on its own branch after D0 PR merge)
+- **Authoritative Input:** `AGC_TRACK_D0_START_PROMPT_FINAL.md`, `AGC_NEXT_PHASE_HANDOFF_FINAL.md`, and `Track D0 Final Decision & WP-D1-01 Authorization` (local user-supplied handoff/decision artifacts, intentionally uncommitted per `D-002`)
 - **Evidence Tiers Used:** `E1` (public docs/metadata), `E2` (source/spec inspection), `E3` (local CLI/schema inspection), `E4` (historical empirical runs)
 
 ---
 
 ## 1. Executive Summary & Product Positioning
 
-> **Bring your own governance. Use any supported agent.**  
+> **Bring your own governance. Use any supported agent.**
+>
 > **AGC manages governance; it does not prescribe governance.**
 
 AGC is an **Agent-neutral, Governance-neutral, Model/vendor-neutral, Local-first, AI-optional, UI-independent** governance management, adaptation, observation, and optimization tool.
@@ -20,6 +21,10 @@ AGC is an **Agent-neutral, Governance-neutral, Model/vendor-neutral, Local-first
 3. **Model/vendor-neutral:** Harness, Model, Provider/Quota Pool, and Execution Role are managed as distinct concepts.
 4. **Local-first / UI-independent:** CLI and native governance continue operating with Studio closed; raw logs and governance files stay local by default.
 5. **AI-optional:** Asset management, deterministic validation, config rendering, and opportunity-based analytics require zero LLM calls. Semantic extraction, conflict hypotheses, and prompt-tuning advice invoke user-authorized AI on demand only.
+
+### Architecture & Dependency Clarification (Confirmed 2026-12-12)
+
+Zero third-party runtime dependencies is a **priority optimization goal for AGC Core**, **not** an absolute constraint across the entire product. A mature open-source tool MUST NOT be dismissed solely because it uses Node, a Python package, or another reasonable runtime. Build-vs.-reuse decisions are evaluated across: (1) actual code volume of custom vs. reused paths, (2) runtime & install cost, (3) maintenance cost, (4) license & privacy, (5) compatibility, (6) security boundary, (7) existing user environment, and (8) replaceability. Core stays lightweight, while GUI and Config/Trace/AI Adapters may adopt reasonable optional dependencies whenever reusing mature components is simpler and more reliable than reimplementing non-trivial logic (without introducing components prematurely before a work package requires them).
 
 ### Explicit Non-Goals
 
@@ -49,7 +54,7 @@ AGC will **not** build:
 
 | Component | Reusable Capabilities | Known `v0.3` Limitations (Unresolved) |
 |---|---|---|
-| `agc_core/resolver.py` | Deterministic stdlib frontmatter subset parser, `resolve_safe_path` traversal/symlink containment, `compute_package_hash` (`vercel-labs/skills` v2), transitive dependency expansion (`_expand_skill_deps`), cycle detection, `load_state` canonical path rebinding + catalog drift detection. | Policy hardcoded (Section 2.3); unbounded `_read_text_safe` on arbitrary files; rejects empty `workflows` list. |
+| `agc_core/resolver.py` | Deterministic stdlib frontmatter subset parser, `resolve_safe_path` traversal/symlink containment, `compute_package_hash` (`vercel-labs/skills` v2), transitive dependency expansion (`_expand_skill_deps`), cycle detection, `load_state` canonical path rebinding + catalog drift detection. | Policy hardcoded (Section 2.3); unbounded `_read_text_safe` on arbitrary files; blocks MD/skills-only profiles downstream in `_match_workflows` (`:604/:612`) and `_parse_saved_state` (`:787`), not in `load_catalog` (`:451`). |
 | `agc_core/skills_manager.py` | Central single-copy skill lifecycle (`list`, `search`, `inspect`, `install`, `adopt`, `update`, `rollback`, `uninstall`, `verify`), `skills-lock.json` (`agc-skills-lock/v1`), tri-state ownership (`managed`, `unmanaged_library`, `external`), fail-closed license & static security gates, `fcntl.flock` locking, `.agc-staging/` atomic promote, 10-rev `.agc-backups/` rollback + quarantine. | macOS/Linux `flock` only; `DISALLOWED_GOVERNANCE_KINDS` coupled to current workflow kinds; interrupted backup copy edge cases outside `.agc-staging/`. |
 | `agc_studio/` | Loopback `ThreadingHTTPServer`, Host/Origin/cookie+CSRF/CSP boundaries, static vanilla JS 7-view SPA, `build_workflow_graph` SVG dependency viewer, read-only diagnostics/history collectors, in-flight mutation shutdown drain. | Discover Inspect->Install lacks digest pinning; `_read_text_snippet` (`diagnostics.py:82-88`) reads full bytes before slicing; `antigravity` hardcoded `empirical_verified=True` (`diagnostics.py:220`); cookie POST accepts missing `Origin` (`server.py:325-330`); `/api/overview` missing-manifest edge case. |
 | `skills/agc-integration/SKILL.md` & `examples/integrations/agc-wrapper.py` | Passive `discover`/`resolve`/`load` flow, `INSTALL_MANIFEST.json` default-root wrapper (`python3 -P`), direct `current` canonical path pattern avoiding `agy 1.5.29` symlink boundary. | Integration skill hardcodes `work_class` taxonomy and mandatory workflow reads; `T5` proved `agc load` exit `0` does not guarantee subsequent `workflow-routing/SKILL.md` read; 256k compaction recovery remains best-effort LLM-followed. |
@@ -114,7 +119,7 @@ Read-only inspection of installed CLIs and existing session stores confirmed:
 | **OMP (`omp/19.1.1`)** | `~/.omp/agent/AGENTS.md` or repo `AGENTS.md`; `--no-context-files --no-rules --no-skills --no-tools --tools read,grep,glob` verified for read-only reviewers. | `~/.omp/agent/sessions/**/*.jsonl`: `session`, `message`, `model_change` (`model`, `resolvedModelIsFallback`), `thinking_level_change`, `custom`, `title`; plus `transcripts.db`. | `omp` headless flags (`--no-*`, `--offline`, JSON stream verified in `WP-02`). | Native JSON/JSONL event stream. |
 | **Claude Code (`claude 2.1.332`)** | `~/.claude/CLAUDE.md` or repo `CLAUDE.md`. *(Untested end-to-end in AGC.)* | `~/.claude/projects/**/*.jsonl`: `user`, `assistant` (`cwd`, `gitBranch`, `message`, `sessionId`, `perTurnEffort`, `error`), `system`, `attachment`, `cost-state`, `file-history-snapshot`, `permission-mode`. | `claude -p --print` (`--allowed-tools`, `--agents`, `--append-system-prompt` observed in `--help`). | Native OTLP via `CLAUDE_CODE_ENABLE_TELEMETRY=1` (`E1`). |
 
-**Design Decision:** Keep AGC's runtime **Python `>= 3.11` stdlib-only** (`0` Node/npm or collector daemon dependencies). Write thin, defensive stdlib adapters against these verified local formats, tolerating unknown keys and schema drift cleanly (`schema_version` / best-effort field extraction).
+**Design Decision:** Keep **AGC Core** (`agc_core`) lightweight and **Python `>= 3.11` stdlib-only** by default, while allowing Config, Trace, and AI Adapters to adopt reasonable optional dependencies when reusing a mature component (`rulesync`, `letta-ai/trajectory`, etc.) proves simpler and more reliable than maintaining custom adapters. For `E2-MVP`, starting with thin, defensive stdlib parsers for Antigravity and Codex local logs avoids premature external dependencies and tolerates unknown keys and schema drift cleanly (`schema_version` / best-effort field extraction).
 
 ---
 
@@ -312,12 +317,12 @@ Analytics explicitly rejects weak proxies:
 | **Prompt Injection via Untrusted MD/Logs** | AI Adapter tricked into unauthorized actions or false diagnostics | Zero-tool single-shot mode for extraction; strict read-only sandbox for multi-file analysis; AI output never authoritative. |
 | **`v0.3` Unfixed Bugs Carry-Over** (Discover Inspect->Install TOCTOU, unbounded preview read, missing-Origin cookie POST, false `verified`) | Security/reliability gaps in Studio & Diagnostics | Keep `v0.3` limits explicitly documented; fold clean fixes for non-release-manager items into D1/D2/Studio updates with fresh tests and review. |
 | **Unverified Harnesses** (`Claude Code` end-to-end AGC loop, Windows `flock` locking, 256k auto-compaction determinism) | False support claims | Label `Claude Code` as `unverified` until D3 real-task test passes; document macOS/Linux locking & best-effort compaction explicitly. |
+| **External `E1`/`E3` OSS & CLI Metadata Staleness** (OSS versions/licenses/CLI flags cited at `E1`/`E3`) | Upstream changes invalidate reuse assumptions | Re-verify actual versions, licenses, ToS, and interfaces at each subsequent WP (`D1`/`D2`/`E2-MVP`/etc.) kickoff before any adoption. |
 
-### 9.4 Open Decisions Requiring User Confirmation
+### 9.4 Confirmed User Decisions (`2026-12-12`)
 
-Before authorizing `D1` or `Track E`, user confirmation is requested on:
-1. **Profile & Catalog Format (`D1`):** Extend `catalog.json` backward-compatibly (`agc-catalog/v2` + optional `profile.json`) vs. introducing a separate top-level profile manifest alongside `catalog.json`? *(Recommended: `agc-catalog/v2` + optional `profile.json` so existing `v0.3` libraries work unmodified.)*
-2. **Track E Ordering:** Execute zero-AI `E2-MVP` (offline trace analytics & `T5` detector) *before* `E1` (`AI-min` + Workflow Studio), or prioritize `E1` first? *(Recommended: `E2-MVP` first to deliver immediate zero-AI value and close `T5`.)*
-3. **Default `AI Adapter` Backend (`E1`/`E3`):** Which user-authorized backend should be verified first (`codex exec`, `omp`, `claude -p`, local HTTP model, or user API key), given subscription/ToS boundaries?
-4. **Selective `v0.3` Hardening Carry-Over:** Fold the non-release-manager hardening fixes (bounded preview, digest-pinned install, evidence-bound `verified`, Origin CSRF, staged backup cleanup — freshly written & reviewed, excluding `agc-release.py`) into `D1/D2`, or track them as a separate small hardening WP before `D2`?
-5. **D0 Closure & Next Authorization:** Confirm whether to push `docs/track-d0-architecture-research` / open a docs PR for `WP-D0-01`, and explicitly authorize `WP-D1-01` (or specify adjustments).
+1. **Decision 1 — Governance Profile & Catalog (`D1`):** Adopt backward-compatible `agc-catalog/v2` (resources, sources, locations, dependencies, integrity) + optional `profile.json` (user-defined governance policy, classification, routing, optional review). No duplicate governance semantics across both files; Profile never copies full user Markdown/Skill bodies and preserves SSOT references; `v1` retains original strict behavior and error semantics; missing/corrupt required config for the Personal Profile never silently degrades to zero-governance; new users can explicitly choose MD + Skills only (`0` workflows, `0` review); live `v1` central library is never auto-migrated or modified; do not invent a speculative generic policy language.
+2. **Decision 2 — Track E Ordering:** Confirmed suggested dependency sequence `D1 → D2 → E2-MVP → D3 → E1 / AI-min → E3` (advisory sequence, not blanket implementation authorization). `E2-MVP` prioritizes existing Antigravity logs + the `T5` governance-miss case first, followed by Codex cross-harness verification (not required to build all 4 log parsers in v1). Preserve `Declared`/`Resolved`/`Observed` and `E/M/U/NA/AU` rules.
+3. **Decision 3 — AI Adapter Backend (`AI-min` / `E3`):** `AI-min` prioritizes user-authorized `codex exec` first and `omp` second (order adjustable based on verified capability, ToS, quota, and interface evidence). Never make Codex, OMP, or any vendor an irreplaceable Core dependency; never auto-purchase APIs or alter existing model/permission configs. Logical roles (`Main Agent`, `Governance Analyst`, `Workflow Extractor`, `Prompt Optimizer`, `Independent Reviewer`) may reuse the same backend, while AI analysis != Independent Review `PASS`. Not implemented in D1.
+4. **Decision 4 — Existing Hardening Issues:** Never reopen `V031-PREPR`, never bulk-merge or cherry-pick `3fc4ae0`, and never adopt `agc-release.py`. Route residual defects by functional ownership: `Agent Diagnostics -> D2 Adapter`; `Inspect-to-Install -> standalone limited Skills Manager fix`; `Bounded Preview -> GUI file preview`; `HTTP Origin/CSRF -> standalone limited security fix`; `Manifest/Version Consistency -> actual install/release approach`; `Shutdown/Backup Cleanup -> lifecycle module`. Only include a fix in an active WP if it directly affects that WP's correctness, security, or acceptance; keep unimplemented fixes marked unresolved and subject any reused candidate logic to fresh assessment, verification, and independent review.
+5. **Decision 5 — D0 Closure & `WP-D1-01` Authorization:** Authorized to finalize, review (`D0-REVIEW` same gate/budget), open, and merge the D0 pure-docs PR to `main` (via expected HEAD protection) without modifying live `v0.3-649cb90`, followed by separate authorization for `WP-D1-01` only (zero authorization for D2, D3, E1, E2, or E3).
