@@ -7,7 +7,7 @@ description: Shared AGC integration skill for passive governance resolution, ope
 
 # AGC Integration Skill (v0.1.0)
 
-Use this skill when your workspace governance entry directs you to resolve, discover, persist, or recover task governance via the local AGC CLI (`python3 -m agc_core` or `agc`).
+Use this skill when your workspace governance entry directs you to resolve, discover, persist, or recover task governance via the local AGC CLI (`agc` default-configured wrapper, or `python3 -m agc_core` with explicit `--library`).
 
 ## 1. When to Call `resolve` vs. Skip
 
@@ -38,9 +38,10 @@ When a task may benefit from domain-specific professional skills beyond workflow
 1. Run `discover` with optional `--domain <domain>`, `--harness <harness>`, or `--query <keyword>` to inspect compact skill metadata (`name`, `description`, `domains`, `tags`, `requires`, `harness_compatibility`) without loading full skill bodies.
 2. Semantically pick relevant skill names and pass them as `"selected_skills": [...]` to `resolve` so dependencies and harness compatibility are deterministically validated.
 
-Command template (using the `--library` and any `--source-root` flags from your workspace entry):
+Command templates (standard local installs resolve the central library and trusted source roots automatically via `agc`; pass explicit `--library <CENTRAL_LIB_PATH> [SOURCE_ROOT_FLAGS]` when targeting a custom/isolated library or running without the wrapper):
 ```bash
-<AGC_CLI> --library <CENTRAL_LIB_PATH> [SOURCE_ROOT_FLAGS] resolve --task-json '<JSON>'
+agc discover [--domain <domain>] [--harness <harness>] [--query <keyword>]
+agc resolve --task-json '<JSON>' [--save .agc/tasks/<task_id>.json]
 ```
 
 ## 3. Proportionate Automatic Persistence
@@ -54,8 +55,8 @@ Decide `--save` automatically based on task needs (do not ask the user to pass `
 
 When resuming pending work or recovering after session switch, context compaction (e.g., native summary markers such as `CONTEXT_SUMMARY`), context loss, or uncertain continuity (recovery takes precedence over routine continuation; native compaction detection is best-effort and not guaranteed deterministic across harnesses):
 1. Use the known task snapshot path if available; otherwise locate it via project records (e.g., `PROJECT_STATUS.md`) or `.agc/tasks/`. Prefer `load` when a valid snapshot exists rather than needlessly re-running `resolve`; if no valid snapshot exists, re-resolve per applicable governance without expanding authorization or resetting Review Budget.
-2. Run:
-   `<AGC_CLI> --library <CENTRAL_LIB_PATH> [SOURCE_ROOT_FLAGS] load --state <state_path> --task-id <task_id>`
+2. Run (`--state` and `--task-id` syntax unchanged; omit `--library` on standard wrapper installs or pass explicit flags for custom libraries):
+   `agc load --state <state_path> --task-id <task_id>`
 3. Handle the exit status:
    - Exit `3` (`DRIFTED`) or exit `1` (`BLOCKED`): **STOP** relying on the stale or invalid snapshot. Report the drifted/missing items (`missing_workflows`, `missing_required_skills`, `path_drifted`, `drifted`) or re-resolve via `resolve` (updating `.agc/tasks/<task_id>.json` if authorized) before proceeding.
    - Exit `0` (`LOADED`, `integrity_ok: true`, `governance_current: true`): read the canonical `path` of `state.workflows`, `state.required_skills`, and `state.selected_skills` (avoiding needless re-reads while resources remain valid, undrifted, and continuously in context), load any optional candidate skills only on demand per `workflow-routing` and active stage (never mechanically loading all candidates), and restore authoritative Project State, authorizations, constraints, budgets, and Review records per `workflow-routing` Section 6 before continuing affected substantive work.
