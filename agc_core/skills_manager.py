@@ -22,6 +22,7 @@ from .resolver import (
     compute_package_hash,
     discover_skills,
     load_catalog,
+    load_governance_bundle,
     load_lockfile,
     parse_frontmatter,
     resolve_safe_path,
@@ -31,8 +32,11 @@ from .resolver import (
 DISALLOWED_GOVERNANCE_KINDS = frozenset({
     "domain-workflow",
     "default-workflow",
+    "workflow",
     "integration-skill",
     "governance-policy",
+    "governance-profile",
+    "rule-doc",
 })
 PERMISSIVE_LICENSES = frozenset({"MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "MPL-2.0"})
 RESTRICTED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -681,24 +685,45 @@ def _raise_unmanaged_or_external(lib_dir: Path, roots: dict[str, Path], name: st
     raise AgcBlockedError(missing_reason, skill=name)
 
 
+def _owner_requires_skill(
+    skills: dict[str, dict[str, Any]], req_list: list[str], target_name: str
+) -> bool:
+    stack = list(req_list)
+    seen: set[str] = set()
+    while stack:
+        cur_name = stack.pop()
+        if cur_name in seen:
+            continue
+        seen.add(cur_name)
+        if cur_name == target_name:
+            return True
+        if cur_name in skills:
+            stack.extend(skills[cur_name].get("requires", []))
+    return False
+
+
 def _workflow_required_dependents(
-    workflows: dict[str, dict[str, Any]], skills: dict[str, dict[str, Any]], target_name: str
+    workflows: dict[str, dict[str, Any]],
+    skills: dict[str, dict[str, Any]],
+    target_name: str,
 ) -> list[str]:
-    dependents: list[str] = []
-    for wf_id, wf in workflows.items():
-        stack = list(wf.get("required_skills", []))
-        seen: set[str] = set()
-        while stack:
-            cur_name = stack.pop()
-            if cur_name in seen:
-                continue
-            seen.add(cur_name)
-            if cur_name == target_name:
-                dependents.append(wf_id)
-                break
-            if cur_name in skills:
-                stack.extend(skills[cur_name].get("requires", []))
-    return sorted(dependents)
+    return sorted(
+        wf_id
+        for wf_id, wf in workflows.items()
+        if _owner_requires_skill(skills, list(wf.get("required_skills", [])), target_name)
+    )
+
+
+def _route_required_dependents(
+    routes: list[dict[str, Any]],
+    skills: dict[str, dict[str, Any]],
+    target_name: str,
+) -> list[str]:
+    return sorted({
+        str(r.get("id") or "default")
+        for r in routes
+        if r.get("required_skills") and _owner_requires_skill(skills, list(r.get("required_skills", [])), target_name)
+    })
 
 
 def update_skill(
@@ -872,18 +897,35 @@ def rollback_skill(lib_dir: Path, roots: dict[str, Path], skill: str, rev_id: st
         return out
 
 
-def uninstall_skill(lib_dir: Path, roots: dict[str, Path], skill: str, keep_backup: bool = False) -> dict[str, Any]:
-    """Uninstall a managed central skill atomically while protecting external, unmanaged, and workflow-required skills."""
+def uninstall_skill(
+    lib_dir: Path,
+    roots: dict[str, Path],
+    skill: str,
+    keep_backup: bool = False,
+    profile_path: Path | None = None,
+) -> dict[str, Any]:
+    """Uninstall a managed central skill atomically while protecting external, unmanaged, and workflow/profile-required skills."""
     with _library_write_lock(lib_dir):
         lock = load_lockfile(lib_dir)
         name = _validate_skill_name(skill)
-        workflows, skills_cat = load_catalog(lib_dir, roots)
+        routes: list[dict[str, Any]] = []
+        if profile_path is not None or os.path.lexists(lib_dir / "profile.json"):
+            bundle = load_governance_bundle(lib_dir, roots, profile_path=profile_path)
+            workflows, skills_cat, routes = bundle["workflows"], bundle["skills"], bundle["routes"]
+        else:
+            workflows, skills_cat = load_catalog(lib_dir, roots)
         if name not in lock:
             _raise_unmanaged_or_external(lib_dir, roots, name, "UNKNOWN_SKILL")
 
         dependents = _workflow_required_dependents(workflows, skills_cat, name)
-        if dependents:
-            raise AgcBlockedError("REQUIRED_BY_WORKFLOW", skill=name, workflows=dependents)
+        route_deps = _route_required_dependents(routes, skills_cat, name)
+        if dependents or route_deps:
+            raise AgcBlockedError(
+                "REQUIRED_BY_WORKFLOW",
+                skill=name,
+                workflows=dependents,
+                **({"routes": route_deps} if route_deps else {}),
+            )
 
         archived_rev = None
         active_dir = lib_dir / "skills" / name

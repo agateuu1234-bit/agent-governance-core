@@ -10,7 +10,7 @@ import stat
 import subprocess
 from typing import Any, Callable
 
-from agc_core.resolver import AgcBlockedError, load_catalog, load_lockfile, resolve_safe_path
+from agc_core.resolver import AgcBlockedError, load_catalog, load_governance_bundle, load_lockfile, resolve_safe_path
 
 MAX_READ_BYTES = 256 * 1024
 MAX_HASH_BYTES = 2 * 1024 * 1024
@@ -388,11 +388,21 @@ def _governance_doc_specs(
     roots: dict[str, Path],
     manifest_path: Path | None,
     home: Path,
-) -> list[tuple[str, str, str, Path]]:
+    profile_path: Path | None = None,
+) -> tuple[list[tuple[str, str, str, Path]], dict[str, Any] | None]:
     specs: list[tuple[str, str, str, Path]] = [
         ("catalog_json", "Central Catalog (catalog.json)", "library", lib_dir / "catalog.json"),
         ("skills_lock", "Skills Lockfile (skills-lock.json)", "library", lib_dir / "skills-lock.json"),
     ]
+    if profile_path is not None or os.path.lexists(lib_dir / "profile.json"):
+        specs.append(("profile-json", "Governance Profile (profile.json)", "library", profile_path or (lib_dir / "profile.json")))
+    gov_error: dict[str, Any] | None = None
+    try:
+        bundle = load_governance_bundle(lib_dir, roots, profile_path=profile_path)
+        for doc in bundle.get("policy_docs", []):
+            specs.append((f"policy:{doc['id']}", f"{doc['label']} ({doc['rel_path']})", "policy_doc", Path(doc["path"])))
+    except AgcBlockedError as exc:
+        gov_error = {"reason": exc.reason, **exc.extra}
     if manifest_path is not None:
         specs.append(("install_manifest", "Installation Manifest (INSTALL_MANIFEST.json)", "install", manifest_path))
     _, skill_path = _resolve_cli_and_skill(lib_dir, home, load_manifest_summary(manifest_path), _default_which)
@@ -409,7 +419,7 @@ def _governance_doc_specs(
             cand = root_path / fname
             if cand.is_file():
                 specs.append((f"root_{alias}_readme", f"Source Root {alias} ({fname})", "source_root", cand))
-    return specs
+    return specs, gov_error
 
 
 def collect_governance_overview(
@@ -417,11 +427,13 @@ def collect_governance_overview(
     roots: dict[str, Path],
     manifest_path: Path | None = None,
     home_dir: Path | None = None,
+    profile_path: Path | None = None,
 ) -> dict[str, Any]:
     """Collect whitelisted read-only governance files and source-root summaries."""
     home = home_dir if home_dir is not None else Path.home()
     docs: list[dict[str, Any]] = []
-    for doc_id, label, category, path in _governance_doc_specs(lib_dir, roots, manifest_path, home):
+    specs, gov_error = _governance_doc_specs(lib_dir, roots, manifest_path, home, profile_path=profile_path)
+    for doc_id, label, category, path in specs:
         state = inspect_path_state(path)
         git_meta = _read_git_meta(path.resolve() if state.get("kind") == "symlink_valid" else path)
         docs.append({
@@ -437,6 +449,8 @@ def collect_governance_overview(
         })
     return {
         "status": "OK",
+        "governance_status": "BLOCKED" if gov_error else "OK",
+        **({"governance_error": gov_error} if gov_error else {}),
         "is_authorization_or_pass": False,
         "read_only": True,
         "library_path": str(lib_dir),
@@ -452,10 +466,12 @@ def read_whitelisted_gov_file(
     roots: dict[str, Path],
     manifest_path: Path | None = None,
     home_dir: Path | None = None,
+    profile_path: Path | None = None,
 ) -> dict[str, Any]:
     """Read one allow-listed governance file safely by server-mapped ID."""
     home = home_dir if home_dir is not None else Path.home()
-    spec_map = {d[0]: d for d in _governance_doc_specs(lib_dir, roots, manifest_path, home)}
+    specs, _ = _governance_doc_specs(lib_dir, roots, manifest_path, home, profile_path=profile_path)
+    spec_map = {d[0]: d for d in specs}
     if doc_id not in spec_map:
         raise AgcBlockedError("DOC_NOT_FOUND", doc_id=doc_id)
     _, label, category, path = spec_map[doc_id]

@@ -16,6 +16,7 @@ from agc_core.resolver import (
     ADVISORY_NOTE,
     AgcBlockedError,
     load_catalog,
+    load_governance_bundle,
     load_lockfile,
     parse_source_roots,
     resolve_safe_path,
@@ -112,6 +113,11 @@ STATUS_MAP: dict[str, int] = {
     "MISSING_SKILL_ROOT": 500,
     "MISSING_REQUIRED_WORKFLOW": 500,
     "UNKNOWN_SOURCE_ROOT": 500,
+    "MISSING_PROFILE": 422,
+    "INVALID_PROFILE": 422,
+    "NO_MATCHING_ROUTE": 422,
+    "MISSING_REQUIRED_POLICY_DOC": 422,
+    "CATALOG_PROFILE_SCHEMA_MISMATCH": 409,
 }
 
 
@@ -122,6 +128,7 @@ class StudioConfig:
     library_dir: Path
     source_specs: list[str] = field(default_factory=list)
     manifest_path: Path | None = None
+    profile_path: Path | None = None
     host: str = "127.0.0.1"
     port: int = 0
     home_dir: Path | None = None
@@ -419,7 +426,16 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/overview":
             manifest = load_manifest_summary(cfg.manifest_path)
-            workflows, _ = load_catalog(lib_dir, roots)
+            gov_status = "OK"
+            gov_error: dict[str, Any] | None = None
+            bundle: dict[str, Any] | None = None
+            try:
+                bundle = load_governance_bundle(lib_dir, roots, profile_path=cfg.profile_path)
+                workflows = bundle["workflows"]
+            except AgcBlockedError as exc:
+                gov_status = "BLOCKED"
+                gov_error = {"reason": exc.reason, **exc.extra}
+                workflows, _ = load_catalog(lib_dir, roots)
             skills = _enriched_skills(lib_dir, roots)
             ver_code, ver_payload = verify_skills(lib_dir, roots, None)
             counts = {
@@ -428,7 +444,18 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 "unmanaged_library": sum(1 for s in skills if s.get("ownership") == "unmanaged_library"),
                 "external": sum(1 for s in skills if s.get("ownership") == "external"),
                 "workflows": len(workflows),
+                "policy_docs": len(bundle["policy_docs"]) if bundle else 0,
             }
+            profile_meta = (
+                {
+                    "profile_id": bundle["profile_id"],
+                    "mode": bundle["governance_mode"],
+                    "catalog_schema": bundle["catalog_schema"],
+                    "policy_docs_count": len(bundle["policy_docs"]),
+                }
+                if bundle
+                else None
+            )
             self._send_json(200, {
                 "status": "OK",
                 "is_authorization_or_pass": False,
@@ -437,6 +464,11 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 "source_roots": {k: str(v) for k, v in roots.items()},
                 "installed_version": manifest.get("installed_version") if manifest else None,
                 "pinned_commit": (manifest.get("pinned_merge_commit") or manifest.get("pinned_commit")) if manifest else None,
+                "catalog_schema": bundle["catalog_schema"] if bundle else None,
+                "governance_mode": bundle["governance_mode"] if bundle else "blocked",
+                "governance_status": gov_status,
+                **({"governance_error": gov_error} if gov_error else {}),
+                "profile": profile_meta,
                 "counts": counts,
                 "verify_exit_code": ver_code,
                 "verify": ver_payload,
@@ -463,11 +495,22 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/workflows":
-            workflows, skills_map = load_catalog(lib_dir, roots)
+            bundle = load_governance_bundle(lib_dir, roots, profile_path=cfg.profile_path)
+            workflows, skills_map = bundle["workflows"], bundle["skills"]
             wf_list = [workflows[k] for k in sorted(workflows)]
+            mode_note = (
+                "MD & Skills mode (skills_only) — workflow routing is intentionally omitted."
+                if bundle["governance_mode"] == "skills_only"
+                else None
+            )
             self._send_json(200, {
                 "status": "OK",
                 "is_authorization_or_pass": False,
+                "catalog_schema": bundle["catalog_schema"],
+                "governance_mode": bundle["governance_mode"],
+                "profile_id": bundle["profile_id"],
+                "routes": bundle["routes"],
+                **({"mode_note": mode_note} if mode_note else {}),
                 "workflows": wf_list,
                 "graph": build_workflow_graph(workflows, skills_map),
             })
@@ -475,7 +518,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
 
         if path.startswith("/api/workflows/") and path.endswith("/doc"):
             name = unquote(path[len("/api/workflows/"):-len("/doc")]).strip("/")
-            workflows, _ = load_catalog(lib_dir, roots)
+            workflows = load_governance_bundle(lib_dir, roots, profile_path=cfg.profile_path)["workflows"]
             if name not in workflows:
                 raise AgcBlockedError("WORKFLOW_NOT_FOUND", code=1, workflow=name)
             wf = workflows[name]
@@ -485,12 +528,18 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/governance":
-            self._send_json(200, collect_governance_overview(lib_dir, roots, cfg.manifest_path, cfg.home_dir))
+            self._send_json(
+                200,
+                collect_governance_overview(lib_dir, roots, cfg.manifest_path, cfg.home_dir, profile_path=cfg.profile_path),
+            )
             return
 
         if path == "/api/governance/doc":
             doc_id = (query.get("id", [""])[0] or "").strip()
-            self._send_json(200, read_whitelisted_gov_file(doc_id, lib_dir, roots, cfg.manifest_path, cfg.home_dir))
+            self._send_json(
+                200,
+                read_whitelisted_gov_file(doc_id, lib_dir, roots, cfg.manifest_path, cfg.home_dir, profile_path=cfg.profile_path),
+            )
             return
 
         if path == "/api/agents":
@@ -565,7 +614,16 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/skills/uninstall":
             skill = self._req_str(body, "skill")
-            self._send_json(200, uninstall_skill(lib_dir, roots, skill, bool(self._opt_bool(body, "keep_backup", False))))
+            self._send_json(
+                200,
+                uninstall_skill(
+                    lib_dir,
+                    roots,
+                    skill,
+                    bool(self._opt_bool(body, "keep_backup", False)),
+                    profile_path=self.server.config.profile_path,
+                ),
+            )
             return
 
     def _handle_post_api(self, path: str) -> None:

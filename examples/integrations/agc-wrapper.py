@@ -77,6 +77,14 @@ def _inspect_top_level(argv: list[str]) -> tuple[bool, bool, bool, set[str]]:
                 explicit_aliases.add(val.split("=", 1)[0])
             i += 1
             continue
+        if tok == "--profile":
+            if i + 1 >= len(argv):
+                return False, True, has_explicit_library, explicit_aliases
+            i += 2
+            continue
+        if tok.startswith("--profile="):
+            i += 1
+            continue
         return False, True, has_explicit_library, explicit_aliases
     return False, False, has_explicit_library, explicit_aliases
 

@@ -130,3 +130,21 @@
   5. **Residual Hardening Disposition:** Never reopen `V031-PREPR`, never bulk-merge/cherry-pick `3fc4ae0`, and never adopt `agc-release.py`. Route defects by ownership (`Agent Diagnostics -> D2 Adapter`; `Inspect-to-Install -> standalone Skills Manager fix`; `Bounded Preview -> GUI preview`; `HTTP Origin/CSRF -> standalone security fix`; `Manifest/Version -> actual install/release approach`; `Shutdown/Backup -> lifecycle module`), fixing within an active WP only when directly affecting that WP's correctness/security/acceptance and keeping unimplemented items marked unresolved.
   6. **Authorization Boundary:** Authorized D0 pure-docs PR merge to `main` (without deploying or modifying `v0.3-649cb90`) and subsequent independent `WP-D1-01` candidate PR only (zero D2/D3/E implementation authorization).
 - **Rationale:** Balances Core simplicity and zero-dependency reliability with pragmatic adapter/UI reuse, keeps historical gates untouched, and establishes the minimal `WP-D1-01` neutrality scope before cross-agent or observability work.
+
+## `D-020` — `WP-D1-01` Minimal Governance-Neutral Core (`agc-catalog/v2` + Optional `agc-profile/v1`)
+- **Date:** 2026-12-12
+- **Status:** `CANDIDATE_PR_READY (D1-PLAN L2 PASS 2/6; D1-PREPR L2 PASS 2/6 @ 319c90e8; NOT MERGED / NOT DEPLOYED)` (`feat/wp-d1-governance-neutral-core`)
+- **Evidence Tier:** `E2`/`E3` (`docs/TRACK_D1_IMPLEMENTATION_PLAN.md`, `docs/VERIFICATION_TRACK_D1.md`, `34/34` unit tests `OK` outside sandbox)
+- **Decision:** Implement minimal policy externalization across `agc_core`, `agc-wrapper.py`, `agc_studio`, and candidate `skills/agc-integration/SKILL.md` (`0.2.0`) while adding zero third-party dependencies and keeping `load_catalog(lib_dir, roots) -> (workflows, skills)` signature 100% compatible:
+  1. `agc-catalog/v1` without `profile.json` / `--profile` preserves strict legacy `WORK_CLASSES` / `development-workflow` / `default-workflow` behavior and pre-D1 `agc-state/v1` snapshot compatibility.
+  2. `agc-catalog/v2` + optional `<library>/profile.json` or `--profile PATH` (`agc-profile/v1`) separates resource inventory (`catalog.json`) from user classification, deterministic route matching, and safe `resolve_safe_path` `policy_docs` references (`SSOT`), with explicit `mode: "skills_only"` opt-in requiring only `task_id`.
+  3. Missing/corrupt required profiles, `v1` + `profile.json` mismatches (`CATALOG_PROFILE_SCHEMA_MISMATCH`), `v2` missing both profile and explicit `skills_only` (`MISSING_PROFILE`), and traversal (`PATH_TRAVERSAL_BLOCKED`) fail closed unconditionally; `load_state` verifies profile/`policy_docs` SHA-256 drift (exit `3`) before task re-validation.
+- **Boundary:** Live installation `v0.3-649cb90`, user rule entries, and historical `WP-03`/`V031-PREPR` gates remain untouched.
+
+## D-020 — `WP-D1-01` Targeted Closure, PR #9 Merge, Controlled `v0.4` Deploy & Sequential `WP-D2-01` Authorization (2026-12-12)
+- **Status:** `ACCEPTED`
+- **Context:** Direct source inspection of PR #9 flagged three targeted items before merging `WP-D1-01`: unconditional personal-governance wording in `skills/agc-integration/SKILL.md` v0.2.0, missing canonical `path` + consumption/rebind guarantees for `policy_docs`, and unguarded `mode not in {...}` `TypeError` on unhashable JSON types (`list`/`dict`).
+- **Decision:**
+  1. Complete only those three targeted fixes on `feat/wp-d1-governance-neutral-core` (`9e4d26cf`) without expanding into general hardening, adding deterministic regression tests (`36/36` `OK`) and obtaining `D1-PREPR` Round 3/6 `L2 PASS` (`0C/0M/0m/1s`, shared `D1-PREPR` budget preserved).
+  2. Squash-merge PR #9 into `main` with `--match-head-commit` protection and execute a minimal, controlled local `v0.4-<short_sha>` deployment reusing immutable release snapshots, `current` symlink, `~/.local/bin/agc`, `INSTALL_MANIFEST.json`, and Studio launchers while preserving `v0.3-649cb90` + rollback path, live `v1` catalog/lockfile, and all global configs untouched.
+  3. After all 6 D1 deployment acceptance checks pass, initiate `WP-D2-01` (Minimal Universal Config Adapter: `Antigravity` <-> `Codex` bidirectional handoff, Reuse First evaluation including `Rulesync`, Personal Governance & Reviewer portability audit, and accurate Agent Diagnostics; candidate PR only, zero automatic merge or live global entry edits).

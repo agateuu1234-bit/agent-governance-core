@@ -62,6 +62,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="agc-studio", description="AGC Studio — Optional local desktop governance management UI.")
     p.add_argument("--library", type=Path, default=_default_library_path(), help="Path to central governance library.")
     p.add_argument("--source-root", action="append", default=[], help="Trusted external root mapping as alias=/abs/path.")
+    p.add_argument("--profile", type=Path, default=None, help="Optional agc-profile/v1 JSON path.")
     p.add_argument("--manifest", type=Path, help="Optional INSTALL_MANIFEST.json path.")
     p.add_argument("--host", default="127.0.0.1", help="Loopback bind host (127.0.0.1 or localhost only).")
     p.add_argument("--port", type=int, default=0, help="Loopback port (default 0 for ephemeral OS-assigned port).")
@@ -83,6 +84,7 @@ def main(argv: list[str] | None = None) -> int:
         library_dir=args.library,
         source_specs=source_roots,
         manifest_path=manifest_path,
+        profile_path=args.profile,
         host=args.host,
         port=args.port,
     )

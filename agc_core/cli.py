@@ -38,9 +38,10 @@ def _read_task_raw(args: argparse.Namespace) -> str:
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="agc", description="AGC Core v0.1 — Lightweight Governance Resolver CLI.")
+    p = argparse.ArgumentParser(prog="agc", description="AGC Core — Lightweight Governance Resolver CLI.")
     p.add_argument("--library", type=Path, required=True, help="Path to the central governance library directory.")
     p.add_argument("--source-root", action="append", default=[], help="Trusted external root mapping as alias=/abs/path.")
+    p.add_argument("--profile", type=Path, default=None, help="Optional agc-profile/v1 JSON path.")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     p_res = sub.add_parser("resolve", help="Resolve workflows and skills for a structured task proposal.")
@@ -103,7 +104,9 @@ def _build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def _run_skill_cmd(args: argparse.Namespace, lib_res: Path, roots: dict[str, Path]) -> tuple[int, dict[str, Any]]:
+def _run_skill_cmd(
+    args: argparse.Namespace, lib_res: Path, roots: dict[str, Path], profile_path: Path | None = None
+) -> tuple[int, dict[str, Any]]:
     sc = args.skill_cmd
     if sc == "list":
         return 0, list_skills(lib_res, roots)
@@ -120,7 +123,7 @@ def _run_skill_cmd(args: argparse.Namespace, lib_res: Path, roots: dict[str, Pat
     if sc == "rollback":
         return 0, rollback_skill(lib_res, roots, args.skill, args.rev)
     if sc == "uninstall":
-        return 0, uninstall_skill(lib_res, roots, args.skill, args.keep_backup)
+        return 0, uninstall_skill(lib_res, roots, args.skill, args.keep_backup, profile_path=profile_path)
     return verify_skills(lib_res, roots, args.skill)
 
 
@@ -131,13 +134,13 @@ def main(argv: list[str] | None = None) -> int:
         roots = parse_source_roots(args.library, args.source_root)
         lib_res = roots["library"]
         if args.cmd == "resolve":
-            code, payload = resolve_task(lib_res, roots, _read_task_raw(args), args.save)
+            code, payload = resolve_task(lib_res, roots, _read_task_raw(args), args.save, profile_path=args.profile)
             return _emit(payload, code)
         if args.cmd == "load":
-            code, payload = load_state(lib_res, roots, args.state, args.task_id, args.workspace)
+            code, payload = load_state(lib_res, roots, args.state, args.task_id, args.workspace, profile_path=args.profile)
             return _emit(payload, code)
         if args.cmd == "skill":
-            code, payload = _run_skill_cmd(args, lib_res, roots)
+            code, payload = _run_skill_cmd(args, lib_res, roots, profile_path=args.profile)
             return _emit(payload, code)
         return _emit(discover_skills(lib_res, roots, args.domain, args.harness, args.query), 0)
     except AgcBlockedError as exc:
