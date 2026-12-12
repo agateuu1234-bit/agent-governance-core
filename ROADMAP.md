@@ -19,7 +19,7 @@
 | **Native Integration Semantics** | Shared `skills/agc-integration/SKILL.md` on-demand loading & recovery precedence alignment (paired with global `GEMINI.md` / `AGENTS.md`) | `main` (`d8c5ee2`) | **`DONE (MERGED PR #3, v0.2.1)`** |
 | **Minimal Native Entry & Default CLI** | `examples/integrations/agc-wrapper.py` (`--library` / `--source-root` defaults via `INSTALL_MANIFEST.json`) & direct `stable current` doc semantics | `main` (`f50af98`) | **`DONE (MERGED PR #5 & #6, v0.2.2)`** |
 | **Track C (`WP-TC-01`)** | `AGC Studio GUI MVP` (`agc_studio/` stdlib localhost desktop UI reusing `agc_core` directly, 7 views, read-only diagnostics) | `main` (`649cb90`) | **`DONE (MERGED PR #4, v0.3)`** |
-| **Hardening (`WP-V031-01`)** | `AGC v0.3.1 Correctness & Hardening Closure` (inspect-to-install commit/hash pinning, fail-closed agent diagnostics, filter-free Git plumbing, bounded previews, strict Origin precedence, maintenance-window `agc-release.py`, `0.3.1` version single-source, git clone shutdown cancellation + non-blocking stderr telemetry) | `fix/agc-v031-hardening` | **`IN_PROGRESS (PRE-PR)`** |
+| **Hardening (`WP-V031-01`)** | `AGC v0.3.1 Correctness & Hardening Closure` (closed without merge/deployment; reuse inventory & Round 8 `1C/6M/4m` blockers preserved in `docs/WP_V031_01_CLOSURE_HANDOFF.md`) | `fix/agc-v031-hardening` (`3fc4ae0`) | **`BLOCKED_AT_EXTENDED_CAP_8_OF_8` (CLOSED — NOT MERGED)** |
 
 ---
 
@@ -42,8 +42,8 @@
 - **Core invariant:** Agents continue to use AGC passively via CLI without requiring `AGC Studio` to stay running; native permissions and Reviewer flags remain untouched (`docs/AGC_STUDIO.md`).
 - **Deferred Post-MVP:** Visual workflow/policy editing with Git PR flows, global skill search indexing, and Windows native file locking.
 
-### Track D — `Future Integration` (Deferred Pending Empirical Need)
+### Track D — `Future Integration & Next-Stage Evolution` (Not Started — Pending Separate User Authorization)
 - Additional harnesses (`Claude Code`, `OpenCode`, `Kimi Code`) once empirically verified.
 - Native lifecycle/compaction hooks and more reliable high-token compaction recovery where harnesses provide verifiable hooks.
-- **Agent-Neutral & Governance-Neutral Evolution (`D-017`, `v0.4+` Direction):** Keep AGC decoupled from both specific agent harnesses and any single opinionated governance rule set while preserving its passive CLI + optional Studio GUI architecture (not started in `v0.3.1`).
+- **Expanded Next-Stage Direction (`D-017` / `D-018`, Unstarted):** Agent-neutral, Governance-neutral, Model-neutral architecture; user-supplied Governance Profiles; universal Agent Adapters; unified Rules/MD/Skills/Workflow management; natural-language Workflow flowcharts; actual agent execution trace feedback and governance compliance statistics; optional AI semantic analysis & prompt optimization (all strictly deferred pending separate explicit user direction and authorization).
 - Optional visual workflow editing and `Orca` / `T3 Code` ecosystem integrations.

@@ -1,10 +1,10 @@
 # Project Status — Agent Governance Core (AGC)
 
 - **Last Updated:** 2026-12-12
-- **Current Phase:** `Track C: AGC Studio GUI MVP` (`WP-TC-01` on `feat/track-c-agc-studio-gui`, synced with `main` @ `f50af98a2ac5276e78f955d45dc483e12de163a4`)
+- **Current Phase:** `Stable Production v0.3-649cb90` (`WP-TC-01` merged via PR #4; `WP-V031-01` closed on `fix/agc-v031-hardening` as `BLOCKED_AT_EXTENDED_CAP_8_OF_8`)
 - **Repository:** `agateuu1234-bit/agent-governance-core` (Public, `Apache-2.0`)
-- **Active Branch:** `feat/track-c-agc-studio-gui`
-- **PR / Review State:** Open PR: `#4` (`feat/track-c-agc-studio-gui` -> `main`) | **`WP-03` (Preserved):** `8/8` (`BLOCKED_AT_EXTENDED_CAP_8_OF_8`, `Last independent verdict: CHANGES_REQUIRED`, zero Round 9 / zero budget reset) | **`EXP-MIN-01`:** `PASS` (`1/6`) | **`EXP-MIN-02`:** `PASS` (`1/6`) | **`V01-PLAN`:** `PASS` (`1/6`) | **`V01-PREPR`:** `PASS` (`1/6`, PR #1) | **`TB-PLAN`:** `PASS` (`2/6`) | **`TB-PREPR`:** `PASS` (`4/6`, PR #2) | **`Phase I Semantics` (`PR #3`):** `L2 PASS` (`1/6`) | **`Minimal Entry Wrapper` (`PR #5`):** `L2 PASS` (`2/6`) | **`Docs Fix` (`PR #6`):** `L2 PASS` (`1/6`) | **`TC-PLAN` (`L2`, `WP-TC-01`):** `PASS` (`2/6`, `opencode-go/glm-5.3`, `0` Critical / `0` Major / `0` Minor) | **`TC-PREPR` (`budget: 3/6 used -> pending Round 4/6`):** R1 `PASS` (`0C/0M/3m`), R2 `PASS` (`0C/0M/0m`), R3 `REVISE` (`0C/1M/3m`), R4 pending on R3 closure commit
+- **Active Branch:** `main` @ `649cb90ddd9debd8b3830a4da665efc4073e10dd` (live production `v0.3-649cb90`); preserved blocked candidate branch: `fix/agc-v031-hardening` (reviewed code HEAD `3fc4ae055e593e68fd39f5d0ee1d498a270f82b5`)
+- **PR / Review State:** No open PR authorized for merge | **`WP-03` (Preserved):** `8/8` (`BLOCKED_AT_EXTENDED_CAP_8_OF_8`, `CHANGES_REQUIRED`, zero Round 9) | **`EXP-MIN-01`:** `PASS` (`1/6`) | **`EXP-MIN-02`:** `PASS` (`1/6`) | **`V01-PLAN`:** `PASS` (`1/6`) | **`V01-PREPR`:** `PASS` (`1/6`, PR #1) | **`TB-PLAN`:** `PASS` (`2/6`) | **`TB-PREPR`:** `PASS` (`4/6`, PR #2) | **`Phase I Semantics` (`PR #3`):** `L2 PASS` (`1/6`) | **`Minimal Entry Wrapper` (`PR #5`):** `L2 PASS` (`2/6`) | **`Docs Fix` (`PR #6`):** `L2 PASS` (`1/6`) | **`TC-PLAN` (`L2`, `WP-TC-01`):** `PASS` (`2/6`) | **`TC-PREPR`:** `PASS` (`4/6`, PR #4 merged @ `649cb90`) | **`V031-PLAN` (`L2`):** `PASS` (`2/6`) | **`V031-PREPR` (`L3 Flagship`, `WP-V031-01`):** `8/8` (`BLOCKED_AT_EXTENDED_CAP_8_OF_8`, `CHANGES_REQUIRED`, closed without merge or deployment)
 
 ---
 
@@ -22,7 +22,8 @@
 | **WP-TB-01** | **Track B — Central Skills Lifecycle Management** | `DONE (MERGED PR #2 @ e51fa49)` | `TB-PLAN` `PASS` (`2/6`), `TB-PREPR` `PASS` (`4/6`), squash-merged PR #2 (`e51fa49`), deployed at `v0.2-e51fa49`. |
 | **Phase I Semantics** | **On-Demand Loading & Recovery Precedence** | `DONE (MERGED PR #3 @ d8c5ee2)` | `L2 PASS` (`1/6`); aligned `skills/agc-integration/SKILL.md` with global `GEMINI.md` / `AGENTS.md`, upgraded live locked release to `v0.2.1-d8c5ee2`. |
 | **Native Entry Wrapper & Docs** | **Default CLI Wrapper & Direct `stable current` Docs** | `DONE (MERGED PR #5 @ 9c97910, PR #6 @ f50af98)` | Added `examples/integrations/agc-wrapper.py` (`v0.2.2-9c97910`), documented `agy 1.5.29` symlink boundary & direct `~/.local/share/agc/current/skills/agc-integration/SKILL.md` path (paired with `Prj_Review` PR #18). |
-| **WP-TC-01** | **Track C — AGC Studio GUI MVP** | `CLOSURE_READY_FOR_R4` (`feat/track-c-agc-studio-gui`, PR #4) | `W2 — Standard`; `TC-PLAN` `PASS` (`2/6`); `TC-PREPR` R1 `PASS`, R2 `PASS`, R3 `REVISE` (`0C/1M/3m` -> closed with `SIGHUP` mutation drain, strict `null` bool check, doc & test attribution fixes); synced with `origin/main` (`f50af98`), zero `agc_core/` or wrapper edits (`$0.00` cash). Pending `TC-PREPR` R4/6 & PR #4 squash-merge. |
+| **WP-TC-01** | **Track C — AGC Studio GUI MVP** | `DONE (MERGED PR #4 @ 649cb90)` | `W2 — Standard`; `TC-PLAN` `PASS` (`2/6`); `TC-PREPR` `PASS` (`4/6`); squash-merged via PR #4 into `main` (`649cb90`) and deployed as live production `v0.3-649cb90`. |
+| **WP-V031-01** | **AGC v0.3.1 Hardening Closure** | `BLOCKED_AT_EXTENDED_CAP_8_OF_8 (CLOSED — NOT MERGED)` | `fix/agc-v031-hardening` (reviewed code HEAD `3fc4ae0`); `V031-PLAN` `PASS` (`2/6`); `V031-PREPR` reached `8/8` (`CHANGES_REQUIRED`: `1C/6M/4m`); `41/41` unit tests pass on `3fc4ae0` (not an independent PASS). Closed cleanly without merge/deployment; evidence & reuse inventory archived in `docs/WP_V031_01_CLOSURE_HANDOFF.md` and `.agc/archive/wp-v031-01/`. |
 
 ---
 
@@ -37,14 +38,18 @@
 
 ## 3. Blockers, Limits & Next Action
 
-- **Preserved Historical Block (`WP-03`):** `BLOCKED_AT_EXTENDED_CAP_8_OF_8` (`8/8`, `CHANGES_REQUIRED`); never reset or re-reviewed. Original Phase 4 (`P01`–`P09`) & Phase 5 remain `HOLD`.
+- **Preserved Historical Gates:**
+  - `WP-03`: `BLOCKED_AT_EXTENDED_CAP_8_OF_8` (`8/8`, `CHANGES_REQUIRED`); never reset or re-reviewed. Original Phase 4 (`P01`–`P09`) & Phase 5 remain `HOLD`.
+  - `TC-PREPR`: `PASS` (`4/6`, PR #4 merged into `main` @ `649cb90`).
+  - `V031-PREPR`: `BLOCKED_AT_EXTENDED_CAP_8_OF_8` (`8/8`, `CHANGES_REQUIRED`: `1 Critical`, `6 Major`, `4 Minor` remaining on `fix/agc-v031-hardening` @ `3fc4ae0`). Zero Round 9, zero manual override, zero merge/deployment.
 - **Known Scope Limits:**
   - High-token 256k LLM auto-compaction remains `UNVERIFIED` (native compaction detection remains best-effort LLM-followed behavior).
   - Natural-language rule triggering and Markdown precedence remain LLM-followed behaviors, not OS-enforced controls (`IS_AUTHORIZATION_OR_PASS: false`).
   - POSIX `fcntl.flock` write locking is verified on macOS/Linux; full Windows locking support is NOT claimed.
   - `Discover` wraps `agc_core.skills_manager.search_skills` on explicit GitHub/Git/local sources (not a global internet index); visual workflow/policy editing is deferred post-MVP.
   - Untested harnesses (`Claude Code`, `OpenCode`, `Kimi Code`) are not claimed as supported; `Codex` is documented strictly as a Phase-2-bounded reference integration.
-  - Current-environment agent verification status defaults fail-closed to `deployed` (`no_current_evidence`) unless matching `agent_verification_records` are recorded in `INSTALL_MANIFEST.json`; historical `T5` verified `agc load --state` recovery while leaving a post-recovery `workflow-routing/SKILL.md` read gap.
-- **Current Action (`WP-V031-01` — `v0.3.1` Correctness & Hardening Closure):**
-  - Branch: `fix/agc-v031-hardening` (`W2 — Standard`; `V031-PLAN` L2 `PASS` 2/6; `V031-PREPR` L3 Flagship gate active).
-  - Closed 7 targeted hardening items (`docs/V0_3_1_HARDENING_PLAN.md`) and simplified release closure (`DECISION_LOG.md` `D-016`): inspect-to-install commit/SHA-256 binding, fail-closed agent diagnostics + `PI_CODING_AGENT_DIR` + `T5` gap note, filter-free read-only Git diagnostics (`ls-files -s`, `cat-file`, `difflib`), `MAX_READ_BYTES + 1` bounded previews + strict catalog type validation, strict cookie/token Origin precedence, simplified maintenance-window `agc-release.py` (`activate`/`rollback`), single-source `0.3.1` version (`agc_core/version.py`), and `_run_git` `Popen` cancellation on shutdown drain timeout with best-effort non-blocking stderr telemetry and safe `.undo-*` preservation. Long-term `Agent-neutral & Governance-neutral` direction recorded in `D-017` (not implemented in `v0.3.1`).
+  - Current-environment agent verification status in `v0.3-649cb90` still reflects Track C MVP diagnostics; `T5` verified `agc load --state` recovery while leaving a post-recovery `workflow-routing/SKILL.md` read gap.
+- **Current Action / Handoff (`WP-V031-01` STOPPED):**
+  - **`WP-V031-01` is formally closed.** Production remains locked on `v0.3-649cb90` (`main` @ `649cb90ddd9debd8b3830a4da665efc4073e10dd`) with all protected governance/central-library baselines untouched.
+  - Candidate branch `fix/agc-v031-hardening` (`3fc4ae0` + closure docs) and all 8 `V031-PREPR` reports are preserved in `.agc/archive/wp-v031-01/` and documented in `docs/WP_V031_01_CLOSURE_HANDOFF.md`.
+  - **Next Stage Pending Authorization:** No current authorization exists for development, Track D/E, review, merge, or deployment. Future product direction (expanding toward Agent-neutral, Governance-neutral, Model-neutral capabilities, user Governance Profiles, universal Agent Adapters, unified Rules/MD/Skills/Workflow management, natural-language workflow flowcharts, agent execution trace feedback, governance compliance statistics, and optional AI semantic analysis/prompt optimization) awaits separate explicit user direction and authorization.
