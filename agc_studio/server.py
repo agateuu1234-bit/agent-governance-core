@@ -8,6 +8,7 @@ import hmac
 import json
 from pathlib import Path
 import secrets
+import threading
 from typing import Any, Callable
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -45,6 +46,13 @@ from .diagnostics import (
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 MAX_BODY_BYTES = 64 * 1024
 ALLOWED_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost"})
+MUTATION_ENDPOINTS = frozenset({
+    "/api/skills/install",
+    "/api/skills/adopt",
+    "/api/skills/update",
+    "/api/skills/rollback",
+    "/api/skills/uninstall",
+})
 CSP_HEADER = (
     "default-src 'self'; script-src 'self'; style-src 'self'; "
     "img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
@@ -210,12 +218,46 @@ class StudioHTTPServer(ThreadingHTTPServer):
         self.config = config
         self.session_token = secrets.token_urlsafe(32)
         self.csrf_token = secrets.token_urlsafe(24)
+        self._inflight_lock = threading.Lock()
+        self._inflight_cond = threading.Condition(self._inflight_lock)
+        self._inflight_mutations = 0
+        self._shutting_down = False
         super().__init__(server_address, StudioRequestHandler)
         self.bound_port = self.server_address[1]
 
     def auth_url(self) -> str:
         """Return initial authenticated loopback URL preferring 127.0.0.1."""
         return f"http://127.0.0.1:{self.bound_port}/?token={self.session_token}"
+
+    def begin_mutation(self) -> bool:
+        """Reserve an active-mutation slot unless shutdown has already started."""
+        with self._inflight_lock:
+            if self._shutting_down:
+                return False
+            self._inflight_mutations += 1
+            return True
+
+    def end_mutation(self) -> None:
+        """Release an active-mutation slot and notify any draining shutdown waiter."""
+        with self._inflight_cond:
+            if self._inflight_mutations > 0:
+                self._inflight_mutations -= 1
+            if self._inflight_mutations == 0:
+                self._inflight_cond.notify_all()
+
+    def request_shutdown(self) -> None:
+        """Trigger idempotent accept-loop shutdown without killing active mutations."""
+        with self._inflight_lock:
+            already = self._shutting_down
+            self._shutting_down = True
+        if not already:
+            threading.Thread(target=self.shutdown, daemon=True).start()
+
+    def drain_mutations(self, timeout: float = 30.0) -> bool:
+        """Wait for active library mutations to complete before closing the server socket."""
+        with self._inflight_cond:
+            self._shutting_down = True
+            return self._inflight_cond.wait_for(lambda: self._inflight_mutations == 0, timeout=timeout)
 
 
 def create_studio_server(config: StudioConfig) -> StudioHTTPServer:
@@ -226,11 +268,12 @@ def create_studio_server(config: StudioConfig) -> StudioHTTPServer:
     return StudioHTTPServer(("127.0.0.1", config.port), config)
 
 
-def run_studio(server: StudioHTTPServer) -> None:
-    """Serve requests until interrupted, shutting down cleanly without a background daemon."""
+def run_studio(server: StudioHTTPServer, drain_timeout: float = 30.0) -> None:
+    """Serve requests until interrupted, draining in-flight mutations before exit."""
     try:
         server.serve_forever(poll_interval=0.25)
     finally:
+        server.drain_mutations(timeout=drain_timeout)
         server.server_close()
 
 
@@ -479,32 +522,14 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         return val
 
     def _opt_bool(self, body: dict[str, Any], key: str, default: bool | None = False) -> bool | None:
-        val = body.get(key)
-        if val is None:
+        if key not in body:
             return default
+        val = body[key]
         if not isinstance(val, bool):
             raise AgcBlockedError("INVALID_REQUEST_BODY", code=2, detail=f"Field '{key}' must be a boolean.")
         return val
 
-    def _handle_post_api(self, path: str) -> None:
-        cfg = self.server.config
-        lib_dir, roots = resolve_runtime_roots(cfg)
-        body = self._read_json_body()
-
-        if path == "/api/skills/search":
-            source = self._req_str(body, "source", reason="SOURCE_REQUIRED")
-            payload = search_skills(lib_dir, roots, self._opt_str(body, "query"), source, self._opt_str(body, "domain"))
-            self._send_json(200, payload)
-            return
-
-        if path == "/api/skills/inspect":
-            source = self._req_str(body, "source", reason="SOURCE_REQUIRED")
-            payload = inspect_skill(
-                lib_dir, roots, source, self._opt_str(body, "skill"), self._opt_str(body, "ref"), self._opt_str(body, "subpath")
-            )
-            self._send_json(200, payload)
-            return
-
+    def _dispatch_post_mutation(self, path: str, lib_dir: Path, roots: dict[str, Path], body: dict[str, Any]) -> None:
         if path == "/api/skills/install":
             source = self._req_str(body, "source", reason="SOURCE_REQUIRED")
             payload = install_skill(
@@ -541,6 +566,35 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/skills/uninstall":
             skill = self._req_str(body, "skill")
             self._send_json(200, uninstall_skill(lib_dir, roots, skill, bool(self._opt_bool(body, "keep_backup", False))))
+            return
+
+    def _handle_post_api(self, path: str) -> None:
+        cfg = self.server.config
+        lib_dir, roots = resolve_runtime_roots(cfg)
+        body = self._read_json_body()
+
+        if path in MUTATION_ENDPOINTS:
+            if not self.server.begin_mutation():
+                self._send_json(503, {"status": "BLOCKED", "reason": "SERVER_SHUTTING_DOWN", "is_authorization_or_pass": False})
+                return
+            try:
+                self._dispatch_post_mutation(path, lib_dir, roots, body)
+            finally:
+                self.server.end_mutation()
+            return
+
+        if path == "/api/skills/search":
+            source = self._req_str(body, "source", reason="SOURCE_REQUIRED")
+            payload = search_skills(lib_dir, roots, self._opt_str(body, "query"), source, self._opt_str(body, "domain"))
+            self._send_json(200, payload)
+            return
+
+        if path == "/api/skills/inspect":
+            source = self._req_str(body, "source", reason="SOURCE_REQUIRED")
+            payload = inspect_skill(
+                lib_dir, roots, source, self._opt_str(body, "skill"), self._opt_str(body, "ref"), self._opt_str(body, "subpath")
+            )
+            self._send_json(200, payload)
             return
 
         if path == "/api/skills/verify":

@@ -106,7 +106,7 @@ def main(argv: list[str] | None = None) -> int:
     print(json.dumps(startup_info), flush=True)
 
     def _handle_sig(_signum: int, _frame: object) -> None:
-        threading.Thread(target=server.shutdown, daemon=True).start()
+        server.request_shutdown()
 
     signals = [signal.SIGINT, signal.SIGTERM]
     if hasattr(signal, "SIGHUP"):

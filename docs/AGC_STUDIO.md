@@ -30,7 +30,7 @@ Closing AGC Studio **never** interrupts `agc` CLI commands or any AI agent (`Ant
 3. **Ephemeral Token + `HttpOnly` Cookie + CSRF:**
    - Each server process generates a fresh 256-bit `secrets.token_urlsafe(32)` token plus a random `secrets.token_urlsafe(24)` CSRF secret.
    - Visiting `/?token=<session_token>` sets an `HttpOnly; SameSite=Strict` session cookie via `302` redirect to `/`.
-   - All `POST /api/...` mutations require **both** the authenticated session cookie, matching loopback `Origin` header (`403 FORBIDDEN_ORIGIN`), and matching `X-AGC-CSRF` header validated via `hmac.compare_digest` (`403 CSRF_TOKEN_INVALID`).
+   - All `POST /api/...` mutations require authentication (either the `agc_studio_session` cookie or `X-AGC-Token` header), a matching `X-AGC-CSRF` header validated via `hmac.compare_digest` (`403 CSRF_TOKEN_INVALID`), and — whenever an `Origin` header is present — a matching loopback `Origin` (`http://127.0.0.1:<port>` or `http://localhost:<port>`, else `403 FORBIDDEN_ORIGIN`).
 4. **Content Security Policy:** Responses set strict CSP (`default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'`) and `X-Content-Type-Options: nosniff`.
 5. **Safe Bundle File Inspection:** `/api/skills/<name>/files` and `/api/skills/<name>/file?path=...` resolve files strictly through `agc_core.resolver.resolve_safe_path`, rejecting `..` traversal (`403 PATH_TRAVERSAL_BLOCKED`) and out-of-root symlinks (`403 UNSAFE_SYMLINK`), and cap file previews at 256 KiB.
 6. **Governance & External Protection Preserved:**
