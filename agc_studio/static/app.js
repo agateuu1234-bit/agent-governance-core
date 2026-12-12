@@ -25,6 +25,7 @@
     discoverDomain: "",
     discoverResults: null,
     inspectedSkill: null,
+    inspectedSourceInput: "",
     workflowsData: null,
     selectedWorkflow: null,
     workflowDoc: null,
@@ -273,13 +274,22 @@
     root.appendChild(kpis);
 
     const grid = el("div", { className: "grid-2" });
+    const consistency = ov.release_consistency;
+    const versionNodes = [el("span", { text: ov.installed_version || "Isolated / Custom Library" })];
+    if (consistency && !consistency.consistent) {
+      const reasons = (consistency.mismatches || []).join("; ") || "Release mismatch detected";
+      versionNodes.push(" ");
+      versionNodes.push(pill("Mismatch: " + reasons, "warn"));
+    }
     const libCard = el("div", { className: "card" }, [
       el("h2", { text: "Central Library & Trusted Source Roots" }),
       el("div", { className: "kv-grid" }, [
+        el("div", { className: "kv-key", text: "Package Version" }),
+        el("code", { text: ov.package_version || "0.3.1" }),
         el("div", { className: "kv-key", text: "Library Path" }),
         el("code", { text: ov.library_path }),
         el("div", { className: "kv-key", text: "Installed Version" }),
-        el("span", { text: ov.installed_version || "Isolated / Custom Library" }),
+        el("span", null, versionNodes),
         el("div", { className: "kv-key", text: "Pinned Commit" }),
         el("code", { text: ov.pinned_commit || "N/A" }),
       ]),
@@ -612,19 +622,119 @@
     const srcIn = el("input", { type: "text", placeholder: "owner/repo, https://..., or local dir", value: state.discoverSource, style: "min-width:280px;" });
     const qIn = el("input", { type: "text", placeholder: "Optional keyword filter", value: state.discoverQuery });
     const domIn = el("input", { type: "text", placeholder: "Optional domain", value: state.discoverDomain });
+    const resultsHost = el("div");
+
+    const renderResults = () => {
+      clear(resultsHost);
+      if (state.discoverResults) {
+        const res = state.discoverResults;
+        const card = el("div", { className: "card" }, [
+          el("h2", { text: "Found " + res.count + " Skill(s) in " + res.source }),
+          el("div", { className: "small muted", style: "margin-bottom:8px;", text: "Commit: " + (res.commit || "local directory") }),
+          el("table", null, [
+            el("thead", null, [el("tr", null, [el("th", { text: "Name" }), el("th", { text: "Version" }), el("th", { text: "License" }), el("th", { text: "Subpath" }), el("th", { text: "Action" })])]),
+            el("tbody", null, (res.skills || []).map((sk) => el("tr", null, [
+              el("td", null, [el("strong", { text: sk.name }), el("div", { className: "small muted", text: sk.description || "" })]),
+              el("td", null, [el("code", { text: sk.version })]),
+              el("td", null, [pill(sk.license + " (" + sk.license_class + ")", sk.license_class === "permissive" ? "ok" : sk.license_class === "restricted" ? "err" : "warn")]),
+              el("td", null, [el("code", { text: sk.subpath })]),
+              el("td", null, [el("button", {
+                className: "btn btn-sm btn-primary",
+                text: "Inspect",
+                onClick: async () => {
+                  const inspectedSrc = state.discoverSource;
+                  try {
+                    state.inspectedSkill = await apiPost("/api/skills/inspect", {
+                      source: inspectedSrc,
+                      skill: sk.name,
+                      subpath: sk.subpath,
+                      ref: (sk.source_type === "git" && sk.commit) ? sk.commit : (res.commit || null),
+                    });
+                    state.inspectedSourceInput = inspectedSrc;
+                    renderResults();
+                  } catch (err) { handleError("Inspect failed", err); }
+                },
+              })]),
+            ]))),
+          ]),
+        ]);
+        resultsHost.appendChild(card);
+      }
+
+      if (state.inspectedSkill && state.inspectedSkill.skill) {
+        const sk = state.inspectedSkill.skill;
+        const findings = sk.security_findings || [];
+        const allowChk = el("input", { type: "checkbox" });
+        const card = el("div", { className: "card" }, [
+          el("h2", { text: "Pre-Install Inspection: " + sk.name }),
+          el("div", { className: "kv-grid" }, [
+            el("div", { className: "kv-key", text: "Source" }), el("code", { text: sk.source }),
+            el("div", { className: "kv-key", text: "Commit / Subpath" }), el("code", { text: (sk.commit || "local") + " · " + sk.subpath }),
+            el("div", { className: "kv-key", text: "Version" }), el("code", { text: sk.version }),
+            el("div", { className: "kv-key", text: "License" }), el("span", { text: sk.license + " (" + sk.license_class + ", from " + sk.license_source + ")" }),
+            el("div", { className: "kv-key", text: "Package SHA256" }), el("code", { text: sk.package_sha256 }),
+            el("div", { className: "kv-key", text: "Files / Scripts" }), el("span", { text: sk.file_count + " file(s) · scripts: " + ((sk.script_files && sk.script_files.length) ? sk.script_files.join(", ") : "None") }),
+            el("div", { className: "kv-key", text: "Security Scan" }),
+            findings.length ? pill(findings.length + " finding(s): " + JSON.stringify(findings), "err") : pill("0 static risk findings", "ok"),
+          ]),
+        ]);
+        if (sk.license_class === "unknown") {
+          card.appendChild(el("label", { className: "row-wrap small", style: "margin:8px 0;" }, [
+            allowChk,
+            el("span", { text: "Explicit opt-in: install unknown-license skill (--allow-unlicensed; does NOT grant copyright permission)" }),
+          ]));
+        }
+        card.appendChild(el("button", {
+          className: "btn btn-primary",
+          text: "Install Single Skill to Central Library",
+          onClick: async () => {
+            try {
+              const installed = await apiPost("/api/skills/install", {
+                source: sk.source,
+                skill: sk.name,
+                subpath: sk.subpath,
+                ref: sk.source_type === "git" ? (sk.commit || null) : null,
+                expected_package_sha256: sk.package_sha256,
+                allow_unlicensed: allowChk.checked,
+              });
+              showAlert("ok", "Installed " + sk.name + " into Central Library", { commit: installed.skill.commit, package_sha256: installed.skill.package_sha256 });
+              await refreshAll(false);
+            } catch (err) {
+              if (err && (err.code === "INSPECTED_PACKAGE_MISMATCH" || err.code === "INSPECTED_COMMIT_MISMATCH" || err.code === "SOURCE_FETCH_FAILED")) {
+                state.inspectedSkill = null;
+                state.inspectedSourceInput = "";
+                renderResults();
+              }
+              handleError("Install blocked", err);
+            }
+          },
+        }));
+        resultsHost.appendChild(card);
+      }
+    };
+
+    srcIn.addEventListener("input", () => {
+      if (state.inspectedSkill && srcIn.value.trim() !== state.inspectedSourceInput) {
+        state.inspectedSkill = null;
+        state.inspectedSourceInput = "";
+        renderResults();
+        showAlert("warn", "Source input changed; re-search and re-inspect before installing.");
+      }
+    });
 
     const runSearch = async () => {
       state.discoverSource = srcIn.value.trim();
       state.discoverQuery = qIn.value.trim();
       state.discoverDomain = domIn.value.trim();
       state.inspectedSkill = null;
+      state.inspectedSourceInput = "";
       try {
         state.discoverResults = await apiPost("/api/skills/search", {
           source: state.discoverSource,
           query: state.discoverQuery || null,
           domain: state.discoverDomain || null,
         });
-        renderDiscover();
+        renderResults();
       } catch (err) { handleError("Source search failed", err); }
     };
 
@@ -632,80 +742,8 @@
       srcIn, qIn, domIn,
       el("button", { className: "btn btn-primary", text: "Search Source", onClick: runSearch }),
     ]));
-
-    if (state.discoverResults) {
-      const res = state.discoverResults;
-      const card = el("div", { className: "card" }, [
-        el("h2", { text: "Found " + res.count + " Skill(s) in " + res.source }),
-        el("div", { className: "small muted", style: "margin-bottom:8px;", text: "Commit: " + (res.commit || "local directory") }),
-        el("table", null, [
-          el("thead", null, [el("tr", null, [el("th", { text: "Name" }), el("th", { text: "Version" }), el("th", { text: "License" }), el("th", { text: "Subpath" }), el("th", { text: "Action" })])]),
-          el("tbody", null, (res.skills || []).map((sk) => el("tr", null, [
-            el("td", null, [el("strong", { text: sk.name }), el("div", { className: "small muted", text: sk.description || "" })]),
-            el("td", null, [el("code", { text: sk.version })]),
-            el("td", null, [pill(sk.license + " (" + sk.license_class + ")", sk.license_class === "permissive" ? "ok" : sk.license_class === "restricted" ? "err" : "warn")]),
-            el("td", null, [el("code", { text: sk.subpath })]),
-            el("td", null, [el("button", {
-              className: "btn btn-sm btn-primary",
-              text: "Inspect",
-              onClick: async () => {
-                try {
-                  state.inspectedSkill = await apiPost("/api/skills/inspect", {
-                    source: state.discoverSource,
-                    skill: sk.name,
-                    subpath: sk.subpath,
-                  });
-                  renderDiscover();
-                } catch (err) { handleError("Inspect failed", err); }
-              },
-            })]),
-          ]))),
-        ]),
-      ]);
-      root.appendChild(card);
-    }
-
-    if (state.inspectedSkill && state.inspectedSkill.skill) {
-      const sk = state.inspectedSkill.skill;
-      const findings = sk.security_findings || [];
-      const allowChk = el("input", { type: "checkbox" });
-      const card = el("div", { className: "card" }, [
-        el("h2", { text: "Pre-Install Inspection: " + sk.name }),
-        el("div", { className: "kv-grid" }, [
-          el("div", { className: "kv-key", text: "Source" }), el("code", { text: sk.source }),
-          el("div", { className: "kv-key", text: "Commit / Subpath" }), el("code", { text: (sk.commit || "local") + " · " + sk.subpath }),
-          el("div", { className: "kv-key", text: "Version" }), el("code", { text: sk.version }),
-          el("div", { className: "kv-key", text: "License" }), el("span", { text: sk.license + " (" + sk.license_class + ", from " + sk.license_source + ")" }),
-          el("div", { className: "kv-key", text: "Package SHA256" }), el("code", { text: sk.package_sha256 }),
-          el("div", { className: "kv-key", text: "Files / Scripts" }), el("span", { text: sk.file_count + " file(s) · scripts: " + ((sk.script_files && sk.script_files.length) ? sk.script_files.join(", ") : "None") }),
-          el("div", { className: "kv-key", text: "Security Scan" }),
-          findings.length ? pill(findings.length + " finding(s): " + JSON.stringify(findings), "err") : pill("0 static risk findings", "ok"),
-        ]),
-      ]);
-      if (sk.license_class === "unknown") {
-        card.appendChild(el("label", { className: "row-wrap small", style: "margin:8px 0;" }, [
-          allowChk,
-          el("span", { text: "Explicit opt-in: install unknown-license skill (--allow-unlicensed; does NOT grant copyright permission)" }),
-        ]));
-      }
-      card.appendChild(el("button", {
-        className: "btn btn-primary",
-        text: "Install Single Skill to Central Library",
-        onClick: async () => {
-          try {
-            const installed = await apiPost("/api/skills/install", {
-              source: state.discoverSource,
-              skill: sk.name,
-              subpath: sk.subpath,
-              allow_unlicensed: allowChk.checked,
-            });
-            showAlert("ok", "Installed " + sk.name + " into Central Library", { commit: installed.skill.commit, package_sha256: installed.skill.package_sha256 });
-            await refreshAll(false);
-          } catch (err) { handleError("Install blocked", err); }
-        },
-      }));
-      root.appendChild(card);
-    }
+    root.appendChild(resultsHost);
+    renderResults();
   }
 
   async function selectWorkflow(name) {
@@ -897,12 +935,17 @@
       el("div", { className: "kv-grid" }, [
         el("div", { className: "kv-key", text: "Installed / Version" }), el("span", { text: ag.installed ? (ag.version || ag.binary_path) : "Not found on PATH" }),
         el("div", { className: "kv-key", text: ag.native_entry_label }), el("code", { text: ag.native_entry_path + " [" + ag.native_entry_state.kind + "]" }),
+        el("div", { className: "kv-key", text: "Entry Source" }), el("code", { text: ag.entry_path_source || "default" }),
         el("div", { className: "kv-key", text: "AGC Entry Wired" }), pill(ag.agc_wired ? "Yes" : "No", ag.agc_wired ? "ok" : "warn"),
+        el("div", { className: "kv-key", text: "Current Env Verification" }),
+        (ag.current_env_verification && ag.current_env_verification.verified)
+          ? pill("Verified", "ok")
+          : pill("Unverified (" + ((ag.current_env_verification && ag.current_env_verification.reasons && ag.current_env_verification.reasons.length) ? ag.current_env_verification.reasons.join(", ") : "no_current_evidence") + ")", "warn"),
         el("div", { className: "kv-key", text: "CLI Path" }), el("code", { text: ag.cli_path + (ag.cli_exists ? " (exists)" : " (missing)") }),
         el("div", { className: "kv-key", text: "Integration Skill" }), el("code", { text: ag.integration_skill_path }),
         el("div", { className: "kv-key", text: "Central Library" }), el("code", { text: ag.central_library_path }),
       ]),
-      el("h3", { text: "Verified Capabilities", style: "margin-top:10px;" }),
+      el("h3", { text: "Historical Harness Evidence (Not Current-Env Proof)", style: "margin-top:10px;" }),
       el("ul", { className: "small" }, (ag.verified_capabilities || []).map((x) => el("li", { text: x }))),
       el("h3", { text: "Unverified / Pending" }),
       el("ul", { className: "small muted" }, (ag.unverified_capabilities || []).map((x) => el("li", { text: x }))),

@@ -3,5 +3,6 @@ from __future__ import annotations
 
 from .server import StudioConfig, create_studio_server, run_studio
 
-__all__ = ["StudioConfig", "create_studio_server", "run_studio"]
-__version__ = "0.1.0"
+from agc_core.version import __version__
+
+__all__ = ["StudioConfig", "__version__", "create_studio_server", "run_studio"]

@@ -49,7 +49,7 @@ def _inspect_top_level(argv: list[str]) -> tuple[bool, bool, bool, set[str]]:
     i = 0
     while i < len(argv):
         tok = argv[i]
-        if tok in {"-h", "--help"}:
+        if tok in {"-h", "--help", "--version"}:
             return True, False, has_explicit_library, explicit_aliases
         if tok in _SUBCOMMANDS:
             return False, False, has_explicit_library, explicit_aliases

@@ -18,7 +18,8 @@
 | **Track B (`WP-TB-01`)** | `AGC Central Skills Lifecycle Management` (`skills_manager`, `skills-lock.json`, `computedHash`, license/security/ownership gates, atomic staging & rollback) | `main` (`e51fa49`) | **`DONE (MERGED PR #2)`** |
 | **Native Integration Semantics** | Shared `skills/agc-integration/SKILL.md` on-demand loading & recovery precedence alignment (paired with global `GEMINI.md` / `AGENTS.md`) | `main` (`d8c5ee2`) | **`DONE (MERGED PR #3, v0.2.1)`** |
 | **Minimal Native Entry & Default CLI** | `examples/integrations/agc-wrapper.py` (`--library` / `--source-root` defaults via `INSTALL_MANIFEST.json`) & direct `stable current` doc semantics | `main` (`f50af98`) | **`DONE (MERGED PR #5 & #6, v0.2.2)`** |
-| **Track C (`WP-TC-01`)** | `AGC Studio GUI MVP` (`agc_studio/` stdlib localhost desktop UI reusing `agc_core` directly, 7 views, read-only diagnostics) | `feat/track-c-agc-studio-gui` (PR #4) | **`CLOSURE_READY`** |
+| **Track C (`WP-TC-01`)** | `AGC Studio GUI MVP` (`agc_studio/` stdlib localhost desktop UI reusing `agc_core` directly, 7 views, read-only diagnostics) | `main` (`649cb90`) | **`DONE (MERGED PR #4, v0.3)`** |
+| **Hardening (`WP-V031-01`)** | `AGC v0.3.1 Correctness & Hardening Closure` (inspect-to-install commit/hash pinning, fail-closed agent diagnostics, bounded previews, strict Origin precedence, `agc-release.py`, `0.3.1` version single-source, git clone shutdown cancellation) | `fix/agc-v031-hardening` | **`IN_PROGRESS (PRE-PR)`** |
 
 ---
 

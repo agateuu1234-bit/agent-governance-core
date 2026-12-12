@@ -126,6 +126,110 @@ class InstallPreviewRollbackTests(unittest.TestCase):
         self.assertEqual(self.existing_rule.read_text(encoding="utf-8"), "# Existing Project Rule\nKeep concise code.\n")
         self.assertEqual((self.user_skills / "SKILL.md").read_text(encoding="utf-8"), "---\nname: custom-user-skill\ndescription: Pre-existing user skill.\n---\n# Keep me intact\n")
 
+    def test_release_activate_and_rollback_preserves_library_and_syncs_launchers(self) -> None:
+        from agc_core.version import __version__
+
+        rel_script = REPO_ROOT / "examples" / "integrations" / "agc-release.py"
+        root = self.tmp / "release_root"
+        agc_home = root / "agc_home"
+        bin_dir = root / "bin"
+        app_dir = root / "Applications"
+        lib_dir = agc_home / "library"
+        shutil.copytree(REPO_ROOT / "examples" / "library", lib_dir)
+        ext_dir = root / "ext"
+        (ext_dir / "ext-demo").mkdir(parents=True)
+        (ext_dir / "ext-demo" / "SKILL.md").write_text("---\nname: ext-demo\ndescription: Ext.\n---\n# Ext\n", encoding="utf-8")
+
+        def _make_release(name: str, ver: str, with_studio: bool) -> Path:
+            rdir = agc_home / "releases" / name
+            shutil.copytree(REPO_ROOT / "agc_core", rdir / "agc_core")
+            (rdir / "agc_core" / "version.py").write_text(f'__version__ = "{ver}"\n', encoding="utf-8")
+            shutil.copytree(REPO_ROOT / "examples", rdir / "examples")
+            shutil.copytree(REPO_ROOT / "skills", rdir / "skills")
+            if with_studio:
+                shutil.copytree(REPO_ROOT / "agc_studio", rdir / "agc_studio")
+            return rdir
+
+        r022 = _make_release("v0.2.2-9c97910", "0.2.2", with_studio=False)
+        r030 = _make_release("v0.3-649cb90", "0.3.0-studio-gui", with_studio=True)
+        r031 = _make_release("v0.3.1-testsha", __version__, with_studio=True)
+        # Missing-snapshot test release
+        _make_release("v0.0.0-nosnap", "0.0.0", with_studio=False)
+
+        # Seed active v0.3-649cb90 state + snapshots for v0.2.2 and v0.3
+        (agc_home / "current").symlink_to(r030)
+        base_manifest = {
+            "installed_version": "0.3.0-studio-gui",
+            "pinned_merge_commit": "649cb90",
+            "read_only_source_roots": {"ext": str(ext_dir)},
+            "stable_release_symlink": {"link": str(agc_home / "current"), "target": str(r030)},
+        }
+        (agc_home / "INSTALL_MANIFEST.json").write_text(json.dumps(base_manifest, indent=2) + "\n", encoding="utf-8")
+        v022_manifest = dict(base_manifest, installed_version="0.2.2", pinned_merge_commit="9c97910")
+        v022_src = root / "v022_manifest.json"
+        v022_src.write_text(json.dumps(v022_manifest, indent=2) + "\n", encoding="utf-8")
+
+        common = ["--agc-home", str(agc_home), "--bin-dir", str(bin_dir), "--app-dir", str(app_dir)]
+        snap_030 = subprocess.run([sys.executable, str(rel_script), *common, "snapshot", "--release", "v0.3-649cb90"], capture_output=True, text=True, check=True)
+        self.assertEqual(json.loads(snap_030.stdout)["status"], "SNAPSHOTTED")
+        snap_022 = subprocess.run([sys.executable, str(rel_script), *common, "snapshot", "--release", "v0.2.2-9c97910", "--manifest", str(v022_src)], capture_output=True, text=True, check=True)
+        self.assertEqual(json.loads(snap_022.stdout)["status"], "SNAPSHOTTED")
+
+        # Activate v0.3.1 -> current, manifest, agc --version, agc-studio --version, and launchers match
+        act = subprocess.run(
+            [sys.executable, str(rel_script), *common, "activate", "--release", "v0.3.1-testsha", "--commit", "deadbeef"],
+            capture_output=True, text=True, check=True,
+        )
+        act_pay = json.loads(act.stdout)
+        self.assertEqual(act_pay["status"], "ACTIVATED")
+        self.assertEqual(act_pay["installed_version"], __version__)
+        self.assertTrue((bin_dir / "agc-studio").is_file())
+        self.assertTrue((agc_home / "AGC Studio.command").is_file())
+        self.assertTrue((app_dir / "AGC Studio.app" / "Contents" / "MacOS" / "agc-studio-launcher").is_file())
+
+        env = dict(os.environ, AGC_HOME=str(agc_home))
+        cli_ver = subprocess.run([str(bin_dir / "agc"), "--version"], capture_output=True, text=True, env=env, check=True)
+        self.assertIn(__version__, cli_ver.stdout)
+        studio_ver = subprocess.run([str(bin_dir / "agc-studio"), "--version"], capture_output=True, text=True, env=env, check=True)
+        self.assertIn(__version__, studio_ver.stdout)
+
+        # Install a skill into central library while on v0.3.1
+        sk_src = root / "skill_src" / "kept-skill"
+        sk_src.mkdir(parents=True)
+        (sk_src / "LICENSE").write_text("MIT License\n", encoding="utf-8")
+        (sk_src / "SKILL.md").write_text("---\nname: kept-skill\ndescription: Kept.\nversion: 1.0.0\n---\n# Kept\n", encoding="utf-8")
+        inst = subprocess.run(
+            [str(bin_dir / "agc"), "skill", "install", "--source", str(sk_src.parent), "--skill", "kept-skill"],
+            capture_output=True, text=True, env=env, check=True,
+        )
+        self.assertEqual(json.loads(inst.stdout)["status"], "INSTALLED")
+
+        # Roll back to v0.3-649cb90 -> manifest/current match v0.3, Studio stays present, kept-skill remains VERIFIED
+        rb_030 = subprocess.run([sys.executable, str(rel_script), *common, "rollback", "--to", "v0.3-649cb90"], capture_output=True, text=True, check=True)
+        self.assertEqual(json.loads(rb_030.stdout)["installed_version"], "0.3.0-studio-gui")
+        self.assertEqual((agc_home / "current").resolve(), r030.resolve())
+        self.assertTrue((bin_dir / "agc-studio").is_file())
+        ver_after_030 = subprocess.run([str(bin_dir / "agc"), "skill", "verify"], capture_output=True, text=True, env=env, check=True)
+        self.assertEqual(json.loads(ver_after_030.stdout)["status"], "VERIFIED")
+        self.assertIn("kept-skill", json.loads((lib_dir / "skills-lock.json").read_text(encoding="utf-8"))["skills"])
+
+        # Roll back to pre-GUI v0.2.2 -> agc-studio & macOS launchers cleanly removed, library kept-skill STILL VERIFIED
+        rb_022 = subprocess.run([sys.executable, str(rel_script), *common, "rollback", "--to", "v0.2.2-9c97910"], capture_output=True, text=True, check=True)
+        rb_022_pay = json.loads(rb_022.stdout)
+        self.assertFalse(rb_022_pay["studio_enabled"])
+        self.assertEqual((agc_home / "current").resolve(), r022.resolve())
+        self.assertFalse((bin_dir / "agc-studio").exists())
+        self.assertFalse((agc_home / "AGC Studio.command").exists())
+        self.assertFalse((app_dir / "AGC Studio.app").exists())
+        ver_after_022 = subprocess.run([str(bin_dir / "agc"), "skill", "verify"], capture_output=True, text=True, env=env, check=True)
+        self.assertEqual(json.loads(ver_after_022.stdout)["status"], "VERIFIED")
+
+        # Fail closed when target release lacks a manifest snapshot
+        rb_miss = subprocess.run([sys.executable, str(rel_script), *common, "rollback", "--to", "v0.0.0-nosnap"], capture_output=True, text=True, check=False)
+        self.assertEqual(rb_miss.returncode, 1)
+        self.assertIn("MISSING_MANIFEST_SNAPSHOT", rb_miss.stderr)
+        self.assertEqual((agc_home / "current").resolve(), r022.resolve())
+
 
 if __name__ == "__main__":
     unittest.main()

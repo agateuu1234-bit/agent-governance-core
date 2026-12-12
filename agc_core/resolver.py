@@ -65,7 +65,14 @@ def _read_bytes_safe(path: Path) -> bytes:
 
 
 def _sha256(path: Path) -> str:
-    return hashlib.sha256(_read_bytes_safe(path)).hexdigest()
+    h = hashlib.sha256()
+    try:
+        with path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                h.update(chunk)
+    except OSError as exc:
+        raise AgcBlockedError("IO_ERROR", detail=str(exc)) from exc
+    return h.hexdigest()
 
 
 def _collect_package_files(

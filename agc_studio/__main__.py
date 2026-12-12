@@ -11,6 +11,7 @@ import threading
 import webbrowser
 
 from agc_core.resolver import AgcBlockedError
+from agc_core.version import __version__
 
 from .diagnostics import load_manifest_summary
 from .server import ALLOWED_LOOPBACK_HOSTS, StudioConfig, create_studio_server, run_studio
@@ -59,7 +60,8 @@ def _open_window_or_browser(url: str, window_mode: bool) -> None:
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="agc-studio", description="AGC Studio — Optional local desktop governance management UI.")
+    p = argparse.ArgumentParser(prog="agc-studio", description=f"AGC Studio v{__version__} — Optional local desktop governance management UI.")
+    p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     p.add_argument("--library", type=Path, default=_default_library_path(), help="Path to central governance library.")
     p.add_argument("--source-root", action="append", default=[], help="Trusted external root mapping as alias=/abs/path.")
     p.add_argument("--manifest", type=Path, help="Optional INSTALL_MANIFEST.json path.")
@@ -117,8 +119,8 @@ def main(argv: list[str] | None = None) -> int:
     if not args.no_browser:
         threading.Timer(0.15, _open_window_or_browser, args=(url, args.window)).start()
 
-    run_studio(server)
-    return 0
+    drained = run_studio(server)
+    return 0 if drained else 1
 
 
 if __name__ == "__main__":

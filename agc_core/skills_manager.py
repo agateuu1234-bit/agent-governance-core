@@ -10,7 +10,9 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
+import threading
 import time
 from typing import Any
 import uuid
@@ -66,6 +68,7 @@ SECURITY_RULES: tuple[tuple[str, re.Pattern[str], bool], ...] = (
 SCRIPT_EXTS = frozenset({".sh", ".bash", ".zsh", ".py", ".js", ".ts", ".mjs", ".cjs", ".rb", ".ps1"})
 SKILL_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$")
 COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 MAX_BACKUP_REVISIONS = 10
 MAX_SCAN_BYTES = 1024 * 1024
 
@@ -173,39 +176,121 @@ def _git_env() -> dict[str, str]:
     }
 
 
-def _run_git(args: list[str], cwd: Path | None = None) -> str:
+def _normalize_expected_sha256(expected: str | None) -> str | None:
+    if expected is None:
+        return None
+    if not isinstance(expected, str) or not SHA256_HEX_RE.match(expected.strip()):
+        raise AgcBlockedError(
+            "INVALID_EXPECTED_HASH",
+            code=2,
+            expected_package_sha256=expected,
+            detail="expected_package_sha256 must be a 64-character hex SHA-256 digest.",
+        )
+    return expected.strip().lower()
+
+
+def _terminate_process_group(proc: subprocess.Popen[str]) -> None:
+    try:
+        if hasattr(os, "killpg"):
+            os.killpg(proc.pid, signal.SIGTERM)
+        else:
+            proc.terminate()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=0.3)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        if hasattr(os, "killpg"):
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=0.5)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _run_git(
+    args: list[str],
+    cwd: Path | None = None,
+    cancel_event: threading.Event | None = None,
+) -> str:
     git_bin = "/usr/bin/git" if Path("/usr/bin/git").is_file() else "git"
     cmd = [git_bin, "-c", "core.hooksPath=/dev/null", "-c", "core.autocrlf=false"]
     if cwd is not None:
         cmd.extend(["-C", str(cwd)])
     cmd.extend(args)
+    if cancel_event is None:
+        try:
+            res = subprocess.run(cmd, env=_git_env(), capture_output=True, text=True, check=False)
+        except OSError as exc:
+            raise AgcBlockedError("GIT_EXECUTION_FAILED", detail=str(exc)) from exc
+        if res.returncode != 0:
+            raise AgcBlockedError("SOURCE_FETCH_FAILED", detail=(res.stderr or res.stdout).strip())
+        return res.stdout.strip()
+
+    if cancel_event.is_set():
+        raise AgcBlockedError("OPERATION_CANCELLED", detail="Git operation cancelled before launch.")
     try:
-        res = subprocess.run(cmd, env=_git_env(), capture_output=True, text=True, check=False)
+        proc = subprocess.Popen(
+            cmd,
+            env=_git_env(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
     except OSError as exc:
         raise AgcBlockedError("GIT_EXECUTION_FAILED", detail=str(exc)) from exc
-    if res.returncode != 0:
-        raise AgcBlockedError("SOURCE_FETCH_FAILED", detail=(res.stderr or res.stdout).strip())
-    return res.stdout.strip()
+
+    while True:
+        if cancel_event.is_set():
+            _terminate_process_group(proc)
+            try:
+                proc.communicate(timeout=0.5)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            raise AgcBlockedError("OPERATION_CANCELLED", detail="Git fetch aborted due to server shutdown.")
+        try:
+            stdout, stderr = proc.communicate(timeout=0.05)
+            break
+        except subprocess.TimeoutExpired:
+            continue
+    if proc.returncode != 0:
+        raise AgcBlockedError("SOURCE_FETCH_FAILED", detail=(stderr or stdout).strip())
+    return stdout.strip()
 
 
-def _fetch_source_to_dir(source: str, dest: Path, ref: str | None) -> tuple[str, str, str | None]:
+def _fetch_source_to_dir(
+    source: str,
+    dest: Path,
+    ref: str | None,
+    cancel_event: threading.Event | None = None,
+) -> tuple[str, str, str | None]:
     norm_src, src_type = _normalize_git_source(source)
     local_dir = Path(norm_src[7:] if norm_src.startswith("file://") else norm_src)
     if src_type == "local" and not (local_dir / ".git").exists():
         if ref:
             raise AgcBlockedError("REF_REQUIRES_GIT_SOURCE", source=source, ref=ref)
+        if cancel_event is not None and cancel_event.is_set():
+            raise AgcBlockedError("OPERATION_CANCELLED", detail="Local copy cancelled before staging.")
         shutil.copytree(local_dir, dest, symlinks=True)
         return norm_src, "local", None
 
     clone_url = f"file://{norm_src}" if Path(norm_src).is_dir() else norm_src
     if ref and not COMMIT_SHA_RE.match(ref):
-        _run_git(["clone", "--depth", "1", "--branch", ref, clone_url, str(dest)])
+        _run_git(["clone", "--depth", "1", "--branch", ref, clone_url, str(dest)], cancel_event=cancel_event)
     elif ref:
-        _run_git(["clone", clone_url, str(dest)])
-        _run_git(["checkout", "--detach", ref], cwd=dest)
+        _run_git(["clone", clone_url, str(dest)], cancel_event=cancel_event)
+        _run_git(["checkout", "--detach", ref], cwd=dest, cancel_event=cancel_event)
     else:
-        _run_git(["clone", "--depth", "1", clone_url, str(dest)])
-    return norm_src, "git", _run_git(["rev-parse", "HEAD"], cwd=dest)
+        _run_git(["clone", "--depth", "1", clone_url, str(dest)], cancel_event=cancel_event)
+    return norm_src, "git", _run_git(["rev-parse", "HEAD"], cwd=dest, cancel_event=cancel_event)
 
 
 def _find_skills_in_tree(repo_dir: Path) -> list[tuple[Path, str, dict[str, Any]]]:
@@ -614,8 +699,11 @@ def install_skill(
     ref: str | None = None,
     subpath: str | None = None,
     allow_unlicensed: bool = False,
+    expected_package_sha256: str | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Install one third-party skill atomically into <library>/skills/<name>/ and record in skills-lock.json."""
+    expected_hash = _normalize_expected_sha256(expected_package_sha256)
     with _library_write_lock(lib_dir):
         lock = load_lockfile(lib_dir)
         stage_root = lib_dir / ".agc-staging" / f"install-{uuid.uuid4().hex}"
@@ -623,10 +711,30 @@ def install_skill(
         undo_dir: Path | None = None
         target_dir: Path | None = None
         try:
-            norm_src, src_type, commit = _fetch_source_to_dir(source, stage_root / "repo", ref)
+            norm_src, src_type, commit = _fetch_source_to_dir(
+                source, stage_root / "repo", ref, cancel_event=cancel_event
+            )
+            if ref and COMMIT_SHA_RE.match(ref) and src_type == "git":
+                if not commit or not commit.lower().startswith(ref.lower()):
+                    raise AgcBlockedError(
+                        "INSPECTED_COMMIT_MISMATCH",
+                        expected_ref=ref,
+                        actual_commit=commit,
+                        detail="Fetched commit does not match inspected commit ref.",
+                    )
             repo_dir = stage_root / "repo"
             sk_dir, rel, _ = _select_skill_from_tree(repo_dir, skill, subpath)
             meta = _validate_candidate_package(sk_dir, repo_dir, allow_unlicensed, lock, roots, lib_dir, allow_overwrite=False)
+            if expected_hash is not None and meta["package_sha256"] != expected_hash:
+                raise AgcBlockedError(
+                    "INSPECTED_PACKAGE_MISMATCH",
+                    skill=meta["name"],
+                    expected_package_sha256=expected_hash,
+                    actual_package_sha256=meta["package_sha256"],
+                    detail="Package contents changed since inspection; re-inspect before installing.",
+                )
+            if cancel_event is not None and cancel_event.is_set():
+                raise AgcBlockedError("OPERATION_CANCELLED", skill=meta["name"], detail="Install cancelled before library promotion.")
             target_dir = lib_dir / "skills" / meta["name"]
             undo_dir = _promote_dir_atomically(sk_dir, target_dir, stage_parent=lib_dir / ".agc-staging")
             entry = _build_lock_entry(meta, src_type, norm_src, rel, ref, commit, allow_unlicensed, _now_iso(), [])
@@ -708,6 +816,7 @@ def update_skill(
     ref: str | None = None,
     source_override: str | None = None,
     allow_unlicensed: bool | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Update a managed skill atomically, saving a rollback snapshot."""
     with _library_write_lock(lib_dir):
@@ -727,10 +836,14 @@ def update_skill(
         undo_dir: Path | None = None
         target_dir = lib_dir / "skills" / name
         try:
-            norm_src, src_type, commit = _fetch_source_to_dir(src_to_fetch, stage_root / "repo", use_ref)
+            norm_src, src_type, commit = _fetch_source_to_dir(
+                src_to_fetch, stage_root / "repo", use_ref, cancel_event=cancel_event
+            )
             repo_dir = stage_root / "repo"
             sk_dir, rel, _ = _select_skill_from_tree(repo_dir, name, None if source_override else cur.get("subpath"))
             meta = _validate_candidate_package(sk_dir, repo_dir, use_unlic, lock, roots, lib_dir, allow_overwrite=True)
+            if cancel_event is not None and cancel_event.is_set():
+                raise AgcBlockedError("OPERATION_CANCELLED", skill=name, detail="Update cancelled before backup and promotion.")
             snap = _snapshot_dir_to_backup(lib_dir, name, cur, verify_expected=True)
             revs, prune_paths = _plan_pruned_backups(lib_dir, name, list(cur.get("previous_revisions", [])) + [snap])
             undo_dir = _promote_dir_atomically(sk_dir, target_dir, stage_parent=lib_dir / ".agc-staging")

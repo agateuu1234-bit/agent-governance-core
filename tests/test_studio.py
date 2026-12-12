@@ -215,8 +215,11 @@ class StudioAcceptanceTests(unittest.TestCase):
         self.assertEqual(st_bad_host, 403)
         self.assertEqual(json.loads(body_host)["reason"], "FORBIDDEN_HOST")
 
-        # POST missing CSRF or cross-origin Origin rejected with 403.
-        st_no_csrf, _, body_csrf = self._raw_request("POST", "/api/skills/verify", body={}, headers={"Cookie": self.cookie})
+        # POST missing Origin or missing CSRF or cross-origin Origin rejected with 403.
+        st_no_orig, _, body_no_orig = self._raw_request("POST", "/api/skills/verify", body={}, headers={"Cookie": self.cookie, "X-AGC-CSRF": self.csrf})
+        self.assertEqual(st_no_orig, 403)
+        self.assertEqual(json.loads(body_no_orig)["reason"], "FORBIDDEN_ORIGIN")
+        st_no_csrf, _, body_csrf = self._raw_request("POST", "/api/skills/verify", body={}, headers={"Cookie": self.cookie, "Origin": f"http://127.0.0.1:{self.port}"})
         self.assertEqual(st_no_csrf, 403)
         self.assertEqual(json.loads(body_csrf)["reason"], "CSRF_TOKEN_INVALID")
         st_bad_origin, _, body_ori = self._raw_request(
@@ -484,7 +487,7 @@ class StudioAcceptanceTests(unittest.TestCase):
         self.assertEqual(st_ag, 200)
         self.assertFalse(ag["native_permissions_modified"])
         statuses = {a["id"]: a["status"] for a in ag["agents"]}
-        self.assertEqual(statuses["antigravity"], "verified")
+        self.assertEqual(statuses["antigravity"], "deployed")
         self.assertEqual(statuses["omp"], "deployed")
         self.assertEqual(statuses["codex"], "not_configured")
 
@@ -622,6 +625,451 @@ class StudioAcceptanceTests(unittest.TestCase):
                 proc.stdout.close()
             if proc.stderr is not None:
                 proc.stderr.close()
+
+    def test_06_shutdown_drain_timeout_reports_and_preserves_consistency(self) -> None:
+        import io
+        import subprocess
+        import threading
+        import time
+        from contextlib import redirect_stderr
+        from unittest import mock
+
+        from agc_core.skills_manager import verify_skills
+        from agc_studio.server import run_studio
+
+        repo = self.tmp / "slow_shutdown_repo"
+        _init_git_skill_repo(repo, "slow-shutdown-skill", "1.0.0", "MIT License\n", "slow\n")
+        cfg = StudioConfig(
+            library_dir=self.lib,
+            source_specs=[f"ext={self.ext}"],
+            manifest_path=self.home / ".local" / "share" / "agc" / "INSTALL_MANIFEST.json",
+            home_dir=self.home,
+        )
+        srv = create_studio_server(cfg)
+        client_res: dict[str, object] = {}
+        real_popen = subprocess.Popen
+
+        def slow_popen(cmd, *args, **kwargs):
+            return real_popen([sys.executable, "-c", "import time; time.sleep(10)"], *args, **kwargs)
+
+        def _client_call() -> None:
+            conn = http.client.HTTPConnection("127.0.0.1", srv.bound_port, timeout=15.0)
+            try:
+                body = json.dumps({"source": str(repo), "skill": "slow-shutdown-skill"}).encode("utf-8")
+                hdrs = {
+                    "Content-Type": "application/json",
+                    "Origin": f"http://127.0.0.1:{srv.bound_port}",
+                    "X-AGC-Token": srv.session_token,
+                    "X-AGC-CSRF": srv.csrf_token,
+                }
+                conn.request("POST", "/api/skills/install", body=body, headers=hdrs)
+                resp = conn.getresponse()
+                client_res["status"] = resp.status
+                client_res["body"] = json.loads(resp.read().decode("utf-8"))
+            finally:
+                conn.close()
+
+        def _trigger_shutdown() -> None:
+            deadline = time.monotonic() + 5.0
+            while srv.inflight_mutations == 0 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            srv.request_shutdown()
+
+        err_buf = io.StringIO()
+        client_thread = threading.Thread(target=_client_call, daemon=True)
+        killer_thread = threading.Thread(target=_trigger_shutdown, daemon=True)
+        with mock.patch("agc_core.skills_manager.subprocess.Popen", side_effect=slow_popen):
+            client_thread.start()
+            killer_thread.start()
+            with redirect_stderr(err_buf):
+                drained = run_studio(srv, drain_timeout=0.2, commit_grace=1.0)
+            client_thread.join(timeout=10.0)
+            killer_thread.join(timeout=5.0)
+
+        self.assertFalse(drained)
+        err_json = json.loads(err_buf.getvalue().strip())
+        self.assertEqual(err_json["status"], "SHUTDOWN_DRAIN_TIMEOUT")
+        self.assertEqual(client_res.get("status"), 503)
+        self.assertEqual(client_res.get("body", {}).get("reason"), "OPERATION_CANCELLED")
+        self.assertFalse((self.lib / "skills" / "slow-shutdown-skill").exists())
+        staging_left = list((self.lib / ".agc-staging").iterdir()) if (self.lib / ".agc-staging").exists() else []
+        self.assertEqual(staging_left, [])
+        vcode, vpay = verify_skills(self.lib, {"library": self.lib, "ext": self.ext}, None)
+        self.assertEqual(vcode, 0, vpay)
+
+    def test_07_http_origin_cookie_and_token_precedence_boundaries(self) -> None:
+        origin = f"http://127.0.0.1:{self.port}"
+        payload = {"skill": "nonexistent-skill"}
+
+        # Cookie auth: missing, empty, "null", and cross-origin Origin MUST all fail 403 FORBIDDEN_ORIGIN
+        for hdrs in (
+            {"Cookie": self.cookie, "X-AGC-CSRF": self.csrf},
+            {"Cookie": self.cookie, "X-AGC-CSRF": self.csrf, "Origin": ""},
+            {"Cookie": self.cookie, "X-AGC-CSRF": self.csrf, "Origin": "null"},
+            {"Cookie": self.cookie, "X-AGC-CSRF": self.csrf, "Origin": "http://evil.example"},
+        ):
+            st, _, raw = self._raw_request("POST", "/api/skills/verify", payload, headers=hdrs)
+            self.assertEqual(st, 403, f"headers={hdrs} body={raw!r}")
+            self.assertEqual(json.loads(raw.decode("utf-8"))["reason"], "FORBIDDEN_ORIGIN")
+
+        # Cookie + X-AGC-Token together still enforce strict cookie Origin check
+        st_both, _, raw_both = self._raw_request(
+            "POST",
+            "/api/skills/verify",
+            payload,
+            headers={
+                "Cookie": self.cookie,
+                "X-AGC-Token": self.server.session_token,
+                "X-AGC-CSRF": self.csrf,
+            },
+        )
+        self.assertEqual(st_both, 403)
+        self.assertEqual(json.loads(raw_both.decode("utf-8"))["reason"], "FORBIDDEN_ORIGIN")
+
+        # Cookie + same-origin Origin + valid CSRF succeeds
+        st_ok, _, raw_ok = self._raw_request(
+            "POST",
+            "/api/skills/verify",
+            {"skill": None},
+            headers={"Cookie": self.cookie, "X-AGC-CSRF": self.csrf, "Origin": origin},
+        )
+        self.assertEqual(st_ok, 200, raw_ok)
+
+        # Non-browser X-AGC-Token without Origin + valid CSRF succeeds
+        st_tok, _, raw_tok = self._raw_request(
+            "POST",
+            "/api/skills/verify",
+            {"skill": None},
+            headers={"X-AGC-Token": self.server.session_token, "X-AGC-CSRF": self.csrf},
+        )
+        self.assertEqual(st_tok, 200, raw_tok)
+
+        # X-AGC-Token without Origin + bad CSRF -> 403 CSRF_TOKEN_INVALID
+        st_csrf, _, raw_csrf = self._raw_request(
+            "POST",
+            "/api/skills/verify",
+            {"skill": None},
+            headers={"X-AGC-Token": self.server.session_token, "X-AGC-CSRF": "wrong"},
+        )
+        self.assertEqual(st_csrf, 403)
+        self.assertEqual(json.loads(raw_csrf.decode("utf-8"))["reason"], "CSRF_TOKEN_INVALID")
+
+        # X-AGC-Token with present "null" or cross-origin Origin -> 403 FORBIDDEN_ORIGIN
+        for bad_orig in ("null", "http://evil.example", ""):
+            st_bad_o, _, raw_bad_o = self._raw_request(
+                "POST",
+                "/api/skills/verify",
+                {"skill": None},
+                headers={"X-AGC-Token": self.server.session_token, "X-AGC-CSRF": self.csrf, "Origin": bad_orig},
+            )
+            self.assertEqual(st_bad_o, 403)
+            self.assertEqual(json.loads(raw_bad_o.decode("utf-8"))["reason"], "FORBIDDEN_ORIGIN")
+
+    def test_08_discover_inspect_to_install_http_consistency(self) -> None:
+        # Git Commit A inspected -> repo advances to B -> install pinned to A succeeds with A's hash
+        repo = self.tmp / "http_pin_repo"
+        commit_a = _init_git_skill_repo(repo, "http-pin", "1.0.0", "MIT License\n", "body-A\n")
+        st_s, search = self._api("POST", "/api/skills/search", {"source": str(repo)})
+        self.assertEqual(st_s, 200, search)
+        st_i, insp = self._api(
+            "POST",
+            "/api/skills/inspect",
+            {"source": str(repo), "skill": "http-pin", "subpath": search["skills"][0]["subpath"], "ref": search["commit"]},
+        )
+        self.assertEqual(st_i, 200, insp)
+        hash_a = insp["skill"]["package_sha256"]
+
+        commit_b = _commit_update(repo, "http-pin", "2.0.0", "body-B\n")
+        self.assertNotEqual(commit_a, commit_b)
+
+        # Mutated ref without re-inspect fails 409 INSPECTED_PACKAGE_MISMATCH
+        sk_subpath = search["skills"][0]["subpath"]
+        st_mis, bad = self._api(
+            "POST",
+            "/api/skills/install",
+            {
+                "source": str(repo),
+                "skill": "http-pin",
+                "subpath": sk_subpath,
+                "ref": commit_b,
+                "expected_package_sha256": hash_a,
+            },
+        )
+        self.assertEqual(st_mis, 409, bad)
+        self.assertEqual(bad["reason"], "INSPECTED_PACKAGE_MISMATCH")
+
+        # Install with inspected commit A & hash_a succeeds with commit A
+        st_inst, ok = self._api(
+            "POST",
+            "/api/skills/install",
+            {
+                "source": str(repo),
+                "skill": "http-pin",
+                "subpath": sk_subpath,
+                "ref": commit_a,
+                "expected_package_sha256": hash_a,
+            },
+        )
+        self.assertEqual(st_inst, 200, ok)
+        self.assertEqual(ok["skill"]["commit"], commit_a)
+        self.assertEqual(ok["skill"]["version"], "1.0.0")
+
+        # Local directory mutation between inspect and install -> 409 INSPECTED_PACKAGE_MISMATCH
+        local_dir = self.tmp / "http_local_dir"
+        sk_dir = local_dir / "local-http"
+        sk_dir.mkdir(parents=True)
+        (sk_dir / "LICENSE").write_text("MIT License\n", encoding="utf-8")
+        (sk_dir / "SKILL.md").write_text("---\nname: local-http\ndescription: Local HTTP skill.\nversion: 1.0.0\n---\n# Original\n", encoding="utf-8")
+        st_li, insp_l = self._api("POST", "/api/skills/inspect", {"source": str(local_dir), "skill": "local-http"})
+        self.assertEqual(st_li, 200, insp_l)
+        (sk_dir / "SKILL.md").write_text("---\nname: local-http\ndescription: Local HTTP skill.\nversion: 1.0.0\n---\n# Tampered\n", encoding="utf-8")
+        st_lfail, lfail = self._api(
+            "POST",
+            "/api/skills/install",
+            {
+                "source": str(local_dir),
+                "skill": "local-http",
+                "subpath": "local-http",
+                "expected_package_sha256": insp_l["skill"]["package_sha256"],
+            },
+        )
+        self.assertEqual(st_lfail, 409, lfail)
+        self.assertEqual(lfail["reason"], "INSPECTED_PACKAGE_MISMATCH")
+
+        # License/security gate still rejects 403 even with matching commit + hash
+        gpl_repo = self.tmp / "http_gpl"
+        c_gpl = _init_git_skill_repo(gpl_repo, "http-gpl", "1.0.0", "GNU GENERAL PUBLIC LICENSE\nVersion 3\n", "gpl\n")
+        _, insp_g = self._api("POST", "/api/skills/inspect", {"source": str(gpl_repo), "skill": "http-gpl", "ref": c_gpl})
+        st_g, g_res = self._api(
+            "POST",
+            "/api/skills/install",
+            {
+                "source": str(gpl_repo),
+                "skill": "http-gpl",
+                "subpath": insp_g["skill"]["subpath"],
+                "ref": c_gpl,
+                "expected_package_sha256": insp_g["skill"]["package_sha256"],
+            },
+        )
+        self.assertEqual(st_g, 403, g_res)
+        self.assertEqual(g_res["reason"], "RESTRICTED_LICENSE")
+
+    def test_09_agent_diagnostics_evidence_and_pi_coding_agent_dir(self) -> None:
+        from agc_core.resolver import sha256_file
+        from agc_studio.diagnostics import collect_agent_diagnostics
+
+        agc_dir = self.tmp / "diag_agc"
+        lib_dir = agc_dir / "library"
+        shutil.copytree(self.lib, lib_dir)
+        rel_v1 = agc_dir / "releases" / "v0.3.1-test"
+        skill_dir = rel_v1 / "skills" / "agc-integration"
+        skill_dir.mkdir(parents=True)
+        skill_file = skill_dir / "SKILL.md"
+        skill_file.write_text("# Shared Integration Skill\n", encoding="utf-8")
+        (agc_dir / "current").symlink_to(rel_v1)
+
+        home = self.tmp / "diag_home"
+        (home / ".local" / "bin").mkdir(parents=True)
+        (home / ".local" / "bin" / "agc").write_text("#!/bin/sh\n", encoding="utf-8")
+        gem_entry = home / ".gemini" / "config" / "GEMINI.md"
+        gem_entry.parent.mkdir(parents=True)
+        gem_entry.write_text("# GEMINI\n/Users/example/current/skills/agc-integration/SKILL.md\n", encoding="utf-8")
+
+        manifest_path = agc_dir / "INSTALL_MANIFEST.json"
+        roots = {"library": lib_dir, "ext": self.ext}
+        which_ok = lambda name: f"/usr/local/bin/{name}" if name == "agy" else (f"/usr/local/bin/{name}" if name == "omp" else None)
+        ver_v1 = lambda p: "1.5.29" if p.endswith("agy") else "19.1.1"
+
+        # 1. No verification records -> Antigravity fails closed to "deployed", T5 gap documented
+        manifest_path.write_text(json.dumps({"installed_version": "0.3.1"}) + "\n", encoding="utf-8")
+        d0 = collect_agent_diagnostics(lib_dir, roots, manifest_path, home, which_ok, ver_v1, env={})
+        ag0 = {a["id"]: a for a in d0["agents"]}
+        self.assertEqual(ag0["antigravity"]["status"], "deployed")
+        self.assertFalse(ag0["antigravity"]["current_env_verification"]["verified"])
+        self.assertEqual(ag0["antigravity"]["current_env_verification"]["state"], "no_current_evidence")
+        self.assertTrue(any("workflow-routing" in item for item in ag0["antigravity"]["unverified_capabilities"]))
+
+        # 2. Matching agent_verification_records -> Antigravity transitions to "verified"
+        manifest_data = {
+            "installed_version": "0.3.1",
+            "agent_verification_records": {
+                "antigravity": {
+                    "verified_agent_version": "1.5.29",
+                    "verified_entry_sha256": sha256_file(gem_entry),
+                    "verified_skill_sha256": sha256_file(skill_file),
+                    "verified_entry_path": str(gem_entry),
+                    "verified_release": "v0.3.1-test",
+                }
+            },
+        }
+        manifest_path.write_text(json.dumps(manifest_data) + "\n", encoding="utf-8")
+        d1 = collect_agent_diagnostics(lib_dir, roots, manifest_path, home, which_ok, ver_v1, env={})
+        ag1 = {a["id"]: a for a in d1["agents"]}
+        self.assertEqual(ag1["antigravity"]["status"], "verified")
+        self.assertTrue(ag1["antigravity"]["current_env_verification"]["verified"])
+
+        # 3a. Agent version change -> downgrades to "deployed"
+        d_ver = collect_agent_diagnostics(lib_dir, roots, manifest_path, home, which_ok, lambda p: "1.6.0", env={})
+        self.assertEqual({a["id"]: a for a in d_ver["agents"]}["antigravity"]["status"], "deployed")
+
+        # 3b. Entry SHA change -> downgrades to "deployed"
+        gem_entry.write_text("# GEMINI modified\nagc-integration\n", encoding="utf-8")
+        d_ent = collect_agent_diagnostics(lib_dir, roots, manifest_path, home, which_ok, ver_v1, env={})
+        self.assertEqual({a["id"]: a for a in d_ent["agents"]}["antigravity"]["status"], "deployed")
+        manifest_data["agent_verification_records"]["antigravity"]["verified_entry_sha256"] = sha256_file(gem_entry)
+        manifest_path.write_text(json.dumps(manifest_data) + "\n", encoding="utf-8")
+
+        # 3c. Integration skill SHA change -> downgrades to "deployed"
+        skill_file.write_text("# Modified Skill\n", encoding="utf-8")
+        d_sk = collect_agent_diagnostics(lib_dir, roots, manifest_path, home, which_ok, ver_v1, env={})
+        self.assertEqual({a["id"]: a for a in d_sk["agents"]}["antigravity"]["status"], "deployed")
+        manifest_data["agent_verification_records"]["antigravity"]["verified_skill_sha256"] = sha256_file(skill_file)
+        manifest_path.write_text(json.dumps(manifest_data) + "\n", encoding="utf-8")
+
+        # 3d. Release change -> downgrades to "deployed"
+        rel_v2 = agc_dir / "releases" / "v0.3.2-test"
+        (rel_v2 / "skills" / "agc-integration").mkdir(parents=True)
+        (rel_v2 / "skills" / "agc-integration" / "SKILL.md").write_text(skill_file.read_text(encoding="utf-8"), encoding="utf-8")
+        (agc_dir / "current").unlink()
+        (agc_dir / "current").symlink_to(rel_v2)
+        d_rel = collect_agent_diagnostics(lib_dir, roots, manifest_path, home, which_ok, ver_v1, env={})
+        self.assertEqual({a["id"]: a for a in d_rel["agents"]}["antigravity"]["status"], "deployed")
+
+        # 4. PI_CODING_AGENT_DIR handling for OMP
+        pi_missing = self.tmp / "pi_missing"
+        d_pi_miss = collect_agent_diagnostics(
+            lib_dir, roots, manifest_path, home, which_ok, ver_v1, env={"PI_CODING_AGENT_DIR": str(pi_missing)}
+        )
+        omp_miss = {a["id"]: a for a in d_pi_miss["agents"]}["omp"]
+        self.assertEqual(omp_miss["status"], "unknown_or_unsupported")
+        self.assertEqual(omp_miss["entry_path_source"], "PI_CODING_AGENT_DIR (unconfirmed)")
+        self.assertFalse(omp_miss["agc_wired"])
+
+        pi_ok = self.tmp / "pi_ok"
+        pi_ok.mkdir(parents=True)
+        (pi_ok / "AGENTS.md").write_text("# Custom PI OMP\nRead agc-integration.\n", encoding="utf-8")
+        d_pi_ok = collect_agent_diagnostics(
+            lib_dir, roots, manifest_path, home, which_ok, ver_v1, env={"PI_CODING_AGENT_DIR": str(pi_ok)}
+        )
+        omp_ok = {a["id"]: a for a in d_pi_ok["agents"]}["omp"]
+        self.assertEqual(omp_ok["entry_path_source"], "PI_CODING_AGENT_DIR")
+        self.assertTrue(omp_ok["agc_wired"])
+
+    def test_10_bounded_previews_and_overview_release_consistency(self) -> None:
+        from unittest import mock
+        from agc_core.version import __version__
+        from agc_studio.diagnostics import MAX_READ_BYTES
+
+        # Prepare >512 KiB skill bundle file, workflow doc, governance doc, plus binary NUL skill file
+        big_bytes = b"X" * (MAX_READ_BYTES + 4096)
+        skill_big = self.lib / "skills" / "local-note" / "references" / "huge.md"
+        skill_big.parent.mkdir(parents=True, exist_ok=True)
+        skill_big.write_bytes(big_bytes)
+        skill_bin = self.lib / "skills" / "local-note" / "references" / "bin.dat"
+        skill_bin.write_bytes(b"ELF\x00binary")
+
+        wf_big = self.lib / "workflows" / "development-workflow" / "SKILL.md"
+        wf_big.write_bytes(big_bytes)
+        gem_big = self.home / ".gemini" / "config" / "GEMINI.md"
+        gem_big.write_bytes(big_bytes)
+
+        watched = {skill_big.resolve(), wf_big.resolve(), gem_big.resolve()}
+        reads_seen: list[tuple[Path, int]] = []
+        real_open = Path.open
+
+        class _SpyHandle:
+            def __init__(self, inner, path: Path) -> None:
+                self._inner = inner
+                self._path = path
+
+            def read(self, size: int = -1) -> bytes | str:
+                reads_seen.append((self._path, size))
+                return self._inner.read(size)
+
+            def __getattr__(self, item: str):
+                return getattr(self._inner, item)
+
+            def __enter__(self):
+                self._inner.__enter__()
+                return self
+
+            def __exit__(self, *args):
+                return self._inner.__exit__(*args)
+
+        in_preview = threading.local()
+
+        def spy_open(path_self: Path, mode: str = "r", *args, **kwargs):
+            handle = real_open(path_self, mode, *args, **kwargs)
+            if not getattr(in_preview, "active", False):
+                return handle
+            try:
+                resolved = path_self.resolve()
+            except OSError:
+                resolved = path_self
+            if "b" in mode and resolved in watched:
+                return _SpyHandle(handle, resolved)
+            return handle
+
+        from agc_studio import diagnostics as studio_diag
+        real_snippet = studio_diag._read_text_snippet
+
+        def spy_snippet(path: Path, max_bytes: int = MAX_READ_BYTES):
+            in_preview.active = True
+            try:
+                return real_snippet(path, max_bytes=max_bytes)
+            finally:
+                in_preview.active = False
+
+        with mock.patch.object(Path, "open", spy_open), mock.patch.object(studio_diag, "_read_text_snippet", spy_snippet):
+            st_sk, sk_pay = self._api("GET", "/api/skills/local-note/file?path=references/huge.md")
+            st_wf, wf_pay = self._api("GET", "/api/workflows/development-workflow/doc")
+            st_gv, gv_pay = self._api("GET", "/api/governance/doc?id=gemini_md")
+
+        self.assertEqual(st_sk, 200, sk_pay)
+        self.assertTrue(sk_pay["truncated"])
+        self.assertEqual(st_wf, 200, wf_pay)
+        self.assertTrue(wf_pay["truncated"])
+        self.assertEqual(st_gv, 200, gv_pay)
+        self.assertTrue(gv_pay["truncated"])
+        self.assertEqual(len(reads_seen), 3)
+        for p_seen, read_arg in reads_seen:
+            self.assertGreater(read_arg, 0, f"Unbounded read on {p_seen}")
+            self.assertLessEqual(read_arg, MAX_READ_BYTES + 1, f"Read > MAX_READ_BYTES+1 on {p_seen}")
+
+        st_bin, bin_pay = self._api("GET", "/api/skills/local-note/file?path=references/bin.dat")
+        self.assertEqual(st_bin, 200, bin_pay)
+        self.assertEqual(bin_pay["content"], "[Binary file preview omitted]")
+
+        # Overview package_version and release_consistency check
+        st_ov, ov = self._api("GET", "/api/overview")
+        self.assertEqual(st_ov, 200, ov)
+        self.assertEqual(ov["package_version"], __version__)
+        self.assertIn("release_consistency", ov)
+        # In isolated fixture without manifest, consistent is True and installed_version is None
+        self.assertIsNone(ov["installed_version"])
+        self.assertTrue(ov["release_consistency"]["consistent"])
+
+        # With mismatched manifest installed_version, release_consistency flags mismatch
+        bad_manifest = self.tmp / "bad_manifest.json"
+        bad_manifest.write_text(json.dumps({"installed_version": "0.1.0"}) + "\n", encoding="utf-8")
+        srv2 = create_studio_server(
+            StudioConfig(library_dir=self.lib, source_specs=[f"ext={self.ext}"], manifest_path=bad_manifest, home_dir=self.home)
+        )
+        t2 = threading.Thread(target=srv2.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        t2.start()
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", srv2.bound_port, timeout=10.0)
+            try:
+                conn.request("GET", "/api/overview", headers={"X-AGC-Token": srv2.session_token})
+                ov2 = json.loads(conn.getresponse().read().decode("utf-8"))
+            finally:
+                conn.close()
+        finally:
+            srv2.shutdown()
+            t2.join(timeout=2.0)
+            srv2.server_close()
+        self.assertFalse(ov2["release_consistency"]["consistent"])
+        self.assertTrue(ov2["release_consistency"]["mismatches"])
 
 
 if __name__ == "__main__":

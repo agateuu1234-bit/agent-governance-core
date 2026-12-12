@@ -222,5 +222,16 @@ class AgcWrapperTests(unittest.TestCase):
             wf_md.write_text(orig_md, encoding="utf-8")
 
 
+    def test_wrapper_version_flag_without_manifest(self) -> None:
+        from agc_core.version import __version__
+
+        empty_home = self.tmp / "no_manifest_home"
+        empty_home.mkdir(parents=True)
+        (empty_home / "current").symlink_to(REPO_ROOT)
+        res = self._run_bin(["--version"], agc_home=empty_home)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn(__version__, res.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

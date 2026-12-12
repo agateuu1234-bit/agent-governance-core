@@ -31,7 +31,7 @@
 - `agy`: `1.5.29` (verified in `EXP-MIN-01`/`EXP-MIN-02`), `omp`: `omp/19.1.1`, `codex`: `codex-cli 0.171.0`, `git`: `2.54.0`, `python3`: `3.14.7`.
 - **Runtime dependencies added:** `0` (Python `>= 3.11` stdlib only; HTTP GUI uses `http.server.ThreadingHTTPServer` + static HTML/CSS/JS; `setuptools` metadata includes `agc-studio` script and static package data).
 - **Incremental cash budget:** `$0.00` spent / `$0.00` cap.
-- **Live governance configs (`~/.gemini/config/`, `~/.omp/`, `~/.codex/`, `~/.local/share/agc/releases/v0.2.2-9c97910`):** `0` modifications during Track C branch closure.
+- **Live governance configs (`~/.gemini/config/`, `~/.omp/`, `~/.codex/`, protected central skills):** `0` modifications.
 
 ---
 
@@ -44,4 +44,7 @@
   - POSIX `fcntl.flock` write locking is verified on macOS/Linux; full Windows locking support is NOT claimed.
   - `Discover` wraps `agc_core.skills_manager.search_skills` on explicit GitHub/Git/local sources (not a global internet index); visual workflow/policy editing is deferred post-MVP.
   - Untested harnesses (`Claude Code`, `OpenCode`, `Kimi Code`) are not claimed as supported; `Codex` is documented strictly as a Phase-2-bounded reference integration.
-- **Current Action:** Complete `TC-PREPR` Round `4/6` incremental `L2` review on PR #4 (`feat/track-c-agc-studio-gui`), squash-merge PR #4 with expected HEAD protection, upgrade local locked AGC release to `v0.3-<short_sha>` with `~/.local/bin/agc-studio` & macOS double-click launcher, and capture live Studio screenshots.
+  - Current-environment agent verification status defaults fail-closed to `deployed` (`no_current_evidence`) unless matching `agent_verification_records` are recorded in `INSTALL_MANIFEST.json`; historical `T5` verified `agc load --state` recovery while leaving a post-recovery `workflow-routing/SKILL.md` read gap.
+- **Current Action (`WP-V031-01` — `v0.3.1` Correctness & Hardening Closure):**
+  - Branch: `fix/agc-v031-hardening` (`W2 — Standard`; `V031-PLAN` L2 `PASS` 2/6; `V031-PREPR` L3 Flagship gate active).
+  - Closed 7 targeted hardening items (`docs/V0_3_1_HARDENING_PLAN.md`): inspect-to-install commit/SHA-256 binding, fail-closed agent diagnostics evidence + `PI_CODING_AGENT_DIR` + `T5` gap note, `MAX_READ_BYTES + 1` bounded previews, strict cookie/token Origin precedence, `agc-release.py` atomic manifest/launcher rollback, single-source `0.3.1` version (`agc_core/version.py`), and `_run_git` `Popen` cancellation on shutdown drain timeout.

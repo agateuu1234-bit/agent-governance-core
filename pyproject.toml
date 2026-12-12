@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-governance-core"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Lightweight agent-agnostic governance resolution and validation CLI for existing AI agents."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -14,6 +14,9 @@ dependencies = []
 [project.scripts]
 agc = "agc_core.cli:main"
 agc-studio = "agc_studio.__main__:main"
+
+[tool.setuptools.dynamic]
+version = {attr = "agc_core.version.__version__"}
 
 [tool.setuptools.packages.find]
 include = ["agc_core*", "agc_studio*"]

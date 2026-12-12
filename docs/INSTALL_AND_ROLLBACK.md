@@ -157,6 +157,23 @@ Because AGC v0.1 modifies no global daemon, database, or existing user skill dir
    rm -f .agents/rules/agc-entry.md
    rm -rf .agc/
    ```
+## Atomic Release Activation & Manifest-Synchronized Rollback (`agc-release.py`)
+
+For locked multi-release installations under `~/.local/share/agc/releases/<release>/`:
+
+```bash
+# Record a snapshot for a release manifest under ~/.local/share/agc/manifests/<release>.json
+python3 ~/.local/share/agc/current/examples/integrations/agc-release.py snapshot --release v0.3-649cb90
+
+# Atomically activate a release (updates current symlink, INSTALL_MANIFEST.json, agc, and Studio launchers)
+python3 ~/.local/share/agc/releases/<release>/examples/integrations/agc-release.py activate --release <release> --version 0.3.1
+
+# Atomically roll back to a snapshotted release (removes agc-studio launchers if pre-GUI; library/ stays untouched)
+python3 ~/.local/share/agc/current/examples/integrations/agc-release.py rollback --to v0.3-649cb90
+```
+
+`agc-release.py` never modifies `<AGC_HOME>/library/`, `catalog.json`, or `skills-lock.json`, and fails closed (`MISSING_MANIFEST_SNAPSHOT`) if the target release lacks a saved manifest snapshot.
+
 2. **Remove CLI wrapper (and revert `GEMINI.md` entry / clean up any legacy symlink if present):**
    ```bash
    rm -f ~/.local/bin/agc

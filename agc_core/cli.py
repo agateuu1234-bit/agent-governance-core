@@ -1,4 +1,4 @@
-"""Command-line interface for AGC Core v0.1."""
+"""Command-line interface for AGC Core."""
 from __future__ import annotations
 
 import argparse
@@ -8,6 +8,7 @@ import sys
 from typing import Any
 
 from .resolver import AgcBlockedError, discover_skills, load_state, parse_source_roots, resolve_task
+from .version import __version__
 from .skills_manager import (
     adopt_skill,
     inspect_skill,
@@ -38,7 +39,8 @@ def _read_task_raw(args: argparse.Namespace) -> str:
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="agc", description="AGC Core v0.1 — Lightweight Governance Resolver CLI.")
+    p = argparse.ArgumentParser(prog="agc", description=f"AGC Core v{__version__} — Lightweight Governance Resolver CLI.")
+    p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     p.add_argument("--library", type=Path, required=True, help="Path to the central governance library directory.")
     p.add_argument("--source-root", action="append", default=[], help="Trusted external root mapping as alias=/abs/path.")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -79,6 +81,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p_inst.add_argument("--ref", help="Git branch, tag, or commit SHA.")
     p_inst.add_argument("--subpath", help="Relative skill directory inside source.")
     p_inst.add_argument("--allow-unlicensed", action="store_true", help="Explicitly permit skills with unknown license.")
+    p_inst.add_argument(
+        "--expected-package-sha256",
+        help="Optional inspected 64-hex package SHA-256 to enforce inspect-to-install consistency.",
+    )
 
     p_adp = sk_sub.add_parser("adopt", help="Adopt an existing unmanaged_library skill into skills-lock.json.")
     p_adp.add_argument("skill", help="Existing library skill name.")
@@ -112,7 +118,16 @@ def _run_skill_cmd(args: argparse.Namespace, lib_res: Path, roots: dict[str, Pat
     if sc == "inspect":
         return 0, inspect_skill(lib_res, roots, args.source, args.skill, args.ref, args.subpath)
     if sc == "install":
-        return 0, install_skill(lib_res, roots, args.source, args.skill, args.ref, args.subpath, args.allow_unlicensed)
+        return 0, install_skill(
+            lib_res,
+            roots,
+            args.source,
+            args.skill,
+            args.ref,
+            args.subpath,
+            args.allow_unlicensed,
+            expected_package_sha256=args.expected_package_sha256,
+        )
     if sc == "adopt":
         return 0, adopt_skill(lib_res, roots, args.skill, args.allow_unlicensed)
     if sc == "update":

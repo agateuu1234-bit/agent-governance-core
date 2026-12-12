@@ -75,12 +75,23 @@ python3 -m agc_studio \
 
 If `agc` is installed with editable or package entry points (`pyproject.toml` exposes `agc-studio = "agc_studio.__main__:main"`), `agc-studio` starts the same entrypoint. For locked local macOS releases under `~/.local/share/agc/current/`, an isolated `~/.local/bin/agc-studio` wrapper (`python3 -P -m agc_studio`) plus optional double-click launchers (`~/.local/share/agc/AGC Studio.command` and `~/Applications/AGC Studio.app`) provide one-click startup without any background daemon (`SIGHUP`/`SIGINT`/`SIGTERM` stop the server cleanly). When `--window` is passed on macOS and `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome` is present, Studio launches Chrome in standalone `--app=<url>` window mode; otherwise it falls back cleanly to `webbrowser.open(url)`.
 
+## Architectural Security & Hardening Guarantees (`v0.3.1`)
+
+- **Inspect-to-Install Binding:** Discover inspections bind immutable Git `commit` (`--ref`) and `expected_package_sha256` digests (`409 INSPECTED_PACKAGE_MISMATCH` / `409 INSPECTED_COMMIT_MISMATCH` / `400 INVALID_EXPECTED_HASH`), invalidating stale UI inspections when source inputs change while retaining all license, static security, and governance-kind checks.
+- **Evidence-Accurate Agent Diagnostics:** Current-environment verification fails closed (`deployed` / `no_current_evidence`) unless `INSTALL_MANIFEST.json` `agent_verification_records` matches live binary version, native entry SHA-256, Integration Skill SHA-256, entry path, and active release; `PI_CODING_AGENT_DIR` is checked explicitly (`unknown_or_unsupported` if unconfirmed) and historical `T5` `workflow-routing` post-recovery gap is reported transparently.
+- **HTTP Origin & Auth Precedence:** Browser cookie-authenticated `POST` requests strictly require a matching loopback `Origin` (`403 FORBIDDEN_ORIGIN` on missing, empty, `"null"`, or cross-origin `Origin`, even when `X-AGC-Token` is also supplied); non-browser `X-AGC-Token` + `X-AGC-CSRF` callers may omit `Origin` but still fail `403 FORBIDDEN_ORIGIN` if a non-loopback/`"null"` `Origin` is sent.
+- **Bounded Previews & Safe Shutdown Drain:** Skill bundle files, allow-listed governance documents, and `/api/workflows/<name>/doc` read at most `MAX_READ_BYTES + 1` bytes from disk; `run_studio` cancels active `_run_git` subprocess groups (`OPERATION_CANCELLED`), cleans `.agc-staging`, reports `SHUTDOWN_DRAIN_TIMEOUT` on timeout with exit code `1`, and never corrupts `skills-lock.json`.
+
 ## Surgical Rollback
 
 Because `AGC Studio` stores **zero persistent daemon state**, **zero databases**, and leaves all central library files and native agent configurations untouched at rest:
 
 1. Stop the `python3 -m agc_studio` / `agc-studio` process (`Ctrl+C`, Terminal close/`SIGHUP`, or `SIGTERM`).
-2. To revert code or entry points, check out `main` or remove any optional local wrapper/launchers (`rm -f ~/.local/bin/agc-studio ~/.local/share/agc/"AGC Studio.command" && rm -rf ~/Applications/"AGC Studio.app"`) or editable install — `<library>/catalog.json`, `<library>/skills-lock.json`, installed skill packages, `.agc/tasks/*.json`, and native `GEMINI.md` / `AGENTS.md` files continue working with `agc` CLI unchanged.
+2. To switch between snapshotted releases atomically (preserving `<AGC_HOME>/library/` and `skills-lock.json` read-only and removing Studio launchers cleanly when rolling back to a pre-GUI release such as `v0.2.2`), use:
+   ```bash
+   python3 ~/.local/share/agc/current/examples/integrations/agc-release.py rollback --to v0.3-649cb90
+   ```
+3. To remove optional local Studio launchers manually: `rm -f ~/.local/bin/agc-studio ~/.local/share/agc/"AGC Studio.command" && rm -rf ~/Applications/"AGC Studio.app"` — `<library>/catalog.json`, `<library>/skills-lock.json`, installed skill packages, `.agc/tasks/*.json`, and native `GEMINI.md` / `AGENTS.md` files continue working with `agc` CLI unchanged.
 
 ## Deferred Post-MVP Scope
 

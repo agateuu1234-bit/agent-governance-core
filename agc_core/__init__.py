@@ -27,7 +27,7 @@ from .skills_manager import (
     verify_skills,
 )
 
-__version__ = "0.1.0"
+from .version import __version__
 
 __all__ = [
     "ADVISORY_NOTE",

@@ -8,6 +8,7 @@ import hmac
 import json
 from pathlib import Path
 import secrets
+import sys
 import threading
 from typing import Any, Callable
 from urllib.parse import parse_qs, unquote, urlparse
@@ -31,6 +32,7 @@ from agc_core.skills_manager import (
     update_skill,
     verify_skills,
 )
+from agc_core.version import __version__
 
 from .diagnostics import (
     build_workflow_graph,
@@ -39,6 +41,7 @@ from .diagnostics import (
     collect_history,
     list_safe_bundle_files,
     load_manifest_summary,
+    read_bounded_text_preview,
     read_safe_bundle_file,
     read_whitelisted_gov_file,
 )
@@ -61,11 +64,16 @@ CSP_HEADER = (
 STATUS_MAP: dict[str, int] = {
     "SOURCE_REQUIRED": 400,
     "INVALID_REQUEST_BODY": 400,
+    "INVALID_EXPECTED_HASH": 400,
     "LIBRARY_LOCK_BUSY": 409,
     "DUPLICATE_RESOURCE_NAME": 409,
     "REQUIRED_BY_WORKFLOW": 409,
     "ALREADY_MANAGED_SKILL": 409,
     "NO_ROLLBACK_REVISION": 409,
+    "INSPECTED_PACKAGE_MISMATCH": 409,
+    "INSPECTED_COMMIT_MISMATCH": 409,
+    "OPERATION_CANCELLED": 503,
+    "SERVER_SHUTTING_DOWN": 503,
     "EXTERNAL_RESOURCE_PROTECTED": 403,
     "UNMANAGED_LIBRARY_SKILL": 403,
     "RESTRICTED_LICENSE": 403,
@@ -218,12 +226,19 @@ class StudioHTTPServer(ThreadingHTTPServer):
         self.config = config
         self.session_token = secrets.token_urlsafe(32)
         self.csrf_token = secrets.token_urlsafe(24)
+        self.cancel_event = threading.Event()
         self._inflight_lock = threading.Lock()
         self._inflight_cond = threading.Condition(self._inflight_lock)
         self._inflight_mutations = 0
         self._shutting_down = False
         super().__init__(server_address, StudioRequestHandler)
         self.bound_port = self.server_address[1]
+
+    @property
+    def inflight_mutations(self) -> int:
+        """Return count of currently active mutation slots."""
+        with self._inflight_lock:
+            return self._inflight_mutations
 
     def auth_url(self) -> str:
         """Return initial authenticated loopback URL preferring 127.0.0.1."""
@@ -253,11 +268,17 @@ class StudioHTTPServer(ThreadingHTTPServer):
         if not already:
             threading.Thread(target=self.shutdown, daemon=True).start()
 
-    def drain_mutations(self, timeout: float = 30.0) -> bool:
-        """Wait for active library mutations to complete before closing the server socket."""
+    def drain_mutations(self, timeout: float = 30.0, commit_grace: float = 2.0) -> bool:
+        """Wait for active library mutations; on timeout, signal cancellation and allow brief commit grace."""
         with self._inflight_cond:
             self._shutting_down = True
-            return self._inflight_cond.wait_for(lambda: self._inflight_mutations == 0, timeout=timeout)
+            if self._inflight_cond.wait_for(lambda: self._inflight_mutations == 0, timeout=timeout):
+                return True
+        self.cancel_event.set()
+        if commit_grace > 0:
+            with self._inflight_cond:
+                self._inflight_cond.wait_for(lambda: self._inflight_mutations == 0, timeout=commit_grace)
+        return False
 
 
 def create_studio_server(config: StudioConfig) -> StudioHTTPServer:
@@ -268,13 +289,27 @@ def create_studio_server(config: StudioConfig) -> StudioHTTPServer:
     return StudioHTTPServer(("127.0.0.1", config.port), config)
 
 
-def run_studio(server: StudioHTTPServer, drain_timeout: float = 30.0) -> None:
-    """Serve requests until interrupted, draining in-flight mutations before exit."""
+def run_studio(server: StudioHTTPServer, drain_timeout: float = 30.0, commit_grace: float = 2.0) -> bool:
+    """Serve requests until interrupted, draining/cancelling active mutations cleanly before exit."""
+    drained = True
     try:
         server.serve_forever(poll_interval=0.25)
     finally:
-        server.drain_mutations(timeout=drain_timeout)
+        drained = server.drain_mutations(timeout=drain_timeout, commit_grace=commit_grace)
         server.server_close()
+        if not drained:
+            print(
+                json.dumps({
+                    "status": "SHUTDOWN_DRAIN_TIMEOUT",
+                    "inflight_mutations": server.inflight_mutations,
+                    "drain_timeout_seconds": drain_timeout,
+                    "commit_grace_seconds": commit_grace,
+                    "is_authorization_or_pass": False,
+                }),
+                file=sys.stderr,
+                flush=True,
+            )
+    return drained
 
 
 class StudioRequestHandler(BaseHTTPRequestHandler):
@@ -312,21 +347,28 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         morsel = jar.get("agc_studio_session")
         return morsel.value if morsel is not None else ""
 
-    def _is_authenticated(self, allow_header: bool = True) -> bool:
+    def _authenticate_request(self, allow_header: bool = True) -> str | None:
         tok = self._cookie_token()
         if tok and hmac.compare_digest(tok, self.server.session_token):
-            return True
+            return "cookie"
         if allow_header:
             hdr = (self.headers.get("X-AGC-Token") or "").strip()
             if hdr and hmac.compare_digest(hdr, self.server.session_token):
-                return True
-        return False
+                return "token_header"
+        return None
 
-    def _check_post_csrf_and_origin(self) -> bool:
-        origin = (self.headers.get("Origin") or "").strip()
-        if origin and origin not in self._allowed_origins():
-            self._send_json(403, {"status": "BLOCKED", "reason": "FORBIDDEN_ORIGIN", "is_authorization_or_pass": False})
-            return False
+    def _check_post_csrf_and_origin(self, auth_mode: str) -> bool:
+        raw_origin = self.headers.get("Origin")
+        origin = (raw_origin or "").strip()
+        allowed = self._allowed_origins()
+        if auth_mode == "cookie":
+            if not origin or origin not in allowed:
+                self._send_json(403, {"status": "BLOCKED", "reason": "FORBIDDEN_ORIGIN", "is_authorization_or_pass": False})
+                return False
+        else:
+            if raw_origin is not None and (not origin or origin not in allowed):
+                self._send_json(403, {"status": "BLOCKED", "reason": "FORBIDDEN_ORIGIN", "is_authorization_or_pass": False})
+                return False
         csrf = (self.headers.get("X-AGC-CSRF") or "").strip()
         if not csrf or not hmac.compare_digest(csrf, self.server.csrf_token):
             self._send_json(403, {"status": "BLOCKED", "reason": "CSRF_TOKEN_INVALID", "is_authorization_or_pass": False})
@@ -385,7 +427,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             return
-        if not self._is_authenticated(allow_header=False):
+        if self._authenticate_request(allow_header=False) is None:
             self._send_json(401, {"status": "BLOCKED", "reason": "UNAUTHORIZED", "is_authorization_or_pass": False})
             return
         html_text = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
@@ -393,7 +435,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         self._send_bytes(200, "text/html; charset=utf-8", rendered, {"Content-Security-Policy": CSP_HEADER})
 
     def _serve_static(self, filename: str, content_type: str) -> None:
-        if not self._is_authenticated(allow_header=False):
+        if self._authenticate_request(allow_header=False) is None:
             self._send_json(401, {"status": "BLOCKED", "reason": "UNAUTHORIZED", "is_authorization_or_pass": False})
             return
         target = resolve_safe_path(STATIC_DIR, filename)
@@ -422,6 +464,22 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             workflows, _ = load_catalog(lib_dir, roots)
             skills = _enriched_skills(lib_dir, roots)
             ver_code, ver_payload = verify_skills(lib_dir, roots, None)
+            cur_link = lib_dir.parent / "current"
+            active_release = str(cur_link.resolve()) if cur_link.exists() else None
+            mismatches: list[str] = []
+            if manifest:
+                m_ver = manifest.get("installed_version")
+                if m_ver and str(m_ver) != __version__:
+                    mismatches.append(f"Package version ({__version__}) != manifest installed_version ({m_ver}).")
+                sym = manifest.get("stable_release_symlink")
+                if isinstance(sym, dict) and sym.get("target") and active_release:
+                    try:
+                        if str(Path(str(sym["target"])).resolve()) != active_release:
+                            mismatches.append(
+                                f"Active current symlink ({active_release}) != manifest target ({sym['target']})."
+                            )
+                    except OSError:
+                        mismatches.append("Failed to resolve manifest stable_release_symlink.target.")
             counts = {
                 "total": len(skills),
                 "managed": sum(1 for s in skills if s.get("ownership") == "managed"),
@@ -435,8 +493,11 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 "advisory_note": ADVISORY_NOTE,
                 "library_path": str(lib_dir),
                 "source_roots": {k: str(v) for k, v in roots.items()},
+                "package_version": __version__,
                 "installed_version": manifest.get("installed_version") if manifest else None,
                 "pinned_commit": (manifest.get("pinned_merge_commit") or manifest.get("pinned_commit")) if manifest else None,
+                "active_release": active_release,
+                "release_consistency": {"consistent": len(mismatches) == 0, "mismatches": mismatches},
                 "counts": counts,
                 "verify_exit_code": ver_code,
                 "verify": ver_payload,
@@ -480,8 +541,18 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 raise AgcBlockedError("WORKFLOW_NOT_FOUND", code=1, workflow=name)
             wf = workflows[name]
             target = resolve_safe_path(roots[wf["source_root"]], wf["rel_path"])
-            text = target.read_text(encoding="utf-8", errors="replace")
-            self._send_json(200, {"status": "OK", "workflow": name, "path": str(target), "sha256": wf["sha256"], "content": text})
+            text, truncated = read_bounded_text_preview(target)
+            self._send_json(
+                200,
+                {
+                    "status": "OK",
+                    "workflow": name,
+                    "path": str(target),
+                    "sha256": wf["sha256"],
+                    "truncated": truncated,
+                    "content": text,
+                },
+            )
             return
 
         if path == "/api/governance":
@@ -540,6 +611,8 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 self._opt_str(body, "ref"),
                 self._opt_str(body, "subpath"),
                 bool(self._opt_bool(body, "allow_unlicensed", False)),
+                expected_package_sha256=self._opt_str(body, "expected_package_sha256"),
+                cancel_event=self.server.cancel_event,
             )
             self._send_json(200, payload)
             return
@@ -553,7 +626,13 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             skill = self._req_str(body, "skill")
             allow_unlic = self._opt_bool(body, "allow_unlicensed", None)
             payload = update_skill(
-                lib_dir, roots, skill, self._opt_str(body, "ref"), self._opt_str(body, "source_override"), allow_unlic
+                lib_dir,
+                roots,
+                skill,
+                self._opt_str(body, "ref"),
+                self._opt_str(body, "source_override"),
+                allow_unlic,
+                cancel_event=self.server.cancel_event,
             )
             self._send_json(200, payload)
             return
@@ -634,7 +713,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 self._serve_static("app.js", "application/javascript; charset=utf-8")
                 return
             if parsed.path.startswith("/api/"):
-                if not self._is_authenticated(allow_header=True):
+                if self._authenticate_request(allow_header=True) is None:
                     self._send_json(401, {"status": "BLOCKED", "reason": "UNAUTHORIZED", "is_authorization_or_pass": False})
                     return
                 self._handle_get_api(parsed.path, query)
@@ -649,10 +728,11 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         self._response_started = False
         if not self._check_host():
             return
-        if not self._is_authenticated(allow_header=True):
+        auth_mode = self._authenticate_request(allow_header=True)
+        if auth_mode is None:
             self._send_json(401, {"status": "BLOCKED", "reason": "UNAUTHORIZED", "is_authorization_or_pass": False})
             return
-        if not self._check_post_csrf_and_origin():
+        if not self._check_post_csrf_and_origin(auth_mode):
             return
         parsed = urlparse(self.path)
         try:
