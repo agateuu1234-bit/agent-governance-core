@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -140,42 +141,81 @@ class InstallPreviewRollbackTests(unittest.TestCase):
         (ext_dir / "ext-demo").mkdir(parents=True)
         (ext_dir / "ext-demo" / "SKILL.md").write_text("---\nname: ext-demo\ndescription: Ext.\n---\n# Ext\n", encoding="utf-8")
 
-        def _make_release(name: str, ver: str, with_studio: bool) -> Path:
+        def _make_release(name: str, ver: str, with_studio: bool, historical: bool = False) -> Path:
             rdir = agc_home / "releases" / name
             shutil.copytree(REPO_ROOT / "agc_core", rdir / "agc_core")
-            (rdir / "agc_core" / "version.py").write_text(f'__version__ = "{ver}"\n', encoding="utf-8")
+            if historical:
+                (rdir / "agc_core" / "version.py").unlink()
+                for mod_rel in ("__init__.py", "cli.py"):
+                    mod_p = rdir / "agc_core" / mod_rel
+                    mod_p.write_text(
+                        mod_p.read_text(encoding="utf-8").replace(
+                            "from .version import __version__", f'__version__ = "{ver}"'
+                        ),
+                        encoding="utf-8",
+                    )
+            else:
+                (rdir / "agc_core" / "version.py").write_text(f'__version__ = "{ver}"\n', encoding="utf-8")
             shutil.copytree(REPO_ROOT / "examples", rdir / "examples")
             shutil.copytree(REPO_ROOT / "skills", rdir / "skills")
             if with_studio:
                 shutil.copytree(REPO_ROOT / "agc_studio", rdir / "agc_studio")
+                if historical:
+                    st_main = rdir / "agc_studio" / "__main__.py"
+                    st_main.write_text(
+                        st_main.read_text(encoding="utf-8").replace(
+                            "from agc_core.version import __version__", f'__version__ = "{ver}"'
+                        ),
+                        encoding="utf-8",
+                    )
             return rdir
 
-        r022 = _make_release("v0.2.2-9c97910", "0.2.2", with_studio=False)
-        r030 = _make_release("v0.3-649cb90", "0.3.0-studio-gui", with_studio=True)
-        r031 = _make_release("v0.3.1-testsha", __version__, with_studio=True)
+        r022 = _make_release("v0.2.2-9c97910", "0.2.2", with_studio=False, historical=True)
+        r030 = _make_release("v0.3-649cb90", "0.3.0-studio-gui", with_studio=True, historical=True)
+        r031 = _make_release("v0.3.1-testsha", __version__, with_studio=True, historical=False)
         # Missing-snapshot test release
-        _make_release("v0.0.0-nosnap", "0.0.0", with_studio=False)
+        _make_release("v0.0.0-nosnap", "0.0.0", with_studio=False, historical=True)
 
-        # Seed active v0.3-649cb90 state + snapshots for v0.2.2 and v0.3
+        # Seed active v0.3-649cb90 state with historical verification records
         (agc_home / "current").symlink_to(r030)
         base_manifest = {
             "installed_version": "0.3.0-studio-gui",
             "pinned_merge_commit": "649cb90",
+            "pinned_commit": "649cb90",
             "read_only_source_roots": {"ext": str(ext_dir)},
             "stable_release_symlink": {"link": str(agc_home / "current"), "target": str(r030)},
+            "agent_verification_records": {"antigravity": {"verified_release": "v0.3-649cb90"}},
         }
         (agc_home / "INSTALL_MANIFEST.json").write_text(json.dumps(base_manifest, indent=2) + "\n", encoding="utf-8")
-        v022_manifest = dict(base_manifest, installed_version="0.2.2", pinned_merge_commit="9c97910")
+        v022_manifest = dict(base_manifest, installed_version="0.2.2", pinned_merge_commit="9c97910", pinned_commit="9c97910")
+        v022_manifest.pop("agent_verification_records", None)
         v022_src = root / "v022_manifest.json"
         v022_src.write_text(json.dumps(v022_manifest, indent=2) + "\n", encoding="utf-8")
 
         common = ["--agc-home", str(agc_home), "--bin-dir", str(bin_dir), "--app-dir", str(app_dir)]
+
+        # Reject snapshot without --version/--commit when live manifest points to a different release
+        snap_bad_id = subprocess.run(
+            [sys.executable, str(rel_script), *common, "snapshot", "--release", "v0.2.2-9c97910"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(snap_bad_id.returncode, 1)
+        self.assertIn("RELEASE_IDENTITY_MISMATCH", snap_bad_id.stderr)
+
         snap_030 = subprocess.run([sys.executable, str(rel_script), *common, "snapshot", "--release", "v0.3-649cb90"], capture_output=True, text=True, check=True)
         self.assertEqual(json.loads(snap_030.stdout)["status"], "SNAPSHOTTED")
         snap_022 = subprocess.run([sys.executable, str(rel_script), *common, "snapshot", "--release", "v0.2.2-9c97910", "--manifest", str(v022_src)], capture_output=True, text=True, check=True)
         self.assertEqual(json.loads(snap_022.stdout)["status"], "SNAPSHOTTED")
 
-        # Activate v0.3.1 -> current, manifest, agc --version, agc-studio --version, and launchers match
+        # Activate new release without --commit -> RELEASE_COMMIT_REQUIRED
+        act_nocommit = subprocess.run(
+            [sys.executable, str(rel_script), *common, "activate", "--release", "v0.3.1-testsha"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(act_nocommit.returncode, 1)
+        self.assertIn("RELEASE_COMMIT_REQUIRED", act_nocommit.stderr)
+
+        # Activate v0.3.1 -> drops stale agent_verification_records and binds commit cleanly
         act = subprocess.run(
             [sys.executable, str(rel_script), *common, "activate", "--release", "v0.3.1-testsha", "--commit", "deadbeef"],
             capture_output=True, text=True, check=True,
@@ -183,6 +223,10 @@ class InstallPreviewRollbackTests(unittest.TestCase):
         act_pay = json.loads(act.stdout)
         self.assertEqual(act_pay["status"], "ACTIVATED")
         self.assertEqual(act_pay["installed_version"], __version__)
+        live_after_act = json.loads((agc_home / "INSTALL_MANIFEST.json").read_text(encoding="utf-8"))
+        self.assertEqual(live_after_act["pinned_merge_commit"], "deadbeef")
+        self.assertEqual(live_after_act["pinned_commit"], "deadbeef")
+        self.assertNotIn("agent_verification_records", live_after_act)
         self.assertTrue((bin_dir / "agc-studio").is_file())
         self.assertTrue((agc_home / "AGC Studio.command").is_file())
         self.assertTrue((app_dir / "AGC Studio.app" / "Contents" / "MacOS" / "agc-studio-launcher").is_file())
@@ -224,11 +268,82 @@ class InstallPreviewRollbackTests(unittest.TestCase):
         ver_after_022 = subprocess.run([str(bin_dir / "agc"), "skill", "verify"], capture_output=True, text=True, env=env, check=True)
         self.assertEqual(json.loads(ver_after_022.stdout)["status"], "VERIFIED")
 
+        # Verify rollback to v0.2.2 reconstructed manifest commits cleanly without inheriting v0.3/v0.3.1
+        live_after_022 = json.loads((agc_home / "INSTALL_MANIFEST.json").read_text(encoding="utf-8"))
+        self.assertEqual(live_after_022["pinned_merge_commit"], "9c97910")
+        self.assertEqual(live_after_022["pinned_commit"], "9c97910")
+        self.assertNotIn("agent_verification_records", live_after_022)
+
         # Fail closed when target release lacks a manifest snapshot
         rb_miss = subprocess.run([sys.executable, str(rel_script), *common, "rollback", "--to", "v0.0.0-nosnap"], capture_output=True, text=True, check=False)
         self.assertEqual(rb_miss.returncode, 1)
         self.assertIn("MISSING_MANIFEST_SNAPSHOT", rb_miss.stderr)
         self.assertEqual((agc_home / "current").resolve(), r022.resolve())
+
+        # Path/ID confinement: traversal ID and protected launcher symlink fail closed
+        bad_id = subprocess.run(
+            [sys.executable, str(rel_script), *common, "activate", "--release", "../escape", "--commit", "deadbeef"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(bad_id.returncode, 1)
+        self.assertIn("INVALID_RELEASE_ID", bad_id.stderr)
+
+        prot_bin = self.tmp / "prot_bin"
+        prot_bin.mkdir(parents=True)
+        (prot_bin / "agc").symlink_to(lib_dir / "catalog.json")
+        bad_prot = subprocess.run(
+            [
+                sys.executable, str(rel_script),
+                "--agc-home", str(agc_home), "--bin-dir", str(prot_bin), "--app-dir", str(app_dir),
+                "activate", "--release", "v0.3-649cb90", "--commit", "649cb90",
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(bad_prot.returncode, 1)
+        self.assertIn("PROTECTED_PATH_VIOLATION", bad_prot.stderr)
+
+        # UNRECOGNIZED_APP_BUNDLE refuses rmtree on foreign AGC Studio.app and rolls back transaction
+        foreign_app = app_dir / "AGC Studio.app" / "Contents"
+        foreign_app.mkdir(parents=True)
+        (foreign_app / "Info.plist").write_text("<plist><string>com.unrelated.app</string></plist>\n", encoding="utf-8")
+        bad_app = subprocess.run(
+            [sys.executable, str(rel_script), *common, "activate", "--release", "v0.3-649cb90", "--commit", "649cb90"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(bad_app.returncode, 1)
+        self.assertIn("UNRECOGNIZED_APP_BUNDLE", bad_app.stderr)
+        self.assertTrue((foreign_app / "Info.plist").is_file())
+        self.assertEqual((agc_home / "current").resolve(), r022.resolve())
+        shutil.rmtree(app_dir / "AGC Studio.app")
+
+        # Publish-failure rollback recovery restores prior current symlink and manifest
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("agc_release_mod", str(rel_script))
+        rel_mod = importlib.util.module_from_spec(spec)
+        assert spec and spec.loader
+        spec.loader.exec_module(rel_mod)
+        prev_manifest_bytes = (agc_home / "INSTALL_MANIFEST.json").read_bytes()
+        with mock.patch.object(rel_mod, "_verify_release_state", side_effect=rel_mod.ReleaseError("RELEASE_VERIFY_FAILED", "injected fault")):
+            with self.assertRaises(rel_mod.ReleaseError):
+                rel_mod.activate_release(agc_home, bin_dir, app_dir, "v0.3-649cb90", commit="649cb90")
+        self.assertEqual((agc_home / "current").resolve(), r022.resolve())
+        self.assertEqual((agc_home / "INSTALL_MANIFEST.json").read_bytes(), prev_manifest_bytes)
+        self.assertFalse((bin_dir / "agc-studio").exists())
+
+        # RELEASE_LOCK_BUSY when another process holds .agc-release.lock
+        import fcntl
+        lock_fd = os.open(str(agc_home / ".agc-release.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            busy = subprocess.run(
+                [sys.executable, str(rel_script), *common, "rollback", "--to", "v0.3-649cb90"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(busy.returncode, 1)
+            self.assertIn("RELEASE_LOCK_BUSY", busy.stderr)
+        finally:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            os.close(lock_fd)
 
 
 if __name__ == "__main__":

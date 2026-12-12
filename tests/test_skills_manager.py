@@ -758,6 +758,160 @@ class SkillsManagerTests(unittest.TestCase):
         staging_left = list((self.lib / ".agc-staging").iterdir()) if (self.lib / ".agc-staging").exists() else []
         self.assertEqual(staging_left, [])
 
+    def test_payload_digest_expected_commit_update_and_pgid_orphan_kill(self) -> None:
+        import signal
+        import threading
+        import time
+
+        roots = {"library": self.lib, "ext": self.ext}
+
+        # 1. Mode-only (chmod +x) & excluded-file (.DS_Store) omission + blank digest validation
+        local_src = self.tmp / "payload_local"
+        sk_dir = local_src / "payload-skill"
+        (sk_dir / "scripts").mkdir(parents=True)
+        (sk_dir / "LICENSE").write_text(MIT_TEXT, encoding="utf-8")
+        (sk_dir / "SKILL.md").write_text(
+            "---\nname: payload-skill\ndescription: Payload digest check.\nversion: 1.0.0\n---\n# Payload\n",
+            encoding="utf-8",
+        )
+        sh_path = sk_dir / "scripts" / "run.sh"
+        sh_path.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+        sh_path.chmod(0o644)
+        (sk_dir / "metadata.json").write_text('{"ignore": true}\n', encoding="utf-8")
+        (sk_dir / "__pycache__").mkdir()
+        (sk_dir / "__pycache__" / "junk.pyc").write_bytes(b"\x00\x01junk")
+
+        insp = skills_manager.inspect_skill(self.lib, roots, str(local_src), "payload-skill", ref=None, subpath=None)
+        pkg_sha = insp["skill"]["package_sha256"]
+        pay_sha = insp["skill"]["payload_sha256"]
+        self.assertRegex(pay_sha, r"^[0-9a-f]{64}$")
+
+        # Blank expected_package_sha256 / expected_payload_sha256 / expected_commit -> exit 2
+        for bad_kw in (
+            {"expected_package_sha256": ""},
+            {"expected_package_sha256": "   "},
+            {"expected_payload_sha256": ""},
+            {"expected_commit": "   "},
+        ):
+            with self.assertRaises(resolver.AgcBlockedError) as bctx:
+                skills_manager.install_skill(self.lib, roots, str(local_src), "payload-skill", **bad_kw)
+            self.assertEqual(bctx.exception.code, 2)
+
+        # Flipping exec mode keeps package_sha256 identical (raw bytes unchanged? wait: raw bytes identical)
+        # while payload_sha256 detects the mode change
+        sh_path.chmod(0o755)
+        with self.assertRaises(resolver.AgcBlockedError) as mode_ctx:
+            skills_manager.install_skill(
+                self.lib,
+                roots,
+                str(local_src),
+                "payload-skill",
+                expected_package_sha256=pkg_sha,
+                expected_payload_sha256=pay_sha,
+            )
+        self.assertEqual(mode_ctx.exception.reason, "INSPECTED_PACKAGE_MISMATCH")
+
+        # Re-inspect with +x, install succeeds, and .DS_Store is omitted from installed library
+        insp2 = skills_manager.inspect_skill(self.lib, roots, str(local_src), "payload-skill", ref=None, subpath=None)
+        inst_res = skills_manager.install_skill(
+            self.lib,
+            roots,
+            str(local_src),
+            "payload-skill",
+            expected_package_sha256=insp2["skill"]["package_sha256"],
+            expected_payload_sha256=insp2["skill"]["payload_sha256"],
+        )
+        self.assertEqual(inst_res["status"], "INSTALLED")
+        self.assertFalse((self.lib / "skills" / "payload-skill" / "metadata.json").exists())
+        self.assertFalse((self.lib / "skills" / "payload-skill" / "__pycache__").exists())
+
+        # 2. One-time expected_commit=A (ref=None) installs A, and subsequent update advances to B
+        # while an explicit ref=A install stays pinned on update
+        repo_a = self.tmp / "unpinned_repo"
+        commit_a = _init_git_skill_repo(repo_a, "upd-pin", "1.0.0", MIT_TEXT, "v1\n")
+        insp_r = skills_manager.inspect_skill(self.lib, roots, str(repo_a), "upd-pin", ref=commit_a, subpath=None)
+        (repo_a / "skills" / "upd-pin" / "references" / "guide.md").write_text("v2\n", encoding="utf-8")
+        _git(repo_a, "add", "-A")
+        _git(repo_a, "commit", "-m", "advance to B")
+        commit_b = _git(repo_a, "rev-parse", "HEAD")
+
+        inst_unpinned = skills_manager.install_skill(
+            self.lib,
+            roots,
+            str(repo_a),
+            "upd-pin",
+            ref=None,
+            expected_commit=commit_a,
+            expected_package_sha256=insp_r["skill"]["package_sha256"],
+            expected_payload_sha256=insp_r["skill"]["payload_sha256"],
+        )
+        self.assertEqual(inst_unpinned["skill"]["commit"], commit_a)
+        self.assertIsNone(inst_unpinned["skill"].get("ref"))
+        upd_res = skills_manager.update_skill(self.lib, roots, "upd-pin")
+        self.assertEqual(upd_res["skill"]["commit"], commit_b)
+
+        # Explicitly pinned ref=commit_a stays at commit_a on update
+        skills_manager.uninstall_skill(self.lib, roots, "upd-pin")
+        skills_manager.install_skill(
+            self.lib,
+            roots,
+            str(repo_a),
+            "upd-pin",
+            ref=commit_a,
+            expected_commit=commit_a,
+            expected_package_sha256=insp_r["skill"]["package_sha256"],
+        )
+        upd_pinned = skills_manager.update_skill(self.lib, roots, "upd-pin")
+        self.assertEqual(upd_pinned["skill"]["commit"], commit_a)
+
+        # 3. Process-group cancellation: leader exits immediately on SIGTERM while grandchild ignores SIGTERM -> SIGKILL reaps grandchild
+        ready_file = self.tmp / "pg_ready"
+        pid_file = self.tmp / "pg_child.pid"
+        cancel_ev = threading.Event()
+        real_popen = subprocess.Popen
+        child_script = (
+            "import pathlib, signal, time; "
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            f"pathlib.Path({str(ready_file)!r}).write_text('ok'); "
+            "time.sleep(30)"
+        )
+        leader_script = (
+            "import os, pathlib, signal, subprocess, sys, time; "
+            f"child = subprocess.Popen([sys.executable, '-c', {child_script!r}]); "
+            f"pathlib.Path({str(pid_file)!r}).write_text(str(child.pid)); "
+            "signal.signal(signal.SIGTERM, lambda *a: os._exit(0)); "
+            "time.sleep(30)"
+        )
+
+        def pg_popen(cmd, *args, **kwargs):
+            return real_popen([sys.executable, "-c", leader_script], *args, **kwargs)
+
+        def _trigger_cancel() -> None:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and not (ready_file.exists() and pid_file.exists()):
+                time.sleep(0.02)
+            cancel_ev.set()
+
+        trigger_t = threading.Thread(target=_trigger_cancel, daemon=True)
+        trigger_t.start()
+        with mock.patch("agc_core.skills_manager.subprocess.Popen", side_effect=pg_popen):
+            with self.assertRaises(resolver.AgcBlockedError) as pg_ctx:
+                skills_manager.install_skill(self.lib, roots, str(repo_a), "upd-pin-other", cancel_event=cancel_ev)
+        trigger_t.join(timeout=2.0)
+        self.assertEqual(pg_ctx.exception.reason, "OPERATION_CANCELLED")
+        child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        dead = False
+        for _ in range(20):
+            try:
+                os.kill(child_pid, 0)
+                time.sleep(0.05)
+            except ProcessLookupError:
+                dead = True
+                break
+        self.assertTrue(dead, f"Grandchild pid {child_pid} survived process-group SIGKILL")
+        staging_left = list((self.lib / ".agc-staging").iterdir()) if (self.lib / ".agc-staging").exists() else []
+        self.assertEqual(staging_left, [])
+
 
 if __name__ == "__main__":
     unittest.main()

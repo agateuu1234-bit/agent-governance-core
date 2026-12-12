@@ -765,6 +765,83 @@ class StudioAcceptanceTests(unittest.TestCase):
             self.assertEqual(st_bad_o, 403)
             self.assertEqual(json.loads(raw_bad_o.decode("utf-8"))["reason"], "FORBIDDEN_ORIGIN")
 
+        # Cross-alias loopback Origin (Host=127.0.0.1:<port>, Origin=http://localhost:<port>) -> 403 FORBIDDEN_ORIGIN
+        st_alias, _, raw_alias = self._raw_request(
+            "POST",
+            "/api/skills/verify",
+            {"skill": None},
+            headers={
+                "Host": f"127.0.0.1:{self.port}",
+                "Cookie": self.cookie,
+                "X-AGC-CSRF": self.csrf,
+                "Origin": f"http://localhost:{self.port}",
+            },
+        )
+        self.assertEqual(st_alias, 403)
+        self.assertEqual(json.loads(raw_alias.decode("utf-8"))["reason"], "FORBIDDEN_ORIGIN")
+
+        # Raw TCP HTTP check rejecting repeated Host, Origin, and Cookie headers
+        import socket
+
+        def _send_raw_http(raw_req: bytes) -> tuple[int, dict]:
+            with socket.create_connection(("127.0.0.1", self.port), timeout=5.0) as sock:
+                sock.sendall(raw_req)
+                chunks: list[bytes] = []
+                while True:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+            raw_resp = b"".join(chunks)
+            head_raw, _, body_raw = raw_resp.partition(b"\r\n\r\n")
+            status_line = head_raw.split(b"\r\n", 1)[0].decode("latin-1")
+            code = int(status_line.split()[1])
+            return code, json.loads(body_raw.decode("utf-8"))
+
+        body_bytes = json.dumps({"skill": None}).encode("utf-8")
+        common_tail = (
+            f"X-AGC-CSRF: {self.csrf}\r\n"
+            "Content-Type: application/json\r\n"
+            f"Content-Length: {len(body_bytes)}\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode("latin-1") + body_bytes
+
+        # Repeated Host -> 403 FORBIDDEN_HOST
+        raw_dup_host = (
+            f"POST /api/skills/verify HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{self.port}\r\n"
+            f"Host: 127.0.0.1:{self.port}\r\n"
+            f"Cookie: {self.cookie}\r\n"
+            f"Origin: {origin}\r\n"
+        ).encode("latin-1") + common_tail
+        st_dh, pay_dh = _send_raw_http(raw_dup_host)
+        self.assertIn(st_dh, (400, 403))
+        self.assertEqual(pay_dh["reason"], "FORBIDDEN_HOST")
+
+        # Repeated Origin -> 403 FORBIDDEN_ORIGIN
+        raw_dup_orig = (
+            f"POST /api/skills/verify HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{self.port}\r\n"
+            f"Cookie: {self.cookie}\r\n"
+            f"Origin: {origin}\r\n"
+            f"Origin: {origin}\r\n"
+        ).encode("latin-1") + common_tail
+        st_do, pay_do = _send_raw_http(raw_dup_orig)
+        self.assertEqual(st_do, 403)
+        self.assertEqual(pay_do["reason"], "FORBIDDEN_ORIGIN")
+
+        # Repeated Cookie -> fails closed (401 UNAUTHORIZED)
+        raw_dup_cookie = (
+            f"POST /api/skills/verify HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{self.port}\r\n"
+            f"Cookie: {self.cookie}\r\n"
+            f"Cookie: {self.cookie}\r\n"
+            f"Origin: {origin}\r\n"
+        ).encode("latin-1") + common_tail
+        st_dc, pay_dc = _send_raw_http(raw_dup_cookie)
+        self.assertEqual(st_dc, 401)
+        self.assertEqual(pay_dc["reason"], "UNAUTHORIZED")
+
     def test_08_discover_inspect_to_install_http_consistency(self) -> None:
         # Git Commit A inspected -> repo advances to B -> install pinned to A succeeds with A's hash
         repo = self.tmp / "http_pin_repo"
@@ -835,6 +912,54 @@ class StudioAcceptanceTests(unittest.TestCase):
         )
         self.assertEqual(st_lfail, 409, lfail)
         self.assertEqual(lfail["reason"], "INSPECTED_PACKAGE_MISMATCH")
+
+        # Blank expected_package_sha256 -> 400 INVALID_EXPECTED_HASH; blank expected_commit -> 400 INVALID_EXPECTED_COMMIT
+        st_blank_h, pay_blank_h = self._api(
+            "POST",
+            "/api/skills/install",
+            {"source": str(repo), "skill": "http-pin", "subpath": sk_subpath, "expected_package_sha256": ""},
+        )
+        self.assertEqual(st_blank_h, 400, pay_blank_h)
+        self.assertEqual(pay_blank_h["reason"], "INVALID_EXPECTED_HASH")
+
+        st_blank_c, pay_blank_c = self._api(
+            "POST",
+            "/api/skills/install",
+            {"source": str(repo), "skill": "http-pin", "subpath": sk_subpath, "expected_commit": "  "},
+        )
+        self.assertEqual(st_blank_c, 400, pay_blank_c)
+        self.assertEqual(pay_blank_c["reason"], "INVALID_EXPECTED_COMMIT")
+
+        # Install with ref=None + one-time expected_commit=commit_a -> installs A, then POST /api/skills/update advances to B
+        repo2 = self.tmp / "http_unpinned_repo"
+        u_a = _init_git_skill_repo(repo2, "http-unpinned", "1.0.0", "MIT License\n", "unpinned-A\n")
+        st_s2, s2 = self._api("POST", "/api/skills/search", {"source": str(repo2)})
+        self.assertEqual(st_s2, 200, s2)
+        st_i2, insp2 = self._api(
+            "POST",
+            "/api/skills/inspect",
+            {"source": str(repo2), "skill": "http-unpinned", "subpath": s2["skills"][0]["subpath"], "ref": s2["commit"]},
+        )
+        self.assertEqual(st_i2, 200, insp2)
+        u_b = _commit_update(repo2, "http-unpinned", "2.0.0", "unpinned-B\n")
+        st_uinst, uok = self._api(
+            "POST",
+            "/api/skills/install",
+            {
+                "source": str(repo2),
+                "skill": "http-unpinned",
+                "subpath": s2["skills"][0]["subpath"],
+                "ref": None,
+                "expected_commit": u_a,
+                "expected_package_sha256": insp2["skill"]["package_sha256"],
+                "expected_payload_sha256": insp2["skill"]["payload_sha256"],
+            },
+        )
+        self.assertEqual(st_uinst, 200, uok)
+        self.assertEqual(uok["skill"]["commit"], u_a)
+        st_upd, upd_pay = self._api("POST", "/api/skills/update", {"skill": "http-unpinned"})
+        self.assertEqual(st_upd, 200, upd_pay)
+        self.assertEqual(upd_pay["skill"]["commit"], u_b)
 
         # License/security gate still rejects 403 even with matching commit + hash
         gpl_repo = self.tmp / "http_gpl"
@@ -935,7 +1060,23 @@ class StudioAcceptanceTests(unittest.TestCase):
         d_rel = collect_agent_diagnostics(lib_dir, roots, manifest_path, home, which_ok, ver_v1, env={})
         self.assertEqual({a["id"]: a for a in d_rel["agents"]}["antigravity"]["status"], "deployed")
 
-        # 4. PI_CODING_AGENT_DIR handling for OMP
+        # 3e. Missing binary -> current_env_verification.verified MUST be False even with records present
+        (agc_dir / "current").unlink()
+        (agc_dir / "current").symlink_to(rel_v1)
+        d_nobin = collect_agent_diagnostics(lib_dir, roots, manifest_path, home, lambda _: None, ver_v1, env={})
+        ag_nobin = {a["id"]: a for a in d_nobin["agents"]}["antigravity"]
+        self.assertFalse(ag_nobin["current_env_verification"]["verified"])
+        self.assertNotEqual(ag_nobin["status"], "verified")
+
+        # 4. PI_CODING_AGENT_DIR handling for OMP (missing path + unexpandable ~user)
+        d_pi_tilde = collect_agent_diagnostics(
+            lib_dir, roots, manifest_path, home, which_ok, ver_v1, env={"PI_CODING_AGENT_DIR": "~nonexistent_agc_user_xyz"}
+        )
+        omp_tilde = {a["id"]: a for a in d_pi_tilde["agents"]}["omp"]
+        self.assertEqual(omp_tilde["status"], "unknown_or_unsupported")
+        self.assertEqual(omp_tilde["entry_path_source"], "PI_CODING_AGENT_DIR (unconfirmed)")
+        self.assertFalse(omp_tilde["agc_wired"])
+
         pi_missing = self.tmp / "pi_missing"
         d_pi_miss = collect_agent_diagnostics(
             lib_dir, roots, manifest_path, home, which_ok, ver_v1, env={"PI_CODING_AGENT_DIR": str(pi_missing)}
@@ -960,8 +1101,8 @@ class StudioAcceptanceTests(unittest.TestCase):
         from agc_core.version import __version__
         from agc_studio.diagnostics import MAX_READ_BYTES
 
-        # Prepare >512 KiB skill bundle file, workflow doc, governance doc, plus binary NUL skill file
-        big_bytes = b"X" * (MAX_READ_BYTES + 4096)
+        # Prepare 600 KiB (>512 KiB) skill bundle file, workflow doc, governance doc, plus binary NUL skill file
+        big_bytes = b"X" * (600 * 1024)
         skill_big = self.lib / "skills" / "local-note" / "references" / "huge.md"
         skill_big.parent.mkdir(parents=True, exist_ok=True)
         skill_big.write_bytes(big_bytes)
@@ -996,31 +1137,18 @@ class StudioAcceptanceTests(unittest.TestCase):
             def __exit__(self, *args):
                 return self._inner.__exit__(*args)
 
-        in_preview = threading.local()
-
         def spy_open(path_self: Path, mode: str = "r", *args, **kwargs):
             handle = real_open(path_self, mode, *args, **kwargs)
-            if not getattr(in_preview, "active", False):
-                return handle
             try:
                 resolved = path_self.resolve()
             except OSError:
                 resolved = path_self
-            if "b" in mode and resolved in watched:
+            if resolved in watched:
                 return _SpyHandle(handle, resolved)
             return handle
 
-        from agc_studio import diagnostics as studio_diag
-        real_snippet = studio_diag._read_text_snippet
-
-        def spy_snippet(path: Path, max_bytes: int = MAX_READ_BYTES):
-            in_preview.active = True
-            try:
-                return real_snippet(path, max_bytes=max_bytes)
-            finally:
-                in_preview.active = False
-
-        with mock.patch.object(Path, "open", spy_open), mock.patch.object(studio_diag, "_read_text_snippet", spy_snippet):
+        # Inspect EVERY read on watched files across the entire HTTP request lifecycle (no in_preview gating)
+        with mock.patch.object(Path, "open", spy_open):
             st_sk, sk_pay = self._api("GET", "/api/skills/local-note/file?path=references/huge.md")
             st_wf, wf_pay = self._api("GET", "/api/workflows/development-workflow/doc")
             st_gv, gv_pay = self._api("GET", "/api/governance/doc?id=gemini_md")
@@ -1049,11 +1177,24 @@ class StudioAcceptanceTests(unittest.TestCase):
         self.assertIsNone(ov["installed_version"])
         self.assertTrue(ov["release_consistency"]["consistent"])
 
-        # With mismatched manifest installed_version, release_consistency flags mismatch
-        bad_manifest = self.tmp / "bad_manifest.json"
-        bad_manifest.write_text(json.dumps({"installed_version": "0.1.0"}) + "\n", encoding="utf-8")
+        # Dangling current symlink + mismatched manifest installed_version both flagged by release_consistency
+        agc_root = self.tmp / "broken_agc"
+        lib_bad = agc_root / "library"
+        shutil.copytree(REPO_ROOT / "examples" / "library", lib_bad)
+        (agc_root / "current").symlink_to(agc_root / "releases" / "missing-rel")
+        bad_manifest = agc_root / "INSTALL_MANIFEST.json"
+        bad_manifest.write_text(
+            json.dumps(
+                {
+                    "installed_version": "0.1.0",
+                    "stable_release_symlink": {"link": str(agc_root / "current"), "target": str(agc_root / "releases" / "missing-rel")},
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
         srv2 = create_studio_server(
-            StudioConfig(library_dir=self.lib, source_specs=[f"ext={self.ext}"], manifest_path=bad_manifest, home_dir=self.home)
+            StudioConfig(library_dir=lib_bad, source_specs=[], manifest_path=bad_manifest, home_dir=self.home)
         )
         t2 = threading.Thread(target=srv2.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         t2.start()
@@ -1069,7 +1210,395 @@ class StudioAcceptanceTests(unittest.TestCase):
             t2.join(timeout=2.0)
             srv2.server_close()
         self.assertFalse(ov2["release_consistency"]["consistent"])
-        self.assertTrue(ov2["release_consistency"]["mismatches"])
+        self.assertGreaterEqual(len(ov2["release_consistency"]["mismatches"]), 2)
+        self.assertTrue(any("dangling" in m.lower() for m in ov2["release_consistency"]["mismatches"]))
+
+    def test_11_discover_ui_stale_inspect_and_mismatch_recovery_js(self) -> None:
+        node_bin = Path("/opt/homebrew/bin/node")
+        self.assertTrue(node_bin.is_file(), f"Expected Node binary at {node_bin}")
+        app_js_path = REPO_ROOT / "agc_studio" / "static" / "app.js"
+
+        js_harness = r"""
+const assert = require("assert");
+const fs = require("fs");
+const vm = require("vm");
+
+function makeClassList(initial) {
+  const set = new Set(initial || []);
+  return {
+    add: (...c) => c.forEach((x) => set.add(x)),
+    remove: (...c) => c.forEach((x) => set.delete(x)),
+    toggle: (c, force) => (force === undefined ? (set.has(c) ? set.delete(c) : set.add(c)) : (force ? set.add(c) : set.delete(c))),
+    contains: (c) => set.has(c),
+  };
+}
+
+function makeNode(tag, id) {
+  const listeners = {};
+  const node = {
+    tagName: String(tag || "div").toUpperCase(),
+    id: id || "",
+    className: "",
+    classList: makeClassList(),
+    attrs: {},
+    children: [],
+    parentNode: null,
+    value: "",
+    checked: false,
+    disabled: false,
+    _text: "",
+    get firstChild() { return this.children[0] || null; },
+    get textContent() {
+      if (this.children.length === 0) return this._text;
+      return this._text + this.children.map((c) => c.textContent).join("");
+    },
+    set textContent(v) { this._text = String(v); this.children = []; },
+    setAttribute(k, v) { this.attrs[k] = String(v); if (k === "value") this.value = String(v); if (k === "id") this.id = String(v); },
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; },
+    appendChild(c) { c.parentNode = this; this.children.push(c); return c; },
+    removeChild(c) { const idx = this.children.indexOf(c); if (idx >= 0) this.children.splice(idx, 1); return c; },
+    addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+    dispatch(ev, extra) {
+      const evt = Object.assign({ target: node }, extra || {});
+      const list = listeners[ev] || [];
+      return Promise.all(list.map((fn) => fn(evt)));
+    },
+  };
+  return node;
+}
+
+const byId = {};
+const views = ["overview", "skills", "discover", "workflows", "governance", "agents", "history"];
+for (const id of ["view-title", "topbar-subtitle", "btn-refresh", "btn-verify-all", "alert-region", "modal-backdrop", "modal-title", "modal-body", "modal-actions", "modal-close"]) {
+  byId[id] = makeNode("div", id);
+}
+const navButtons = views.map((v) => {
+  const b = makeNode("button");
+  b.setAttribute("data-view", v);
+  b.className = v === "overview" ? "nav-item active" : "nav-item";
+  b.classList = makeClassList(v === "overview" ? ["nav-item", "active"] : ["nav-item"]);
+  return b;
+});
+const viewNodes = views.map((v) => {
+  const sec = makeNode("section", "view-" + v);
+  sec.classList = makeClassList(v === "overview" ? ["view", "active"] : ["view"]);
+  byId[sec.id] = sec;
+  return sec;
+});
+
+const csrfMeta = makeNode("meta");
+csrfMeta.setAttribute("content", "csrf-test");
+const docListeners = {};
+const document = {
+  createElement: (t) => makeNode(t),
+  createElementNS: (_ns, t) => makeNode(t),
+  createTextNode: (t) => { const n = makeNode("#text"); n._text = String(t); return n; },
+  getElementById: (id) => byId[id] || null,
+  querySelector: (sel) => (sel === 'meta[name="agc-csrf"]' ? csrfMeta : null),
+  querySelectorAll: (sel) => (sel === ".nav-item" ? navButtons : (sel === ".view" ? viewNodes : [])),
+  addEventListener: (ev, fn) => { (docListeners[ev] = docListeners[ev] || []).push(fn); },
+};
+
+function findFirst(root, pred) {
+  if (pred(root)) return root;
+  for (const c of root.children) {
+    const f = findFirst(c, pred);
+    if (f) return f;
+  }
+  return null;
+}
+
+let deferredInspectResolve = null;
+let installPayloads = [];
+let installMode = "mismatch";
+
+const fetchMock = async (url, opts) => {
+  const body = opts && opts.body ? JSON.parse(opts.body) : null;
+  if (url === "/api/overview") {
+    return {
+      ok: true,
+      json: async () => ({
+        status: "OK",
+        package_version: null,
+        active_release: "/tmp/releases/v0.3.1-test",
+        library_path: "/tmp/lib",
+        source_roots: { library: "/tmp/lib" },
+        installed_version: "0.3.1",
+        pinned_commit: "abc1234",
+        counts: { total: 1, managed: 1, unmanaged_library: 0, external: 0, workflows: 1 },
+        verify_exit_code: 0,
+        release_consistency: { consistent: true, mismatches: [] },
+        platform_note: "macOS test",
+      }),
+    };
+  }
+  if (url.startsWith("/api/skills?")) {
+    return { ok: true, json: async () => ({ status: "OK", skills: [] }) };
+  }
+  if (url === "/api/skills/search") {
+    return {
+      ok: true,
+      json: async () => ({
+        source: body.source,
+        commit: "commit_a",
+        count: 1,
+        skills: [{ name: "demo-sk", description: "Demo", version: "1.0.0", license: "MIT", license_class: "permissive", subpath: "skills/demo-sk", source_type: "git", commit: "commit_a" }],
+      }),
+    };
+  }
+  if (url === "/api/skills/inspect") {
+    if (deferredInspectResolve) {
+      return await new Promise((resolve) => { deferredInspectResolve.push(resolve); });
+    }
+    return {
+      ok: true,
+      json: async () => ({
+        skill: {
+          name: "demo-sk",
+          source: body.source,
+          source_type: "git",
+          commit: "commit_a",
+          subpath: "skills/demo-sk",
+          version: "1.0.0",
+          license: "MIT",
+          license_class: "permissive",
+          license_source: "LICENSE",
+          package_sha256: "a".repeat(64),
+          payload_sha256: "b".repeat(64),
+          file_count: 2,
+          script_files: [],
+          security_findings: [],
+        },
+      }),
+    };
+  }
+  if (url === "/api/skills/install") {
+    installPayloads.push(body);
+    if (installMode === "mismatch") {
+      return { ok: false, json: async () => ({ status: "BLOCKED", reason: "INSPECTED_PACKAGE_MISMATCH", detail: "Changed upstream" }) };
+    }
+    return { ok: true, json: async () => ({ status: "INSTALLED", skill: { commit: "commit_a", package_sha256: "a".repeat(64) } }) };
+  }
+  throw new Error("Unexpected URL: " + url);
+};
+
+const ctx = {
+  document,
+  window: { location: { hash: "" } },
+  history: { replaceState: () => {} },
+  fetch: fetchMock,
+  URLSearchParams,
+  console,
+  setTimeout,
+  clearTimeout,
+};
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync(process.env.APP_JS_PATH, "utf8"), ctx);
+
+(async () => {
+  await Promise.all((docListeners.DOMContentLoaded || []).map((fn) => fn()));
+  await new Promise((r) => setTimeout(r, 15));
+
+  // Overview falls back to "unknown" (never hardcoded "0.3.1") and renders Active Release
+  const ovText = byId["view-overview"].textContent;
+  assert(ovText.includes("Active Release"), "Overview missing Active Release label");
+  assert(ovText.includes("/tmp/releases/v0.3.1-test"), "Overview missing active_release value");
+  assert(!ovText.includes("Package Version0.3.1"), "Overview still hardcodes 0.3.1 fallback");
+  assert(ovText.includes("unknown"), "Overview missing unknown package_version fallback");
+
+  // Switch to Discover view
+  await navButtons[2].dispatch("click");
+  await new Promise((r) => setTimeout(r, 10));
+  const discRoot = byId["view-discover"];
+  const srcInput = findFirst(discRoot, (n) => n.tagName === "INPUT");
+  const searchBtn = findFirst(discRoot, (n) => n.tagName === "BUTTON" && n.textContent === "Search Source");
+  srcInput.value = "/tmp/repoA";
+  await searchBtn.dispatch("click");
+  await new Promise((r) => setTimeout(r, 10));
+
+  // Case (a): Delayed Inspect response discarded after source input edits
+  deferredInspectResolve = [];
+  const inspectBtn1 = findFirst(discRoot, (n) => n.tagName === "BUTTON" && n.textContent === "Inspect");
+  const inspectPromise1 = inspectBtn1.dispatch("click");
+  srcInput.value = "/tmp/repoB";
+  await srcInput.dispatch("input");
+  assert(deferredInspectResolve.length === 1, "Expected pending inspect request");
+  deferredInspectResolve[0]({
+    ok: true,
+    json: async () => ({
+      skill: { name: "demo-sk", source: "/tmp/repoA", source_type: "git", commit: "commit_a", subpath: "skills/demo-sk", version: "1.0.0", license: "MIT", license_class: "permissive", license_source: "LICENSE", package_sha256: "a".repeat(64), payload_sha256: "b".repeat(64), file_count: 2, script_files: [], security_findings: [] },
+    }),
+  });
+  await inspectPromise1;
+  assert(!discRoot.textContent.includes("Pre-Install Inspection"), "Stale delayed Inspect populated card after input change");
+
+  // Case (b)+(c): Search -> Inspect -> Install mismatch clears inspect card & sends ref:null + expected_commit + expected_payload_sha256
+  deferredInspectResolve = null;
+  srcInput.value = "/tmp/repoA";
+  await searchBtn.dispatch("click");
+  await new Promise((r) => setTimeout(r, 10));
+  const inspectBtn2 = findFirst(discRoot, (n) => n.tagName === "BUTTON" && n.textContent === "Inspect");
+  await inspectBtn2.dispatch("click");
+  await new Promise((r) => setTimeout(r, 10));
+  assert(discRoot.textContent.includes("Pre-Install Inspection: demo-sk"), "Expected active Pre-Install Inspection card");
+
+  const installBtn = findFirst(discRoot, (n) => n.tagName === "BUTTON" && n.textContent === "Install Single Skill to Central Library");
+  await installBtn.dispatch("click");
+  await new Promise((r) => setTimeout(r, 10));
+  assert(installPayloads.length === 1, "Expected 1 install payload");
+  assert.strictEqual(installPayloads[0].ref, null, "Discover install must pass ref:null");
+  assert.strictEqual(installPayloads[0].expected_commit, "commit_a");
+  assert.strictEqual(installPayloads[0].expected_package_sha256, "a".repeat(64));
+  assert.strictEqual(installPayloads[0].expected_payload_sha256, "b".repeat(64));
+  assert(!discRoot.textContent.includes("Pre-Install Inspection"), "Mismatch err.reason did not clear stale inspect card");
+  console.log("APP_JS_OK");
+})();
+"""
+        env = dict(os.environ, APP_JS_PATH=str(app_js_path))
+        proc = subprocess.run([str(node_bin), "-e", js_harness], capture_output=True, text=True, env=env, check=False)
+        self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr}\nstdout={proc.stdout}")
+        self.assertIn("APP_JS_OK", proc.stdout)
+
+    def test_12_real_studio_subprocess_shutdown_during_staging_and_commit(self) -> None:
+        import signal
+        from unittest import mock
+        from agc_core import resolver as agc_resolver, skills_manager as agc_skills
+        from agc_studio.server import run_studio
+
+        # (a) Real subprocess SIGTERM during staging -> exits 1 with SHUTDOWN_DRAIN_TIMEOUT, cleans .agc-staging, library VERIFIED
+        repo = self.tmp / "subproc_slow_repo"
+        _init_git_skill_repo(repo, "subproc-slow", "1.0.0", "MIT License\n", "slow\n")
+        ready_port = self.tmp / "subproc_port.txt"
+        child_started = self.tmp / "subproc_child.flag"
+        sub_script = (
+            "import json, os, pathlib, signal, subprocess, sys, threading\n"
+            "from unittest import mock\n"
+            "from agc_studio.server import StudioConfig, create_studio_server, run_studio\n"
+            f"cfg = StudioConfig(library_dir=pathlib.Path({str(self.lib)!r}), source_specs=[{f'ext={self.ext}'!r}], home_dir=pathlib.Path({str(self.home)!r}))\n"
+            "srv = create_studio_server(cfg)\n"
+            f"pathlib.Path({str(ready_port)!r}).write_text(json.dumps({{'port': srv.bound_port, 'token': srv.session_token, 'csrf': srv.csrf_token}}))\n"
+            "def _h(_s, _f): srv.request_shutdown()\n"
+            "signal.signal(signal.SIGTERM, _h)\n"
+            "real_popen = subprocess.Popen\n"
+            "def slow_popen(cmd, *args, **kwargs):\n"
+            f"    pathlib.Path({str(child_started)!r}).write_text('started')\n"
+            "    return real_popen([sys.executable, '-c', \"import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)\"], *args, **kwargs)\n"
+            "with mock.patch('agc_core.skills_manager.subprocess.Popen', side_effect=slow_popen):\n"
+            "    drained = run_studio(srv, drain_timeout=0.15, commit_grace=2.5)\n"
+            "raise SystemExit(0 if drained else 1)\n"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-P", "-c", sub_script],
+            cwd=str(REPO_ROOT),
+            env=dict(os.environ, PYTHONPATH=str(REPO_ROOT)),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            deadline = time.monotonic() + 8.0
+            while time.monotonic() < deadline and not ready_port.is_file():
+                time.sleep(0.02)
+            self.assertTrue(ready_port.is_file(), "Subprocess Studio did not bind")
+            info = json.loads(ready_port.read_text(encoding="utf-8"))
+
+            def _trigger_install() -> None:
+                try:
+                    c = http.client.HTTPConnection("127.0.0.1", info["port"], timeout=10.0)
+                    c.request(
+                        "POST",
+                        "/api/skills/install",
+                        body=json.dumps({"source": str(repo), "skill": "subproc-slow"}).encode("utf-8"),
+                        headers={
+                            "Content-Type": "application/json",
+                            "X-AGC-Token": info["token"],
+                            "X-AGC-CSRF": info["csrf"],
+                        },
+                    )
+                    c.getresponse().read()
+                    c.close()
+                except Exception:
+                    pass
+
+            req_t = threading.Thread(target=_trigger_install, daemon=True)
+            req_t.start()
+            while time.monotonic() < deadline and not child_started.is_file():
+                time.sleep(0.02)
+            self.assertTrue(child_started.is_file(), "Slow git clone subprocess did not start")
+
+            proc.send_signal(signal.SIGTERM)
+            _, stderr_out = proc.communicate(timeout=10.0)
+            req_t.join(timeout=2.0)
+            self.assertEqual(proc.returncode, 1, stderr_out)
+            self.assertIn("SHUTDOWN_DRAIN_TIMEOUT", stderr_out)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5.0)
+
+        self.assertFalse((self.lib / "skills" / "subproc-slow").exists())
+        staging_left = list((self.lib / ".agc-staging").iterdir()) if (self.lib / ".agc-staging").exists() else []
+        self.assertEqual(staging_left, [])
+        vcode, vpay = agc_skills.verify_skills(self.lib, {"library": self.lib, "ext": self.ext}, None)
+        self.assertEqual(vcode, 0, vpay)
+
+        # (b) Shutdown timeout arriving while mutation is inside commit_guard completes atomic swap + lockfile write
+        local_src = self.tmp / "commit_guard_src"
+        sk = local_src / "guard-skill"
+        sk.mkdir(parents=True)
+        (sk / "LICENSE").write_text("MIT License\n", encoding="utf-8")
+        (sk / "SKILL.md").write_text("---\nname: guard-skill\ndescription: Guard test.\nversion: 1.0.0\n---\n# Guard\n", encoding="utf-8")
+
+        srv_g = create_studio_server(self.config)
+        entered_commit = threading.Event()
+        release_commit = threading.Event()
+        real_swap = agc_skills._swap_staged_dir
+
+        def delayed_swap(*args, **kwargs):
+            entered_commit.set()
+            release_commit.wait(timeout=5.0)
+            return real_swap(*args, **kwargs)
+
+        run_results: list[bool] = []
+        run_t = threading.Thread(target=lambda: run_results.append(run_studio(srv_g, drain_timeout=0.05, commit_grace=0.5)), daemon=True)
+        run_t.start()
+        try:
+            with mock.patch("agc_core.skills_manager._swap_staged_dir", side_effect=delayed_swap):
+                def _post_guard() -> None:
+                    c = http.client.HTTPConnection("127.0.0.1", srv_g.bound_port, timeout=10.0)
+                    try:
+                        c.request(
+                            "POST",
+                            "/api/skills/install",
+                            body=json.dumps({"source": str(local_src), "skill": "guard-skill"}).encode("utf-8"),
+                            headers={
+                                "Content-Type": "application/json",
+                                "X-AGC-Token": srv_g.session_token,
+                                "X-AGC-CSRF": srv_g.csrf_token,
+                            },
+                        )
+                        c.getresponse().read()
+                    finally:
+                        c.close()
+
+                post_t = threading.Thread(target=_post_guard, daemon=True)
+                post_t.start()
+                self.assertTrue(entered_commit.wait(timeout=5.0), "Mutation did not reach commit_guard")
+                srv_g.request_shutdown()
+                # Let drain_timeout (0.05s) expire while commit_guard is held, then release swap
+                time.sleep(0.15)
+                release_commit.set()
+                post_t.join(timeout=5.0)
+                run_t.join(timeout=5.0)
+        finally:
+            release_commit.set()
+            srv_g.server_close()
+
+        self.assertTrue((self.lib / "skills" / "guard-skill" / "SKILL.md").is_file())
+        lock_data = agc_resolver.load_lockfile(self.lib)
+        self.assertIn("guard-skill", lock_data)
+        vc2, vp2 = agc_skills.verify_skills(self.lib, {"library": self.lib, "ext": self.ext}, None)
+        self.assertEqual(vc2, 0, vp2)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,8 @@
 """Loopback HTTP server and security middleware for AGC Studio GUI."""
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -15,9 +17,11 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from agc_core.resolver import (
     ADVISORY_NOTE,
+    PACKAGE_EXCLUDED_DIRS,
     AgcBlockedError,
     load_catalog,
     load_lockfile,
+    parse_frontmatter,
     parse_source_roots,
     resolve_safe_path,
 )
@@ -42,6 +46,7 @@ from .diagnostics import (
     list_safe_bundle_files,
     load_manifest_summary,
     read_bounded_text_preview,
+    read_bounded_text_preview_with_hash,
     read_safe_bundle_file,
     read_whitelisted_gov_file,
 )
@@ -65,6 +70,7 @@ STATUS_MAP: dict[str, int] = {
     "SOURCE_REQUIRED": 400,
     "INVALID_REQUEST_BODY": 400,
     "INVALID_EXPECTED_HASH": 400,
+    "INVALID_EXPECTED_COMMIT": 400,
     "LIBRARY_LOCK_BUSY": 409,
     "DUPLICATE_RESOURCE_NAME": 409,
     "REQUIRED_BY_WORKFLOW": 409,
@@ -231,8 +237,26 @@ class StudioHTTPServer(ThreadingHTTPServer):
         self._inflight_cond = threading.Condition(self._inflight_lock)
         self._inflight_mutations = 0
         self._shutting_down = False
+        self._commit_closed = False
+        self._in_commit = 0
         super().__init__(server_address, StudioRequestHandler)
         self.bound_port = self.server_address[1]
+
+    @contextmanager
+    def commit_guard(self) -> Iterator[None]:
+        """Synchronize the short atomic commit window with shutdown drain."""
+        with self._inflight_lock:
+            if self._commit_closed or self.cancel_event.is_set():
+                raise AgcBlockedError("OPERATION_CANCELLED", detail="Server shutdown closed library commit window.")
+            self._in_commit += 1
+        try:
+            yield
+        finally:
+            with self._inflight_cond:
+                if self._in_commit > 0:
+                    self._in_commit -= 1
+                if self._in_commit == 0:
+                    self._inflight_cond.notify_all()
 
     @property
     def inflight_mutations(self) -> int:
@@ -269,14 +293,16 @@ class StudioHTTPServer(ThreadingHTTPServer):
             threading.Thread(target=self.shutdown, daemon=True).start()
 
     def drain_mutations(self, timeout: float = 30.0, commit_grace: float = 2.0) -> bool:
-        """Wait for active library mutations; on timeout, signal cancellation and allow brief commit grace."""
+        """Wait for active library mutations; on timeout, block new commits and finish any active commit."""
         with self._inflight_cond:
             self._shutting_down = True
             if self._inflight_cond.wait_for(lambda: self._inflight_mutations == 0, timeout=timeout):
                 return True
+            self._commit_closed = True
         self.cancel_event.set()
-        if commit_grace > 0:
-            with self._inflight_cond:
+        with self._inflight_cond:
+            self._inflight_cond.wait_for(lambda: self._in_commit == 0)
+            if commit_grace > 0:
                 self._inflight_cond.wait_for(lambda: self._inflight_mutations == 0, timeout=commit_grace)
         return False
 
@@ -329,14 +355,17 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         return {f"http://127.0.0.1:{p}", f"http://localhost:{p}"}
 
     def _check_host(self) -> bool:
-        host = (self.headers.get("Host") or "").strip()
-        if host not in self._allowed_hosts():
+        hosts = self.headers.get_all("Host") or []
+        if len(hosts) != 1 or hosts[0].strip() not in self._allowed_hosts():
             self._send_json(403, {"status": "BLOCKED", "reason": "FORBIDDEN_HOST", "is_authorization_or_pass": False})
             return False
         return True
 
     def _cookie_token(self) -> str:
-        raw = self.headers.get("Cookie") or ""
+        raw_cookies = self.headers.get_all("Cookie") or []
+        if len(raw_cookies) != 1:
+            return ""
+        raw = raw_cookies[0]
         if not raw:
             return ""
         jar: cookies.SimpleCookie = cookies.SimpleCookie()
@@ -352,24 +381,31 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         if tok and hmac.compare_digest(tok, self.server.session_token):
             return "cookie"
         if allow_header:
-            hdr = (self.headers.get("X-AGC-Token") or "").strip()
-            if hdr and hmac.compare_digest(hdr, self.server.session_token):
-                return "token_header"
+            hdrs = self.headers.get_all("X-AGC-Token") or []
+            if len(hdrs) == 1:
+                hdr = hdrs[0].strip()
+                if hdr and hmac.compare_digest(hdr, self.server.session_token):
+                    return "token_header"
         return None
 
     def _check_post_csrf_and_origin(self, auth_mode: str) -> bool:
-        raw_origin = self.headers.get("Origin")
-        origin = (raw_origin or "").strip()
-        allowed = self._allowed_origins()
+        origins = self.headers.get_all("Origin") or []
+        if len(origins) > 1:
+            self._send_json(403, {"status": "BLOCKED", "reason": "FORBIDDEN_ORIGIN", "is_authorization_or_pass": False})
+            return False
+        host_hdr = (self.headers.get("Host") or "").strip()
+        expected_origin = f"http://{host_hdr}"
+        origin = origins[0].strip() if origins else None
         if auth_mode == "cookie":
-            if not origin or origin not in allowed:
+            if origin != expected_origin:
                 self._send_json(403, {"status": "BLOCKED", "reason": "FORBIDDEN_ORIGIN", "is_authorization_or_pass": False})
                 return False
         else:
-            if raw_origin is not None and (not origin or origin not in allowed):
+            if origins and origin != expected_origin:
                 self._send_json(403, {"status": "BLOCKED", "reason": "FORBIDDEN_ORIGIN", "is_authorization_or_pass": False})
                 return False
-        csrf = (self.headers.get("X-AGC-CSRF") or "").strip()
+        csrf_hdrs = self.headers.get_all("X-AGC-CSRF") or []
+        csrf = csrf_hdrs[0].strip() if len(csrf_hdrs) == 1 else ""
         if not csrf or not hmac.compare_digest(csrf, self.server.csrf_token):
             self._send_json(403, {"status": "BLOCKED", "reason": "CSRF_TOKEN_INVALID", "is_authorization_or_pass": False})
             return False
@@ -444,16 +480,67 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             return
         self._send_bytes(200, content_type, target.read_bytes(), {"Content-Security-Policy": CSP_HEADER})
 
+    def _read_raw_catalog(self, lib_dir: Path) -> dict[str, Any]:
+        cat_path = resolve_safe_path(lib_dir, "catalog.json")
+        if not cat_path.is_file():
+            raise AgcBlockedError("MISSING_OR_INVALID_CATALOG", detail=f"Catalog not found: {cat_path}")
+        try:
+            raw = json.loads(cat_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise AgcBlockedError("MISSING_OR_INVALID_CATALOG", detail=str(exc)) from exc
+        if not isinstance(raw, dict):
+            raise AgcBlockedError("MISSING_OR_INVALID_CATALOG", detail="Catalog root must be an object.")
+        return raw
+
     def _skill_dir_for_name(self, lib_dir: Path, roots: dict[str, Path], name: str) -> tuple[Path, Path]:
-        _, skills_map = load_catalog(lib_dir, roots)
-        if name not in skills_map:
-            raise AgcBlockedError("SKILL_NOT_FOUND", code=1, skill=name)
-        sk = skills_map[name]
-        src = sk["source_root"]
-        target_md = resolve_safe_path(roots[src], sk["rel_path"])
-        sk_dir = target_md.parent
-        limit_root = sk_dir if src == "library" else roots[src]
-        return sk_dir, limit_root
+        raw_cat = self._read_raw_catalog(lib_dir)
+        for item in raw_cat.get("skills", []) if isinstance(raw_cat.get("skills"), list) else []:
+            if isinstance(item, dict) and item.get("name") == name:
+                src = str(item.get("source_root") or "library")
+                if src not in roots:
+                    raise AgcBlockedError("UNKNOWN_SOURCE_ROOT", source_root=src)
+                target_md = resolve_safe_path(roots[src], str(item.get("rel_path") or ""))
+                sk_dir = target_md.parent
+                return sk_dir, (sk_dir if src == "library" else roots[src])
+
+        lib_skills = lib_dir / "skills"
+        if lib_skills.is_dir():
+            cand = resolve_safe_path(lib_skills, name)
+            if (cand / "SKILL.md").is_file():
+                return cand, cand
+
+        for alias, root in sorted(roots.items()):
+            if alias == "library" or not root.is_dir():
+                continue
+            direct = root / name
+            if (direct / "SKILL.md").is_file():
+                target_md = resolve_safe_path(root, f"{name}/SKILL.md")
+                return target_md.parent, root
+            for md_file in sorted(root.rglob("SKILL.md")):
+                if any(part in PACKAGE_EXCLUDED_DIRS for part in md_file.parts):
+                    continue
+                if md_file.parent.name == name:
+                    rel = md_file.relative_to(root).as_posix()
+                    target_md = resolve_safe_path(root, rel)
+                    return target_md.parent, root
+                head_text, _ = read_bounded_text_preview(md_file, max_bytes=32 * 1024)
+                if f"name: {name}" in head_text or f"name: '{name}'" in head_text or f'name: "{name}"' in head_text:
+                    rel = md_file.relative_to(root).as_posix()
+                    target_md = resolve_safe_path(root, rel)
+                    fm = parse_frontmatter(target_md)
+                    if str(fm.get("name") or "").strip() == name:
+                        return target_md.parent, root
+        raise AgcBlockedError("SKILL_NOT_FOUND", code=1, skill=name)
+
+    def _workflow_target_for_name(self, lib_dir: Path, roots: dict[str, Path], name: str) -> Path:
+        raw_cat = self._read_raw_catalog(lib_dir)
+        for item in raw_cat.get("workflows", []) if isinstance(raw_cat.get("workflows"), list) else []:
+            if isinstance(item, dict) and item.get("name") == name:
+                src = str(item.get("source_root") or "library")
+                if src not in roots:
+                    raise AgcBlockedError("UNKNOWN_SOURCE_ROOT", source_root=src)
+                return resolve_safe_path(roots[src], str(item.get("rel_path") or ""))
+        raise AgcBlockedError("WORKFLOW_NOT_FOUND", code=1, workflow=name)
 
     def _handle_get_api(self, path: str, query: dict[str, list[str]]) -> None:
         cfg = self.server.config
@@ -465,21 +552,31 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             skills = _enriched_skills(lib_dir, roots)
             ver_code, ver_payload = verify_skills(lib_dir, roots, None)
             cur_link = lib_dir.parent / "current"
-            active_release = str(cur_link.resolve()) if cur_link.exists() else None
+            active_release = None
+            if cur_link.exists():
+                try:
+                    active_release = str(cur_link.resolve())
+                except OSError:
+                    active_release = None
             mismatches: list[str] = []
             if manifest:
                 m_ver = manifest.get("installed_version")
                 if m_ver and str(m_ver) != __version__:
                     mismatches.append(f"Package version ({__version__}) != manifest installed_version ({m_ver}).")
                 sym = manifest.get("stable_release_symlink")
-                if isinstance(sym, dict) and sym.get("target") and active_release:
-                    try:
-                        if str(Path(str(sym["target"])).resolve()) != active_release:
-                            mismatches.append(
-                                f"Active current symlink ({active_release}) != manifest target ({sym['target']})."
-                            )
-                    except OSError:
-                        mismatches.append("Failed to resolve manifest stable_release_symlink.target.")
+                if isinstance(sym, dict) and sym.get("target"):
+                    if cur_link.is_symlink() and not cur_link.exists():
+                        mismatches.append("Active current symlink is broken/dangling.")
+                    elif not cur_link.exists():
+                        mismatches.append("Active current symlink is missing.")
+                    elif active_release:
+                        try:
+                            if str(Path(str(sym["target"])).resolve()) != active_release:
+                                mismatches.append(
+                                    f"Active current symlink ({active_release}) != manifest target ({sym['target']})."
+                                )
+                        except OSError:
+                            mismatches.append("Failed to resolve manifest stable_release_symlink.target.")
             counts = {
                 "total": len(skills),
                 "managed": sum(1 for s in skills if s.get("ownership") == "managed"),
@@ -536,19 +633,15 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
 
         if path.startswith("/api/workflows/") and path.endswith("/doc"):
             name = unquote(path[len("/api/workflows/"):-len("/doc")]).strip("/")
-            workflows, _ = load_catalog(lib_dir, roots)
-            if name not in workflows:
-                raise AgcBlockedError("WORKFLOW_NOT_FOUND", code=1, workflow=name)
-            wf = workflows[name]
-            target = resolve_safe_path(roots[wf["source_root"]], wf["rel_path"])
-            text, truncated = read_bounded_text_preview(target)
+            target = self._workflow_target_for_name(lib_dir, roots, name)
+            text, truncated, digest = read_bounded_text_preview_with_hash(target)
             self._send_json(
                 200,
                 {
                     "status": "OK",
                     "workflow": name,
                     "path": str(target),
-                    "sha256": wf["sha256"],
+                    "sha256": digest,
                     "truncated": truncated,
                     "content": text,
                 },
@@ -577,12 +670,18 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
 
         self._send_json(404, {"status": "BLOCKED", "reason": "UNKNOWN_ENDPOINT", "is_authorization_or_pass": False})
 
-    def _opt_str(self, body: dict[str, Any], key: str) -> str | None:
-        val = body.get(key)
-        if val is None:
+    def _opt_raw_str(self, body: dict[str, Any], key: str) -> str | None:
+        if key not in body or body[key] is None:
             return None
+        val = body[key]
         if not isinstance(val, str):
             raise AgcBlockedError("INVALID_REQUEST_BODY", code=2, detail=f"Field '{key}' must be a string.")
+        return val
+
+    def _opt_str(self, body: dict[str, Any], key: str) -> str | None:
+        val = self._opt_raw_str(body, key)
+        if val is None:
+            return None
         s = val.strip()
         return s or None
 
@@ -611,8 +710,11 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 self._opt_str(body, "ref"),
                 self._opt_str(body, "subpath"),
                 bool(self._opt_bool(body, "allow_unlicensed", False)),
-                expected_package_sha256=self._opt_str(body, "expected_package_sha256"),
+                expected_package_sha256=self._opt_raw_str(body, "expected_package_sha256"),
+                expected_payload_sha256=self._opt_raw_str(body, "expected_payload_sha256"),
+                expected_commit=self._opt_raw_str(body, "expected_commit"),
                 cancel_event=self.server.cancel_event,
+                commit_context=self.server.commit_guard,
             )
             self._send_json(200, payload)
             return
@@ -633,6 +735,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 self._opt_str(body, "source_override"),
                 allow_unlic,
                 cancel_event=self.server.cancel_event,
+                commit_context=self.server.commit_guard,
             )
             self._send_json(200, payload)
             return

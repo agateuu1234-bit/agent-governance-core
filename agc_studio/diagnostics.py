@@ -29,7 +29,7 @@ def _sha256_streaming(path: Path) -> str:
     return h.hexdigest()
 
 
-def inspect_path_state(path: Path) -> dict[str, Any]:
+def inspect_path_state(path: Path, *, compute_sha256: bool = True) -> dict[str, Any]:
     """Inspect a path via os.lstat without mutating or following broken symlinks."""
     try:
         st = os.lstat(path)
@@ -50,9 +50,10 @@ def inspect_path_state(path: Path) -> dict[str, Any]:
             resolved = path.resolve()
             info["canonical_path"] = str(resolved)
             target_st = resolved.stat()
-            if resolved.is_file() and target_st.st_size <= MAX_HASH_BYTES:
+            if resolved.is_file():
                 info["size_bytes"] = target_st.st_size
-                info["sha256"] = _sha256_streaming(resolved)
+                if compute_sha256 and target_st.st_size <= MAX_HASH_BYTES:
+                    info["sha256"] = _sha256_streaming(resolved)
         except OSError:
             pass
         return info
@@ -63,7 +64,7 @@ def inspect_path_state(path: Path) -> dict[str, Any]:
 
     info["kind"] = "file"
     info["size_bytes"] = st.st_size
-    if st.st_size <= MAX_HASH_BYTES:
+    if compute_sha256 and st.st_size <= MAX_HASH_BYTES:
         try:
             info["sha256"] = _sha256_streaming(path)
         except OSError:
@@ -90,14 +91,23 @@ def _default_version(binary_path: str) -> str | None:
         return None
 
 
-def _read_text_snippet(path: Path, max_bytes: int = MAX_READ_BYTES) -> tuple[str, bool]:
+def read_bounded_text_preview_with_hash(
+    path: Path, max_bytes: int = MAX_READ_BYTES
+) -> tuple[str, bool, str | None]:
+    """Read at most max_bytes + 1 bytes and hash complete payloads without extra disk reads."""
     with path.open("rb") as fh:
         data = fh.read(max_bytes + 1)
     truncated = len(data) > max_bytes
     chunk = data[:max_bytes]
+    digest = None if truncated else hashlib.sha256(chunk).hexdigest()
     if b"\x00" in chunk:
-        return "[Binary file preview omitted]", truncated
-    return chunk.decode("utf-8", errors="replace"), truncated
+        return "[Binary file preview omitted]", truncated, digest
+    return chunk.decode("utf-8", errors="replace"), truncated, digest
+
+
+def _read_text_snippet(path: Path, max_bytes: int = MAX_READ_BYTES) -> tuple[str, bool]:
+    text, truncated, _ = read_bounded_text_preview_with_hash(path, max_bytes=max_bytes)
+    return text, truncated
 
 
 def read_bounded_text_preview(path: Path, max_bytes: int = MAX_READ_BYTES) -> tuple[str, bool]:
@@ -151,18 +161,37 @@ def _read_git_diff(path: Path) -> str | None:
     if not path.exists():
         return None
     git_bin = "/usr/bin/git" if Path("/usr/bin/git").is_file() else "git"
+    proc: subprocess.Popen[bytes] | None = None
     try:
-        res = subprocess.run(
+        proc = subprocess.Popen(
             [git_bin, "-C", str(path.parent), "diff", "--", str(path)],
-            capture_output=True,
-            text=True,
-            timeout=GIT_TIMEOUT_S,
-            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
         )
-        if res.returncode == 0 and res.stdout.strip():
-            return res.stdout[:MAX_READ_BYTES]
+        raw = proc.stdout.read(MAX_READ_BYTES + 1) if proc.stdout is not None else b""
+        try:
+            proc.wait(timeout=GIT_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            try:
+                proc.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=0.5)
+            return None
+        if proc.returncode == 0 and raw:
+            text = raw[:MAX_READ_BYTES].decode("utf-8", errors="replace")
+            if len(raw) > MAX_READ_BYTES:
+                text += "\n... [diff preview truncated]"
+            return text if text.strip() else None
     except (OSError, subprocess.SubprocessError):
         return None
+    finally:
+        if proc is not None and proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
     return None
 
 
@@ -221,6 +250,8 @@ def _active_release_name(lib_dir: Path) -> str | None:
 
 def _evaluate_current_env_verification(
     agent_id: str,
+    installed: bool,
+    wired: bool,
     binary_version: str | None,
     entry_path: Path,
     entry_state: dict[str, Any],
@@ -231,14 +262,23 @@ def _evaluate_current_env_verification(
     records = manifest.get("agent_verification_records") if isinstance(manifest, dict) else None
     record = records.get(agent_id) if isinstance(records, dict) else None
     if not isinstance(record, dict):
+        reasons = ["No current-environment verification record in INSTALL_MANIFEST.json."]
+        if not installed:
+            reasons.append("Agent binary not found on PATH.")
+        if not wired:
+            reasons.append("AGC CLI wrapper or Shared Integration Skill missing.")
         return {
             "verified": False,
             "state": "no_current_evidence",
-            "reasons": ["No current-environment verification record in INSTALL_MANIFEST.json."],
+            "reasons": reasons,
             "record": None,
         }
 
-    reasons: list[str] = []
+    reasons = []
+    if not installed:
+        reasons.append("Agent binary not found on PATH.")
+    if not wired:
+        reasons.append("AGC CLI wrapper or Shared Integration Skill missing.")
     rec_ver = record.get("verified_agent_version")
     if not isinstance(rec_ver, str) or not rec_ver.strip():
         reasons.append("Verification record missing verified_agent_version.")
@@ -313,7 +353,7 @@ def _build_antigravity_diag(
     entry_has_agc = _entry_mentions_agc(entry_path)
     wired = cli_path.exists() and skill_path.exists()
     env_verif = _evaluate_current_env_verification(
-        "antigravity", version, entry_path, entry_state, skill_state, manifest, active_release_name
+        "antigravity", bool(binary), wired, version, entry_path, entry_state, skill_state, manifest, active_release_name
     )
     status = _agent_status(bool(binary), entry_state, entry_has_agc, env_verif["verified"], wired)
     return {
@@ -370,9 +410,15 @@ def _build_omp_diag(
     version = version_fn(binary) if binary else None
     pi_agent_dir = (env_map.get("PI_CODING_AGENT_DIR") or "").strip()
     if pi_agent_dir:
-        cand_dir = Path(pi_agent_dir).expanduser()
-        entry_path = cand_dir / "AGENTS.md"
-        if cand_dir.is_dir() and entry_path.is_file():
+        try:
+            cand_dir = Path(pi_agent_dir).expanduser()
+            entry_path = cand_dir / "AGENTS.md"
+            confirmed = cand_dir.is_dir() and entry_path.is_file()
+        except (RuntimeError, OSError):
+            cand_dir = Path(pi_agent_dir)
+            entry_path = cand_dir / "AGENTS.md"
+            confirmed = False
+        if confirmed:
             entry_path_source = "PI_CODING_AGENT_DIR"
             entry_uncertain = False
         else:
@@ -387,7 +433,7 @@ def _build_omp_diag(
     entry_has_agc = False if entry_uncertain else _entry_mentions_agc(entry_path)
     wired = cli_path.exists() and skill_path.exists()
     env_verif = _evaluate_current_env_verification(
-        "omp", version, entry_path, entry_state, skill_state, manifest, active_release_name
+        "omp", bool(binary), wired, version, entry_path, entry_state, skill_state, manifest, active_release_name
     )
     if entry_uncertain:
         env_verif = {
@@ -460,7 +506,7 @@ def _build_codex_diag(
     entry_has_agc = _entry_mentions_agc(entry_path)
     wired = cli_path.exists() and skill_path.exists()
     env_verif = _evaluate_current_env_verification(
-        "codex", version, entry_path, entry_state, skill_state, manifest, active_release_name
+        "codex", bool(binary), wired, version, entry_path, entry_state, skill_state, manifest, active_release_name
     )
     status = _agent_status(bool(binary), entry_state, entry_has_agc, env_verif["verified"], wired)
     return {
@@ -608,13 +654,13 @@ def read_whitelisted_gov_file(
     if doc_id not in spec_map:
         raise AgcBlockedError("DOC_NOT_FOUND", doc_id=doc_id)
     _, label, category, path = spec_map[doc_id]
-    state = inspect_path_state(path)
+    state = inspect_path_state(path, compute_sha256=False)
     if not state.get("exists") or state.get("kind") == "dir":
         raise AgcBlockedError("DOC_NOT_FOUND", doc_id=doc_id, detail="Document not present on disk.")
     target = path.resolve() if state.get("kind") == "symlink_valid" else path
     if not target.is_file():
         raise AgcBlockedError("DOC_NOT_FOUND", doc_id=doc_id)
-    content, truncated = _read_text_snippet(target)
+    content, truncated, digest = read_bounded_text_preview_with_hash(target)
     return {
         "status": "OK",
         "id": doc_id,
@@ -622,7 +668,7 @@ def read_whitelisted_gov_file(
         "category": category,
         "path": str(path),
         "canonical_path": str(target),
-        "sha256": state.get("sha256"),
+        "sha256": digest,
         "truncated": truncated,
         "content": content,
         "git": _read_git_meta(target),

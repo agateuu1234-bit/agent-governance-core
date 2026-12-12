@@ -1,8 +1,8 @@
 """Central Skills Lifecycle Management for AGC Core (Track B)."""
 from __future__ import annotations
 
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from datetime import datetime, timezone
 import fcntl
 import json
@@ -20,8 +20,11 @@ import uuid
 from .resolver import (
     ADVISORY_NOTE,
     LOCKFILE_SCHEMA,
+    PACKAGE_EXCLUDED_DIRS,
+    PACKAGE_EXCLUDED_FILES,
     AgcBlockedError,
     compute_package_hash,
+    compute_payload_digest,
     discover_skills,
     load_catalog,
     load_lockfile,
@@ -184,35 +187,83 @@ def _normalize_expected_sha256(expected: str | None) -> str | None:
             "INVALID_EXPECTED_HASH",
             code=2,
             expected_package_sha256=expected,
-            detail="expected_package_sha256 must be a 64-character hex SHA-256 digest.",
+            detail="expected digest must be a 64-character hex SHA-256 string.",
         )
     return expected.strip().lower()
 
 
+def _normalize_expected_commit(expected: str | None) -> str | None:
+    if expected is None:
+        return None
+    if not isinstance(expected, str) or not COMMIT_SHA_RE.match(expected.strip()):
+        raise AgcBlockedError(
+            "INVALID_EXPECTED_COMMIT",
+            code=2,
+            expected_commit=expected,
+            detail="expected_commit must be a 7-to-40 character hex Git SHA.",
+        )
+    return expected.strip().lower()
+
+
+def _pgid_alive(pgid: int) -> bool:
+    if not hasattr(os, "killpg"):
+        return False
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _close_proc_pipes(proc: subprocess.Popen[str]) -> None:
+    for stream in (proc.stdout, proc.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+
 def _terminate_process_group(proc: subprocess.Popen[str]) -> None:
+    pgid = proc.pid
     try:
         if hasattr(os, "killpg"):
-            os.killpg(proc.pid, signal.SIGTERM)
+            os.killpg(pgid, signal.SIGTERM)
         else:
             proc.terminate()
     except OSError:
         pass
-    try:
-        proc.wait(timeout=0.3)
-        return
-    except subprocess.TimeoutExpired:
-        pass
-    try:
-        if hasattr(os, "killpg"):
-            os.killpg(proc.pid, signal.SIGKILL)
-        else:
-            proc.kill()
-    except OSError:
-        pass
+
+    term_deadline = time.monotonic() + 0.3
+    while time.monotonic() < term_deadline:
+        proc.poll()
+        if proc.returncode is not None and not _pgid_alive(pgid):
+            break
+        time.sleep(0.02)
+
+    proc.poll()
+    if proc.returncode is None or _pgid_alive(pgid):
+        try:
+            if hasattr(os, "killpg"):
+                os.killpg(pgid, signal.SIGKILL)
+            else:
+                proc.kill()
+        except OSError:
+            pass
+        kill_deadline = time.monotonic() + 0.5
+        while time.monotonic() < kill_deadline:
+            proc.poll()
+            if proc.returncode is not None and not _pgid_alive(pgid):
+                break
+            time.sleep(0.02)
+
     try:
         proc.wait(timeout=0.5)
     except subprocess.TimeoutExpired:
         pass
+    _close_proc_pipes(proc)
 
 
 def _run_git(
@@ -248,19 +299,18 @@ def _run_git(
     except OSError as exc:
         raise AgcBlockedError("GIT_EXECUTION_FAILED", detail=str(exc)) from exc
 
-    while True:
-        if cancel_event.is_set():
-            _terminate_process_group(proc)
+    try:
+        while True:
+            if cancel_event.is_set():
+                _terminate_process_group(proc)
+                raise AgcBlockedError("OPERATION_CANCELLED", detail="Git fetch aborted due to server shutdown.")
             try:
-                proc.communicate(timeout=0.5)
-            except (OSError, subprocess.TimeoutExpired):
-                pass
-            raise AgcBlockedError("OPERATION_CANCELLED", detail="Git fetch aborted due to server shutdown.")
-        try:
-            stdout, stderr = proc.communicate(timeout=0.05)
-            break
-        except subprocess.TimeoutExpired:
-            continue
+                stdout, stderr = proc.communicate(timeout=0.05)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+    finally:
+        _close_proc_pipes(proc)
     if proc.returncode != 0:
         raise AgcBlockedError("SOURCE_FETCH_FAILED", detail=(stderr or stdout).strip())
     return stdout.strip()
@@ -445,6 +495,7 @@ def _validate_candidate_package(
         raise AgcBlockedError("UNAPPROVED_GOVERNANCE_KIND", skill=name, kind=kind)
 
     pkg_hash, file_count = compute_package_hash(sk_dir, limit_root=sk_dir)
+    payload_hash = compute_payload_digest(sk_dir, limit_root=sk_dir)
     md_hash = sha256_file(sk_dir / "SKILL.md")
     lic_name, lic_class, lic_src = _detect_license(sk_dir, repo_root, fm)
     if lic_class == "restricted":
@@ -466,6 +517,7 @@ def _validate_candidate_package(
         "license": lic_name,
         "license_source": lic_src,
         "package_sha256": pkg_hash,
+        "payload_sha256": payload_hash,
         "skill_md_sha256": md_hash,
         "file_count": file_count,
         "has_scripts": bool(script_files),
@@ -561,14 +613,39 @@ def _plan_pruned_backups(lib_dir: Path, name: str, revs: list[dict[str, Any]]) -
     return revs, prune_paths
 
 
-def _promote_dir_atomically(staging_src: Path, target_dir: Path, stage_parent: Path | None = None) -> Path | None:
+def _ignore_excluded_package_entries(directory: str, names: list[str]) -> set[str]:
+    base = Path(directory)
+    ignored: set[str] = set()
+    for name in names:
+        cand = base / name
+        if cand.is_dir() and name in PACKAGE_EXCLUDED_DIRS:
+            ignored.add(name)
+        elif cand.is_file() and name in PACKAGE_EXCLUDED_FILES:
+            ignored.add(name)
+    return ignored
+
+
+def _copy_bound_package_tree(src: Path, dst: Path) -> None:
+    shutil.copytree(src, dst, symlinks=False, ignore=_ignore_excluded_package_entries)
+
+
+def _stage_copy_for_promotion(staging_src: Path, target_name: str, stage_parent: Path) -> Path:
+    stage_parent.mkdir(parents=True, exist_ok=True)
+    stage_copy = stage_parent / f".stage-{target_name}-{uuid.uuid4().hex[:6]}"
+    try:
+        _copy_bound_package_tree(staging_src, stage_copy)
+        return stage_copy
+    except Exception:
+        shutil.rmtree(stage_copy, ignore_errors=True)
+        raise
+
+
+def _swap_staged_dir(stage_copy: Path, target_dir: Path, stage_parent: Path | None = None) -> Path | None:
     target_dir.parent.mkdir(parents=True, exist_ok=True)
     work_root = stage_parent if stage_parent is not None else target_dir.parent
     work_root.mkdir(parents=True, exist_ok=True)
     undo_dir: Path | None = None
-    stage_copy = work_root / f".stage-{target_dir.name}-{uuid.uuid4().hex[:6]}"
     try:
-        shutil.copytree(staging_src, stage_copy, symlinks=False)
         if target_dir.exists():
             undo_dir = work_root / f".undo-{target_dir.name}-{uuid.uuid4().hex[:6]}"
             os.replace(target_dir, undo_dir)
@@ -584,6 +661,12 @@ def _promote_dir_atomically(staging_src: Path, target_dir: Path, stage_parent: P
         if undo_dir and undo_dir.exists() and not target_dir.exists():
             os.replace(undo_dir, target_dir)
         raise
+
+
+def _promote_dir_atomically(staging_src: Path, target_dir: Path, stage_parent: Path | None = None) -> Path | None:
+    work_root = stage_parent if stage_parent is not None else target_dir.parent
+    stage_copy = _stage_copy_for_promotion(staging_src, target_dir.name, work_root)
+    return _swap_staged_dir(stage_copy, target_dir, stage_parent=work_root)
 
 
 def list_skills(lib_dir: Path, roots: dict[str, Path]) -> dict[str, Any]:
@@ -660,6 +743,7 @@ def inspect_skill(
         sk_dir, rel, fm = _select_skill_from_tree(repo_dir, skill, subpath)
         name = _validate_skill_name(str(fm.get("name") or sk_dir.name).strip())
         pkg_hash, file_count = compute_package_hash(sk_dir, limit_root=repo_dir)
+        payload_hash = compute_payload_digest(sk_dir, limit_root=repo_dir)
         lic_name, lic_class, lic_src = _detect_license(sk_dir, repo_dir, fm)
         findings, script_files = _scan_package_security(sk_dir)
         return {
@@ -678,6 +762,7 @@ def inspect_skill(
                 "license_class": lic_class,
                 "license_source": lic_src,
                 "package_sha256": pkg_hash,
+                "payload_sha256": payload_hash,
                 "skill_md_sha256": sha256_file(sk_dir / "SKILL.md"),
                 "file_count": file_count,
                 "has_scripts": bool(script_files),
@@ -700,20 +785,36 @@ def install_skill(
     subpath: str | None = None,
     allow_unlicensed: bool = False,
     expected_package_sha256: str | None = None,
+    expected_payload_sha256: str | None = None,
+    expected_commit: str | None = None,
     cancel_event: threading.Event | None = None,
+    commit_context: Callable[[], AbstractContextManager[None]] | None = None,
 ) -> dict[str, Any]:
     """Install one third-party skill atomically into <library>/skills/<name>/ and record in skills-lock.json."""
     expected_hash = _normalize_expected_sha256(expected_package_sha256)
+    expected_payload_hash = _normalize_expected_sha256(expected_payload_sha256)
+    expected_sha = _normalize_expected_commit(expected_commit)
+    fetch_ref = ref if ref is not None else expected_sha
     with _library_write_lock(lib_dir):
         lock = load_lockfile(lib_dir)
         stage_root = lib_dir / ".agc-staging" / f"install-{uuid.uuid4().hex}"
         stage_root.mkdir(parents=True, exist_ok=True)
+        stage_copy: Path | None = None
         undo_dir: Path | None = None
         target_dir: Path | None = None
         try:
             norm_src, src_type, commit = _fetch_source_to_dir(
-                source, stage_root / "repo", ref, cancel_event=cancel_event
+                source, stage_root / "repo", fetch_ref, cancel_event=cancel_event
             )
+            if expected_sha is not None and (
+                src_type != "git" or not commit or not commit.lower().startswith(expected_sha)
+            ):
+                raise AgcBlockedError(
+                    "INSPECTED_COMMIT_MISMATCH",
+                    expected_ref=expected_sha,
+                    actual_commit=commit,
+                    detail="Fetched commit does not match inspected commit ref.",
+                )
             if ref and COMMIT_SHA_RE.match(ref) and src_type == "git":
                 if not commit or not commit.lower().startswith(ref.lower()):
                     raise AgcBlockedError(
@@ -733,14 +834,28 @@ def install_skill(
                     actual_package_sha256=meta["package_sha256"],
                     detail="Package contents changed since inspection; re-inspect before installing.",
                 )
+            if expected_payload_hash is not None and meta["payload_sha256"] != expected_payload_hash:
+                raise AgcBlockedError(
+                    "INSPECTED_PACKAGE_MISMATCH",
+                    skill=meta["name"],
+                    expected_payload_sha256=expected_payload_hash,
+                    actual_payload_sha256=meta["payload_sha256"],
+                    detail="Package raw payload or executable mode changed since inspection; re-inspect before installing.",
+                )
+            stage_copy = _stage_copy_for_promotion(sk_dir, meta["name"], lib_dir / ".agc-staging")
             if cancel_event is not None and cancel_event.is_set():
-                raise AgcBlockedError("OPERATION_CANCELLED", skill=meta["name"], detail="Install cancelled before library promotion.")
+                raise AgcBlockedError("OPERATION_CANCELLED", skill=meta["name"], detail="Install cancelled before library commit.")
             target_dir = lib_dir / "skills" / meta["name"]
-            undo_dir = _promote_dir_atomically(sk_dir, target_dir, stage_parent=lib_dir / ".agc-staging")
             entry = _build_lock_entry(meta, src_type, norm_src, rel, ref, commit, allow_unlicensed, _now_iso(), [])
-            lock[meta["name"]] = entry
-            _save_lockfile(lib_dir, lock)
+            ctx_mgr = commit_context() if commit_context is not None else nullcontext()
+            with ctx_mgr:
+                undo_dir = _swap_staged_dir(stage_copy, target_dir, stage_parent=lib_dir / ".agc-staging")
+                stage_copy = None
+                lock[meta["name"]] = entry
+                _save_lockfile(lib_dir, lock)
         except Exception:
+            if stage_copy is not None:
+                shutil.rmtree(stage_copy, ignore_errors=True)
             if target_dir is not None:
                 shutil.rmtree(target_dir, ignore_errors=True)
                 if undo_dir and undo_dir.exists():
@@ -817,6 +932,7 @@ def update_skill(
     source_override: str | None = None,
     allow_unlicensed: bool | None = None,
     cancel_event: threading.Event | None = None,
+    commit_context: Callable[[], AbstractContextManager[None]] | None = None,
 ) -> dict[str, Any]:
     """Update a managed skill atomically, saving a rollback snapshot."""
     with _library_write_lock(lib_dir):
@@ -833,6 +949,8 @@ def update_skill(
         use_unlic = bool(cur.get("allow_unlicensed", False)) if allow_unlicensed is None else allow_unlicensed
         stage_root = lib_dir / ".agc-staging" / f"update-{uuid.uuid4().hex}"
         stage_root.mkdir(parents=True, exist_ok=True)
+        stage_copy: Path | None = None
+        snap: dict[str, Any] | None = None
         undo_dir: Path | None = None
         target_dir = lib_dir / "skills" / name
         try:
@@ -842,17 +960,25 @@ def update_skill(
             repo_dir = stage_root / "repo"
             sk_dir, rel, _ = _select_skill_from_tree(repo_dir, name, None if source_override else cur.get("subpath"))
             meta = _validate_candidate_package(sk_dir, repo_dir, use_unlic, lock, roots, lib_dir, allow_overwrite=True)
-            if cancel_event is not None and cancel_event.is_set():
-                raise AgcBlockedError("OPERATION_CANCELLED", skill=name, detail="Update cancelled before backup and promotion.")
+            stage_copy = _stage_copy_for_promotion(sk_dir, name, lib_dir / ".agc-staging")
             snap = _snapshot_dir_to_backup(lib_dir, name, cur, verify_expected=True)
             revs, prune_paths = _plan_pruned_backups(lib_dir, name, list(cur.get("previous_revisions", [])) + [snap])
-            undo_dir = _promote_dir_atomically(sk_dir, target_dir, stage_parent=lib_dir / ".agc-staging")
+            if cancel_event is not None and cancel_event.is_set():
+                raise AgcBlockedError("OPERATION_CANCELLED", skill=name, detail="Update cancelled before library commit.")
             updated = _build_lock_entry(
                 meta, src_type, norm_src, rel, use_ref, commit, use_unlic, cur.get("installed_utc") or _now_iso(), revs
             )
-            lock[name] = updated
-            _save_lockfile(lib_dir, lock)
+            ctx_mgr = commit_context() if commit_context is not None else nullcontext()
+            with ctx_mgr:
+                undo_dir = _swap_staged_dir(stage_copy, target_dir, stage_parent=lib_dir / ".agc-staging")
+                stage_copy = None
+                lock[name] = updated
+                _save_lockfile(lib_dir, lock)
         except Exception:
+            if stage_copy is not None:
+                shutil.rmtree(stage_copy, ignore_errors=True)
+            if snap is not None and snap.get("rev_id"):
+                shutil.rmtree(lib_dir / ".agc-backups" / name / snap["rev_id"], ignore_errors=True)
             if undo_dir and undo_dir.exists():
                 shutil.rmtree(target_dir, ignore_errors=True)
                 os.replace(undo_dir, target_dir)

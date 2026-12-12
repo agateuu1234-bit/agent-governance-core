@@ -80,7 +80,9 @@ def _collect_package_files(
     base: Path,
     limit: Path,
     seen_dirs: set[tuple[int, int]],
-    entries: list[tuple[str, bytes]],
+    entries: list[tuple[str, bytes, bytes]],
+    *,
+    normalize_crlf: bool = True,
 ) -> None:
     try:
         children = sorted(current.iterdir(), key=lambda p: p.name.encode("utf-8"))
@@ -108,15 +110,15 @@ def _collect_package_files(
             if dir_id in seen_dirs:
                 raise AgcBlockedError("UNSAFE_SYMLINK", rel_path=child.relative_to(base).as_posix(), detail="Symlink cycle detected.")
             seen_dirs.add(dir_id)
-            _collect_package_files(child, base, limit, seen_dirs, entries)
+            _collect_package_files(child, base, limit, seen_dirs, entries, normalize_crlf=normalize_crlf)
             seen_dirs.remove(dir_id)
         elif resolved.is_file():
             if child.name in PACKAGE_EXCLUDED_FILES:
                 continue
-            data = _read_bytes_safe(resolved)
-            if b"\x00" not in data:
-                data = data.replace(b"\r\n", b"\n")
-            entries.append((child.relative_to(base).as_posix(), data))
+            raw_data = _read_bytes_safe(resolved)
+            data = raw_data.replace(b"\r\n", b"\n") if (normalize_crlf and b"\x00" not in raw_data) else raw_data
+            exec_bit = b"1" if (os.stat(resolved).st_mode & 0o111) else b"0"
+            entries.append((child.relative_to(base).as_posix(), data, exec_bit))
 
 
 def compute_package_hash(skill_dir: Path, limit_root: Path | None = None) -> tuple[str, int]:
@@ -130,18 +132,45 @@ def compute_package_hash(skill_dir: Path, limit_root: Path | None = None) -> tup
     if not base.is_dir():
         raise AgcBlockedError("MISSING_CATALOG_ASSET", detail=f"Skill directory not found: {skill_dir}")
 
-    entries: list[tuple[str, bytes]] = []
-    _collect_package_files(base, base, limit, {(st.st_dev, st.st_ino)}, entries)
+    entries: list[tuple[str, bytes, bytes]] = []
+    _collect_package_files(base, base, limit, {(st.st_dev, st.st_ino)}, entries, normalize_crlf=True)
     entries.sort(key=lambda item: item[0].encode("utf-8"))
 
     digest = hashlib.sha256()
-    for rel_posix, data in entries:
+    for rel_posix, data, _ in entries:
         digest.update(rel_posix.encode("utf-8"))
         digest.update(b"\x00")
         digest.update(str(len(data)).encode("ascii"))
         digest.update(b"\x00")
         digest.update(data)
     return digest.hexdigest(), len(entries)
+
+
+def compute_payload_digest(skill_dir: Path, limit_root: Path | None = None) -> str:
+    """Compute strict raw-bytes + executable-mode digest over promoted package files."""
+    try:
+        base = skill_dir.resolve()
+        limit = (limit_root or base).resolve()
+        st = os.stat(base)
+    except OSError as exc:
+        raise AgcBlockedError("IO_ERROR", detail=str(exc)) from exc
+    if not base.is_dir():
+        raise AgcBlockedError("MISSING_CATALOG_ASSET", detail=f"Skill directory not found: {skill_dir}")
+
+    entries: list[tuple[str, bytes, bytes]] = []
+    _collect_package_files(base, base, limit, {(st.st_dev, st.st_ino)}, entries, normalize_crlf=False)
+    entries.sort(key=lambda item: item[0].encode("utf-8"))
+
+    digest = hashlib.sha256()
+    for rel_posix, data, exec_bit in entries:
+        digest.update(rel_posix.encode("utf-8"))
+        digest.update(b"\x00")
+        digest.update(exec_bit)
+        digest.update(b"\x00")
+        digest.update(str(len(data)).encode("ascii"))
+        digest.update(b"\x00")
+        digest.update(data)
+    return digest.hexdigest()
 
 
 def load_lockfile(lib_dir: Path) -> dict[str, dict[str, Any]]:

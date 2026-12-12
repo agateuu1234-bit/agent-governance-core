@@ -23,6 +23,8 @@
     discoverSource: "",
     discoverQuery: "",
     discoverDomain: "",
+    discoverSeq: 0,
+    inspectSeq: 0,
     discoverResults: null,
     inspectedSkill: null,
     inspectedSourceInput: "",
@@ -285,7 +287,9 @@
       el("h2", { text: "Central Library & Trusted Source Roots" }),
       el("div", { className: "kv-grid" }, [
         el("div", { className: "kv-key", text: "Package Version" }),
-        el("code", { text: ov.package_version || "0.3.1" }),
+        el("code", { text: ov.package_version || "unknown" }),
+        el("div", { className: "kv-key", text: "Active Release" }),
+        el("code", { text: ov.active_release || "N/A" }),
         el("div", { className: "kv-key", text: "Library Path" }),
         el("code", { text: ov.library_path }),
         el("div", { className: "kv-key", text: "Installed Version" }),
@@ -603,6 +607,9 @@
       })));
       detailCard.appendChild(chips);
       if (state.activeSkillContent) {
+        if (state.activeSkillContent.truncated) {
+          detailCard.appendChild(el("div", { style: "margin:8px 0;" }, [pill("Truncated preview (first 256 KiB shown)", "warn")]));
+        }
         detailCard.appendChild(el("pre", { text: state.activeSkillContent.content }));
       }
     }
@@ -642,17 +649,27 @@
                 className: "btn btn-sm btn-primary",
                 text: "Inspect",
                 onClick: async () => {
-                  const inspectedSrc = state.discoverSource;
+                  const seq = ++state.inspectSeq;
+                  const searchSrc = state.discoverSource;
+                  const inspectedSrc = res.source;
+                  state.inspectedSkill = null;
+                  state.inspectedSourceInput = "";
+                  renderResults();
                   try {
-                    state.inspectedSkill = await apiPost("/api/skills/inspect", {
+                    const inspected = await apiPost("/api/skills/inspect", {
                       source: inspectedSrc,
                       skill: sk.name,
                       subpath: sk.subpath,
                       ref: (sk.source_type === "git" && sk.commit) ? sk.commit : (res.commit || null),
                     });
-                    state.inspectedSourceInput = inspectedSrc;
+                    if (seq !== state.inspectSeq || srcIn.value.trim() !== searchSrc) return;
+                    state.inspectedSkill = inspected;
+                    state.inspectedSourceInput = searchSrc;
                     renderResults();
-                  } catch (err) { handleError("Inspect failed", err); }
+                  } catch (err) {
+                    if (seq !== state.inspectSeq) return;
+                    handleError("Inspect failed", err);
+                  }
                 },
               })]),
             ]))),
@@ -688,19 +705,29 @@
           className: "btn btn-primary",
           text: "Install Single Skill to Central Library",
           onClick: async () => {
+            if (!state.inspectedSkill || state.inspectedSkill.skill !== sk || srcIn.value.trim() !== state.inspectedSourceInput) {
+              state.inspectedSkill = null;
+              state.inspectedSourceInput = "";
+              renderResults();
+              showAlert("warn", "Inspection state is stale; re-search and re-inspect before installing.");
+              return;
+            }
             try {
               const installed = await apiPost("/api/skills/install", {
                 source: sk.source,
                 skill: sk.name,
                 subpath: sk.subpath,
-                ref: sk.source_type === "git" ? (sk.commit || null) : null,
+                ref: null,
+                expected_commit: sk.source_type === "git" ? (sk.commit || null) : null,
                 expected_package_sha256: sk.package_sha256,
+                expected_payload_sha256: sk.payload_sha256,
                 allow_unlicensed: allowChk.checked,
               });
               showAlert("ok", "Installed " + sk.name + " into Central Library", { commit: installed.skill.commit, package_sha256: installed.skill.package_sha256 });
               await refreshAll(false);
             } catch (err) {
-              if (err && (err.code === "INSPECTED_PACKAGE_MISMATCH" || err.code === "INSPECTED_COMMIT_MISMATCH" || err.code === "SOURCE_FETCH_FAILED")) {
+              const reason = err && (err.reason || err.code);
+              if (reason === "INSPECTED_PACKAGE_MISMATCH" || reason === "INSPECTED_COMMIT_MISMATCH" || reason === "SOURCE_FETCH_FAILED") {
                 state.inspectedSkill = null;
                 state.inspectedSourceInput = "";
                 renderResults();
@@ -714,28 +741,43 @@
     };
 
     srcIn.addEventListener("input", () => {
-      if (state.inspectedSkill && srcIn.value.trim() !== state.inspectedSourceInput) {
+      ++state.discoverSeq;
+      ++state.inspectSeq;
+      const hadInspected = Boolean(state.inspectedSkill);
+      const hadResults = Boolean(state.discoverResults);
+      if (hadInspected || hadResults) {
         state.inspectedSkill = null;
         state.inspectedSourceInput = "";
         renderResults();
-        showAlert("warn", "Source input changed; re-search and re-inspect before installing.");
+        if (hadInspected) {
+          showAlert("warn", "Source input changed; re-search and re-inspect before installing.");
+        }
       }
     });
 
     const runSearch = async () => {
+      const seq = ++state.discoverSeq;
+      ++state.inspectSeq;
       state.discoverSource = srcIn.value.trim();
       state.discoverQuery = qIn.value.trim();
       state.discoverDomain = domIn.value.trim();
+      state.discoverResults = null;
       state.inspectedSkill = null;
       state.inspectedSourceInput = "";
+      renderResults();
       try {
-        state.discoverResults = await apiPost("/api/skills/search", {
+        const res = await apiPost("/api/skills/search", {
           source: state.discoverSource,
           query: state.discoverQuery || null,
           domain: state.discoverDomain || null,
         });
+        if (seq !== state.discoverSeq) return;
+        state.discoverResults = res;
         renderResults();
-      } catch (err) { handleError("Source search failed", err); }
+      } catch (err) {
+        if (seq !== state.discoverSeq) return;
+        handleError("Source search failed", err);
+      }
     };
 
     root.appendChild(el("div", { className: "toolbar card" }, [
@@ -854,6 +896,7 @@
       root.appendChild(el("div", { className: "card" }, [
         el("h2", { text: "Workflow Document: " + state.workflowDoc.workflow }),
         el("div", { className: "small muted", text: state.workflowDoc.path + " · sha256: " + state.workflowDoc.sha256 }),
+        state.workflowDoc.truncated ? el("div", { style: "margin:8px 0;" }, [pill("Truncated preview (first 256 KiB shown)", "warn")]) : null,
         el("pre", { text: state.workflowDoc.content }),
       ]));
     }
@@ -902,6 +945,9 @@
       const doc = state.selectedGovDoc;
       right.appendChild(el("h2", { text: doc.label }));
       right.appendChild(el("div", { className: "small muted", text: "Canonical: " + doc.canonical_path + " · sha256: " + (doc.sha256 || "N/A") }));
+      if (doc.truncated) {
+        right.appendChild(el("div", { style: "margin:8px 0;" }, [pill("Truncated preview (first 256 KiB shown)", "warn")]));
+      }
       if (doc.git_diff) {
         right.appendChild(el("h3", { text: "Git Diff", style: "margin-top:10px;" }));
         right.appendChild(el("pre", { text: doc.git_diff }));

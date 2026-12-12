@@ -82,8 +82,16 @@ def _build_parser() -> argparse.ArgumentParser:
     p_inst.add_argument("--subpath", help="Relative skill directory inside source.")
     p_inst.add_argument("--allow-unlicensed", action="store_true", help="Explicitly permit skills with unknown license.")
     p_inst.add_argument(
+        "--expected-commit",
+        help="Optional one-time inspected Git commit SHA without setting a persistent update ref.",
+    )
+    p_inst.add_argument(
         "--expected-package-sha256",
         help="Optional inspected 64-hex package SHA-256 to enforce inspect-to-install consistency.",
+    )
+    p_inst.add_argument(
+        "--expected-payload-sha256",
+        help="Optional inspected 64-hex raw payload + mode SHA-256 to enforce exact install binding.",
     )
 
     p_adp = sk_sub.add_parser("adopt", help="Adopt an existing unmanaged_library skill into skills-lock.json.")
@@ -127,6 +135,8 @@ def _run_skill_cmd(args: argparse.Namespace, lib_res: Path, roots: dict[str, Pat
             args.subpath,
             args.allow_unlicensed,
             expected_package_sha256=args.expected_package_sha256,
+            expected_payload_sha256=args.expected_payload_sha256,
+            expected_commit=args.expected_commit,
         )
     if sc == "adopt":
         return 0, adopt_skill(lib_res, roots, args.skill, args.allow_unlicensed)
