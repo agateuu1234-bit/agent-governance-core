@@ -18,6 +18,9 @@ from typing import Any
 
 WORK_CLASSES = frozenset({"development", "non-development", "mixed"})
 WF_KINDS = frozenset({"domain-workflow", "default-workflow"})
+ALL_WF_KINDS = frozenset({"workflow", "domain-workflow", "default-workflow"})
+CATALOG_SCHEMAS = frozenset({"agc-catalog/v1", "agc-catalog/v2"})
+PROFILE_SCHEMA = "agc-profile/v1"
 LOCKFILE_SCHEMA = "agc-skills-lock/v1"
 LOCK_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$")
 PACKAGE_EXCLUDED_DIRS = frozenset({".git", "__pycache__", "__pypackages__"})
@@ -384,8 +387,8 @@ def _scan_skill_root(
             continue
         target = _resolve_safe_path(root_res, (Path(sr["subdir"]) / md.parent.name / "SKILL.md").as_posix())
         meta = _parse_frontmatter(target)
-        if meta.get("kind") in WF_KINDS:
-            continue  # Ignore unapproved workflow claims inside skill directories.
+        if meta.get("kind") in ALL_WF_KINDS:
+            continue  # Ignore workflow assets inside skill directories.
         name = str(meta.get("name") or md.parent.name).strip()
         _register_unique(
             skills,
@@ -393,10 +396,18 @@ def _scan_skill_root(
         )
 
 
-def _load_catalog_workflows(raw_workflows: list[Any], roots: dict[str, Path]) -> dict[str, dict[str, Any]]:
+def _load_catalog_workflows(
+    raw_workflows: list[Any], roots: dict[str, Path], *, catalog_schema: str = "agc-catalog/v1"
+) -> dict[str, dict[str, Any]]:
     workflows: dict[str, dict[str, Any]] = {}
+    allowed_kinds = ALL_WF_KINDS if catalog_schema == "agc-catalog/v2" else WF_KINDS
     for wf in raw_workflows:
-        if not isinstance(wf, dict) or not wf.get("name") or not wf.get("rel_path") or wf.get("kind") not in WF_KINDS:
+        if not isinstance(wf, dict) or not wf.get("name") or not wf.get("rel_path"):
+            raise AgcBlockedError("MISSING_OR_INVALID_CATALOG", detail="Invalid workflow catalog entry.")
+        kind = wf.get("kind")
+        if kind is None and catalog_schema == "agc-catalog/v2":
+            kind = "workflow"
+        if kind not in allowed_kinds:
             raise AgcBlockedError("MISSING_OR_INVALID_CATALOG", detail="Invalid workflow catalog entry.")
         src = str(wf.get("source_root", "library"))
         target = _load_asset_ref(roots, src, str(wf["rel_path"]))
@@ -404,7 +415,7 @@ def _load_catalog_workflows(raw_workflows: list[Any], roots: dict[str, Path]) ->
         _register_unique(workflows, {
             "name": str(wf["name"]).strip(),
             "version": str(wf.get("version") or meta.get("version") or "unpinned").strip(),
-            "kind": str(wf["kind"]),
+            "kind": str(kind),
             "domains": _as_str_list(wf.get("domains")),
             "work_classes": _as_str_list(wf.get("work_classes")),
             "required_skills": _as_str_list(wf.get("required_skills")),
@@ -421,15 +432,18 @@ def _load_catalog_skills(
     cat: dict[str, Any],
     roots: dict[str, Path],
     lock_skills: dict[str, dict[str, Any]],
+    *,
+    catalog_schema: str = "agc-catalog/v1",
 ) -> dict[str, dict[str, Any]]:
     skills: dict[str, dict[str, Any]] = {}
+    wf_kinds = ALL_WF_KINDS if catalog_schema == "agc-catalog/v2" else WF_KINDS
     for sk in cat.get("skills", []) or []:
         if not isinstance(sk, dict) or not sk.get("name") or not sk.get("rel_path"):
             raise AgcBlockedError("MISSING_OR_INVALID_CATALOG", detail="Invalid skill catalog entry.")
         src = str(sk.get("source_root", "library"))
         target = _load_asset_ref(roots, src, str(sk["rel_path"]))
         meta = _parse_frontmatter(target)
-        if sk.get("kind") in WF_KINDS or meta.get("kind") in WF_KINDS:
+        if sk.get("kind") in wf_kinds or meta.get("kind") in wf_kinds:
             raise AgcBlockedError("UNAPPROVED_WORKFLOW_IN_SKILLS", name=str(sk["name"]))
         _register_unique(
             skills,
@@ -440,19 +454,262 @@ def _load_catalog_skills(
     return skills
 
 
-def load_catalog(lib_dir: Path, roots: dict[str, Path]) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
-    """Load trusted catalog workflows and discoverable skills."""
-    lock_skills = load_lockfile(lib_dir)
+def _read_catalog_doc(lib_dir: Path) -> tuple[dict[str, Any], str]:
     cat_path = _resolve_safe_path(lib_dir, "catalog.json")
     if not cat_path.is_file():
         raise AgcBlockedError("MISSING_OR_INVALID_CATALOG", detail="catalog.json not found.")
     try:
         cat = json.loads(_read_text_safe(cat_path))
-        if not isinstance(cat, dict) or not isinstance(cat.get("workflows"), list):
-            raise ValueError("catalog.json must be an object with a workflows list.")
+        if not isinstance(cat, dict):
+            raise ValueError("catalog.json must be an object.")
+        schema = str(cat.get("schema") or "agc-catalog/v1")
+        if schema not in CATALOG_SCHEMAS:
+            raise ValueError(f"Unsupported catalog schema: {schema}")
+        if schema == "agc-catalog/v1":
+            if not isinstance(cat.get("workflows"), list):
+                raise ValueError("catalog.json must be an object with a workflows list.")
+        else:
+            raw_wf = cat.get("workflows")
+            if raw_wf is not None and not isinstance(raw_wf, list):
+                raise ValueError("catalog.json workflows must be a list when provided.")
     except (json.JSONDecodeError, ValueError) as exc:
         raise AgcBlockedError("MISSING_OR_INVALID_CATALOG", detail=str(exc)) from exc
-    return _load_catalog_workflows(cat["workflows"], roots), _load_catalog_skills(cat, roots, lock_skills)
+    return cat, schema
+
+
+def load_catalog(lib_dir: Path, roots: dict[str, Path]) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Load trusted catalog workflows and discoverable skills."""
+    lock_skills = load_lockfile(lib_dir)
+    cat, schema = _read_catalog_doc(lib_dir)
+    raw_workflows = cat.get("workflows") if cat.get("workflows") is not None else []
+    return (
+        _load_catalog_workflows(raw_workflows, roots, catalog_schema=schema),
+        _load_catalog_skills(cat, roots, lock_skills, catalog_schema=schema),
+    )
+
+
+def _validate_policy_docs(raw_docs: Any, roots: dict[str, Path]) -> list[dict[str, Any]]:
+    if raw_docs is None:
+        return []
+    if not isinstance(raw_docs, list):
+        raise AgcBlockedError("INVALID_PROFILE", detail="Field 'policy_docs' must be a list.")
+    docs: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for doc in raw_docs:
+        if not isinstance(doc, dict):
+            raise AgcBlockedError("INVALID_PROFILE", detail="Each policy_docs entry must be an object.")
+        doc_id = doc.get("id")
+        label = doc.get("label")
+        rel_path = doc.get("rel_path")
+        if not all(isinstance(v, str) and v.strip() for v in (doc_id, label, rel_path)):
+            raise AgcBlockedError("INVALID_PROFILE", detail="policy_docs entry requires non-empty id, label, and rel_path.")
+        doc_id_clean = doc_id.strip()
+        if doc_id_clean in seen_ids:
+            raise AgcBlockedError("INVALID_PROFILE", detail=f"Duplicate policy_docs id: {doc_id_clean}")
+        seen_ids.add(doc_id_clean)
+        src = str(doc.get("source_root", "library"))
+        if src not in roots:
+            raise AgcBlockedError("UNKNOWN_SOURCE_ROOT", source_root=src)
+        required = doc.get("required", True)
+        if not isinstance(required, bool):
+            raise AgcBlockedError("INVALID_PROFILE", detail=f"policy_docs[{doc_id_clean}].required must be a boolean.")
+        target = _resolve_safe_path(roots[src], rel_path.strip())
+        exists = target.is_file()
+        if not exists and required:
+            raise AgcBlockedError("MISSING_REQUIRED_POLICY_DOC", doc_id=doc_id_clean, source_root=src, rel_path=rel_path.strip())
+        docs.append({
+            "id": doc_id_clean,
+            "label": label.strip(),
+            "source_root": src,
+            "rel_path": rel_path.strip(),
+            "required": required,
+            "exists": exists,
+            "path": str(target),
+            "sha256": _sha256(target) if exists else None,
+        })
+    return docs
+
+
+def _validate_profile_routes(
+    raw_routes: Any,
+    workflows: dict[str, dict[str, Any]],
+    has_classification: bool,
+) -> list[dict[str, Any]]:
+    if not isinstance(raw_routes, list) or not raw_routes:
+        raise AgcBlockedError("INVALID_PROFILE", detail="Workflow-mode profile requires a non-empty 'routes' list.")
+    cleaned: list[dict[str, Any]] = []
+    for idx, r in enumerate(raw_routes):
+        if not isinstance(r, dict):
+            raise AgcBlockedError("INVALID_PROFILE", detail=f"routes[{idx}] must be an object.")
+        when = r.get("when")
+        if not isinstance(when, dict) or not when:
+            raise AgcBlockedError("INVALID_PROFILE", detail=f"routes[{idx}].when must be a non-empty object.")
+        is_default = when.get("default", False)
+        if not isinstance(is_default, bool):
+            raise AgcBlockedError("INVALID_PROFILE", detail=f"routes[{idx}].when.default must be a boolean.")
+        class_in: list[str] = []
+        domain_in: list[str] = []
+        if "class_in" in when:
+            if not has_classification:
+                raise AgcBlockedError("INVALID_PROFILE", detail=f"routes[{idx}].when.class_in requires profile 'classification'.")
+            try:
+                class_in = _validate_str_list(when["class_in"], f"routes[{idx}].when.class_in", non_empty=True)
+            except ValueError as exc:
+                raise AgcBlockedError("INVALID_PROFILE", detail=str(exc)) from exc
+        if "domain_in" in when:
+            try:
+                domain_in = _validate_str_list(when["domain_in"], f"routes[{idx}].when.domain_in", non_empty=True, lowercase=True)
+            except ValueError as exc:
+                raise AgcBlockedError("INVALID_PROFILE", detail=str(exc)) from exc
+        if not is_default and not class_in and not domain_in:
+            raise AgcBlockedError("INVALID_PROFILE", detail=f"routes[{idx}].when requires default:true, class_in, or domain_in.")
+        try:
+            wf_names = _validate_str_list(r.get("workflows"), f"routes[{idx}].workflows", non_empty=True)
+            req_skills = _validate_str_list(r.get("required_skills", []), f"routes[{idx}].required_skills")
+            opt_skills = _validate_str_list(r.get("optional_skills", []), f"routes[{idx}].optional_skills")
+        except ValueError as exc:
+            raise AgcBlockedError("INVALID_PROFILE", detail=str(exc)) from exc
+        for wf_name in wf_names:
+            if wf_name not in workflows:
+                raise AgcBlockedError("MISSING_REQUIRED_WORKFLOW", missing=wf_name)
+        cleaned.append({
+            "id": str(r.get("id") or f"route-{idx}"),
+            "default": is_default,
+            "class_in": class_in,
+            "domain_in": domain_in,
+            "workflows": wf_names,
+            "required_skills": req_skills,
+            "optional_skills": opt_skills,
+        })
+    return cleaned
+
+
+def _parse_profile(
+    prof_path: Path,
+    workflows: dict[str, dict[str, Any]],
+    roots: dict[str, Path],
+) -> dict[str, Any]:
+    try:
+        raw_bytes = _read_bytes_safe(prof_path)
+        raw = json.loads(raw_bytes.decode("utf-8"))
+    except (AgcBlockedError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise AgcBlockedError("INVALID_PROFILE", detail=str(exc)) from exc
+    if not isinstance(raw, dict):
+        raise AgcBlockedError("INVALID_PROFILE", detail="Profile must be a JSON object.")
+    if raw.get("schema") != PROFILE_SCHEMA:
+        raise AgcBlockedError("INVALID_PROFILE", detail=f"Unsupported or missing profile schema (expected {PROFILE_SCHEMA}).")
+    pid = raw.get("profile_id")
+    if not isinstance(pid, str) or not pid.strip():
+        raise AgcBlockedError("INVALID_PROFILE", detail="Field 'profile_id' must be a non-empty string.")
+    if raw.get("fail_closed") is False:
+        raise AgcBlockedError("INVALID_PROFILE", detail="Disabling fail-closed governance enforcement is not supported.")
+    mode = raw.get("mode")
+    if mode not in {"workflow", "skills_only"}:
+        raise AgcBlockedError("INVALID_PROFILE", detail="Field 'mode' must be 'workflow' or 'skills_only'.")
+
+    classification: dict[str, Any] | None = None
+    if raw.get("classification") is not None:
+        cls = raw.get("classification")
+        if not isinstance(cls, dict) or not isinstance(cls.get("field"), str) or not cls["field"].strip():
+            raise AgcBlockedError("INVALID_PROFILE", detail="Profile 'classification.field' must be a non-empty string.")
+        try:
+            allowed = _validate_str_list(cls.get("allowed_values"), "classification.allowed_values", non_empty=True)
+        except ValueError as exc:
+            raise AgcBlockedError("INVALID_PROFILE", detail=str(exc)) from exc
+        classification = {"field": cls["field"].strip(), "allowed_values": allowed}
+
+    routes: list[dict[str, Any]] = []
+    if mode == "workflow":
+        routes = _validate_profile_routes(raw.get("routes"), workflows, classification is not None)
+    policy_docs = _validate_policy_docs(raw.get("policy_docs"), roots)
+    return {
+        "profile_id": pid.strip(),
+        "profile_path": str(prof_path.resolve()),
+        "profile_sha256": hashlib.sha256(raw_bytes).hexdigest(),
+        "mode": mode,
+        "classification": classification,
+        "routes": routes,
+        "policy_docs": policy_docs,
+    }
+
+
+def load_governance_bundle(
+    lib_dir: Path,
+    roots: dict[str, Path],
+    profile_path: Path | None = None,
+) -> dict[str, Any]:
+    """Load catalog resources plus active user governance profile policy with strict fail-closed guards."""
+    lock_skills = load_lockfile(lib_dir)
+    cat, cat_schema = _read_catalog_doc(lib_dir)
+    raw_workflows = cat.get("workflows") if cat.get("workflows") is not None else []
+    workflows = _load_catalog_workflows(raw_workflows, roots, catalog_schema=cat_schema)
+    skills = _load_catalog_skills(cat, roots, lock_skills, catalog_schema=cat_schema)
+
+    active_prof_path: Path | None = None
+    if profile_path is not None:
+        if not profile_path.is_file():
+            raise AgcBlockedError("MISSING_PROFILE", profile_path=str(profile_path))
+        active_prof_path = profile_path
+    else:
+        raw_default_prof = lib_dir / "profile.json"
+        if os.path.lexists(raw_default_prof):
+            default_prof = _resolve_safe_path(lib_dir, "profile.json")
+            if not default_prof.is_file():
+                raise AgcBlockedError("INVALID_PROFILE", detail=f"{default_prof} is not a regular file.")
+            active_prof_path = default_prof
+
+    if cat_schema == "agc-catalog/v1":
+        if active_prof_path is not None:
+            raise AgcBlockedError(
+                "CATALOG_PROFILE_SCHEMA_MISMATCH",
+                detail="agc-catalog/v1 cannot be combined with profile.json/--profile; upgrade catalog to agc-catalog/v2.",
+            )
+        return {
+            "catalog_schema": "agc-catalog/v1",
+            "governance_mode": "legacy_v1",
+            "profile_id": None,
+            "profile_path": None,
+            "profile_sha256": None,
+            "classification": {"field": "work_class", "allowed_values": sorted(WORK_CLASSES)},
+            "routes": [],
+            "policy_docs": [],
+            "workflows": workflows,
+            "skills": skills,
+        }
+
+    # agc-catalog/v2
+    if active_prof_path is None:
+        if cat.get("mode") == "skills_only":
+            return {
+                "catalog_schema": "agc-catalog/v2",
+                "governance_mode": "skills_only",
+                "profile_id": "catalog-skills-only",
+                "profile_path": None,
+                "profile_sha256": None,
+                "classification": None,
+                "routes": [],
+                "policy_docs": [],
+                "workflows": workflows,
+                "skills": skills,
+            }
+        raise AgcBlockedError(
+            "MISSING_PROFILE",
+            detail="agc-catalog/v2 requires profile.json, --profile, or explicit catalog mode='skills_only'.",
+        )
+
+    prof = _parse_profile(active_prof_path, workflows, roots)
+    return {
+        "catalog_schema": "agc-catalog/v2",
+        "governance_mode": prof["mode"],
+        "profile_id": prof["profile_id"],
+        "profile_path": prof["profile_path"],
+        "profile_sha256": prof["profile_sha256"],
+        "classification": prof["classification"],
+        "routes": prof["routes"],
+        "policy_docs": prof["policy_docs"],
+        "workflows": workflows,
+        "skills": skills,
+    }
 
 
 def _asset_ref(item: dict[str, Any]) -> dict[str, str]:
@@ -542,20 +799,53 @@ def _validate_str_list(val: Any, field: str, non_empty: bool = False, lowercase:
     return list(dict.fromkeys(out))
 
 
-def _validate_task(raw: Any) -> dict[str, Any]:
+def _validate_task(raw: Any, bundle: dict[str, Any] | None = None) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ValueError("Task input must be a JSON object.")
-    tid, wc = raw.get("task_id"), raw.get("work_class")
+    tid = raw.get("task_id")
     if not isinstance(tid, str) or not tid.strip():
         raise ValueError("Field 'task_id' must be a non-empty string.")
-    if not isinstance(wc, str) or wc not in WORK_CLASSES:
-        raise ValueError(f"Field 'work_class' must be one of {sorted(WORK_CLASSES)}.")
     sel = [] if raw.get("selected_skills") is None else raw.get("selected_skills")
+    opt = [] if raw.get("optional_skills") is None else raw.get("optional_skills")
+    mode = bundle["governance_mode"] if bundle else "legacy_v1"
+
+    if mode == "legacy_v1":
+        wc = raw.get("work_class")
+        if not isinstance(wc, str) or wc not in WORK_CLASSES:
+            raise ValueError(f"Field 'work_class' must be one of {sorted(WORK_CLASSES)}.")
+        return {
+            "task_id": tid.strip(),
+            "work_class": wc,
+            "classification_field": "work_class",
+            "classification_value": wc,
+            "domains": _validate_str_list(raw.get("domains"), "domains", non_empty=True, lowercase=True),
+            "selected_skills": _validate_str_list(sel, "selected_skills"),
+            "optional_skills": _validate_str_list(opt, "optional_skills"),
+            "harness": _validate_opt_str(raw, "harness"),
+            "workspace": _validate_opt_str(raw, "workspace"),
+        }
+
+    dom_raw = [] if raw.get("domains") is None else raw.get("domains")
+    domains = _validate_str_list(dom_raw, "domains", non_empty=False, lowercase=True)
+    cls_field: str | None = None
+    cls_val: str | None = None
+    cls_cfg = bundle.get("classification") if bundle else None
+    if mode == "workflow" and cls_cfg is not None:
+        cls_field = str(cls_cfg["field"])
+        allowed = list(cls_cfg["allowed_values"])
+        raw_val = raw.get(cls_field)
+        if not isinstance(raw_val, str) or raw_val not in allowed:
+            raise ValueError(f"Field '{cls_field}' must be one of {allowed}.")
+        cls_val = raw_val
+
     return {
         "task_id": tid.strip(),
-        "work_class": wc,
-        "domains": _validate_str_list(raw.get("domains"), "domains", non_empty=True, lowercase=True),
+        "work_class": cls_val if cls_field == "work_class" else None,
+        "classification_field": cls_field,
+        "classification_value": cls_val,
+        "domains": domains,
         "selected_skills": _validate_str_list(sel, "selected_skills"),
+        "optional_skills": _validate_str_list(opt, "optional_skills"),
         "harness": _validate_opt_str(raw, "harness"),
         "workspace": _validate_opt_str(raw, "workspace"),
     }
@@ -615,14 +905,67 @@ def _match_workflows(workflows: dict[str, dict[str, Any]], wc: str, doms: list[s
     return matched, fallback_used
 
 
+def _match_profile_routes(
+    bundle: dict[str, Any], task: dict[str, Any]
+) -> tuple[dict[str, dict[str, Any]], list[str], list[str], bool]:
+    workflows = bundle["workflows"]
+    routes = bundle["routes"]
+    dom_set = set(task["domains"])
+    cls_val = task.get("classification_value")
+
+    non_default = [r for r in routes if not r["default"]]
+    matched_routes = [
+        r for r in non_default
+        if (not r["class_in"] or cls_val in r["class_in"])
+        and (not r["domain_in"] or bool(dom_set & set(r["domain_in"])))
+    ]
+    fallback_used = False
+    if not matched_routes:
+        matched_routes = [r for r in routes if r["default"]]
+        if not matched_routes:
+            raise AgcBlockedError(
+                "NO_MATCHING_ROUTE",
+                profile_id=bundle.get("profile_id"),
+                classification_value=cls_val,
+                domains=task["domains"],
+            )
+        fallback_used = True
+
+    matched_wf: dict[str, dict[str, Any]] = {}
+    route_req: list[str] = []
+    route_opt: list[str] = []
+    for r in matched_routes:
+        for wf_name in r["workflows"]:
+            if wf_name not in workflows:
+                raise AgcBlockedError("MISSING_REQUIRED_WORKFLOW", missing=wf_name)
+            matched_wf[wf_name] = workflows[wf_name]
+        route_req.extend(r["required_skills"])
+        route_opt.extend(r["optional_skills"])
+    return matched_wf, route_req, route_opt, fallback_used
+
+
 def _compute_resolution(
     workflows: dict[str, dict[str, Any]],
     skills: dict[str, dict[str, Any]],
     task: dict[str, Any],
     enforce_managed_integrity: bool = True,
+    bundle: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    matched, fallback_used = _match_workflows(workflows, task["work_class"], task["domains"])
-    req_roots = [sk for wf in matched.values() for sk in wf["required_skills"]]
+    mode = bundle["governance_mode"] if bundle else "legacy_v1"
+    if mode == "legacy_v1":
+        matched, fallback_used = _match_workflows(workflows, task["work_class"], task["domains"])
+        req_roots = [sk for wf in matched.values() for sk in wf["required_skills"]]
+        opt_roots = [sk for wf in matched.values() for sk in wf["optional_skills"]]
+    elif mode == "skills_only":
+        matched, fallback_used = {}, False
+        req_roots = []
+        opt_roots = list(task.get("optional_skills", []))
+    else:
+        assert bundle is not None
+        matched, route_req, route_opt, fallback_used = _match_profile_routes(bundle, task)
+        req_roots = [sk for wf in matched.values() for sk in wf["required_skills"]] + route_req
+        opt_roots = [sk for wf in matched.values() for sk in wf["optional_skills"]] + route_opt + list(task.get("optional_skills", []))
+
     req_names = sorted(_expand_skill_deps(req_roots, skills, "MISSING_REQUIRED_SKILL"))
     sel_all = _expand_skill_deps(task["selected_skills"], skills, "MISSING_SELECTED_SKILL")
     sel_names = sorted(s for s in sel_all if s not in set(req_names))
@@ -642,7 +985,7 @@ def _compute_resolution(
         if drifted_managed:
             raise AgcBlockedError("MANAGED_SKILL_DRIFTED", skills=drifted_managed)
 
-    opt_names = sorted({sk for wf in matched.values() for sk in wf["optional_skills"]} - set(req_names))
+    opt_names = sorted(set(opt_roots) - set(req_names))
     pro_count = sum(1 for sk in skills.values() if sk["kind"] != "integration-skill")
     return {
         "fallback_used": fallback_used,
@@ -655,25 +998,71 @@ def _compute_resolution(
     }
 
 
-def resolve_task(lib_dir: Path, roots: dict[str, Path], raw_json: str, save_path: Path | None = None) -> tuple[int, dict[str, Any]]:
-    """Resolve governance workflows and skills for a validated task description."""
-    try:
-        task = _validate_task(json.loads(raw_json))
-    except (json.JSONDecodeError, ValueError) as exc:
-        return 2, {"status": "ERROR", "reason": "INVALID_TASK_INPUT", "is_authorization_or_pass": False, "detail": str(exc)}
+def _policy_doc_refs(bundle: dict[str, Any]) -> list[dict[str, Any]]:
+    return [
+        {
+            "id": d["id"],
+            "label": d["label"],
+            "source_root": d["source_root"],
+            "rel_path": d["rel_path"],
+            "required": d["required"],
+            "exists": d["exists"],
+            "sha256": d["sha256"],
+        }
+        for d in bundle.get("policy_docs", [])
+    ]
 
-    workflows, skills = load_catalog(lib_dir, roots)
-    computed = _compute_resolution(workflows, skills, task)
-    base_meta = {
+
+def _governance_meta_fields(bundle: dict[str, Any], task: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "catalog_schema": bundle["catalog_schema"],
+        "governance_mode": bundle["governance_mode"],
+        "profile_id": bundle["profile_id"],
+        "profile_sha256": bundle["profile_sha256"],
+        "classification_field": task.get("classification_field"),
+        "classification_value": task.get("classification_value"),
+        "policy_docs": _policy_doc_refs(bundle),
+    }
+
+
+def _task_meta_payload(task: dict[str, Any], bundle: dict[str, Any]) -> dict[str, Any]:
+    meta: dict[str, Any] = {
         "task_id": task["task_id"],
-        "work_class": task["work_class"],
         "domains": task["domains"],
-        **({"harness": task["harness"]} if task["harness"] else {}),
+        **({"work_class": task["work_class"]} if task.get("work_class") is not None else {}),
+        **({"harness": task["harness"]} if task.get("harness") else {}),
         **({"workspace": task["workspace"]} if task["workspace"] else {}),
     }
+    if bundle["governance_mode"] != "legacy_v1" or bundle.get("catalog_schema") != "agc-catalog/v1":
+        meta.update(_governance_meta_fields(bundle, task))
+    return meta
+
+
+def resolve_task(
+    lib_dir: Path,
+    roots: dict[str, Path],
+    raw_json: str,
+    save_path: Path | None = None,
+    profile_path: Path | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Resolve governance workflows and skills for a validated task description."""
+    try:
+        raw_obj = json.loads(raw_json)
+    except json.JSONDecodeError as exc:
+        return 2, {"status": "ERROR", "reason": "INVALID_TASK_INPUT", "is_authorization_or_pass": False, "detail": str(exc)}
+
+    bundle = load_governance_bundle(lib_dir, roots, profile_path=profile_path)
+    try:
+        task = _validate_task(raw_obj, bundle=bundle)
+    except ValueError as exc:
+        return 2, {"status": "ERROR", "reason": "INVALID_TASK_INPUT", "is_authorization_or_pass": False, "detail": str(exc)}
+
+    computed = _compute_resolution(bundle["workflows"], bundle["skills"], task, bundle=bundle)
+    base_meta = _task_meta_payload(task, bundle)
     res: dict[str, Any] = {
         "status": "RESOLVED",
         **base_meta,
+        **_governance_meta_fields(bundle, task),
         "fallback_used": computed["fallback_used"],
         "is_authorization_or_pass": False,
         "note": ADVISORY_NOTE,
@@ -783,37 +1172,67 @@ def _parse_saved_state(state_path: Path) -> tuple[dict[str, Any], dict[str, Any]
         raw = json.loads(_read_text_safe(state_path))
         if not isinstance(raw, dict) or raw.get("schema") != STATE_SCHEMA:
             raise ValueError(f"Unsupported or missing state schema (expected {STATE_SCHEMA}).")
+        gov_mode = str(raw.get("governance_mode") or "legacy_v1")
+        raw_wf = raw.get("workflows")
+        raw_req = raw.get("required_skills")
         raw_sel = raw.get("selected_skills", [])
-        if not isinstance(raw.get("workflows"), list) or not raw["workflows"] or not isinstance(raw.get("required_skills"), list) or not isinstance(raw_sel, list) or any(not isinstance(s, dict) for s in raw_sel):
+        if (
+            not isinstance(raw_wf, list)
+            or (gov_mode != "skills_only" and not raw_wf)
+            or not isinstance(raw_req, list)
+            or not isinstance(raw_sel, list)
+            or any(not isinstance(s, dict) for s in raw_sel)
+        ):
             raise ValueError("Invalid workflow or skill reference lists.")
-        task = _validate_task({
-            "task_id": raw.get("task_id"),
+        tid = raw.get("task_id")
+        if not isinstance(tid, str) or not tid.strip():
+            raise ValueError("Field 'task_id' must be a non-empty string.")
+        dom_raw = [] if raw.get("domains") is None else raw.get("domains")
+        task_raw: dict[str, Any] = {
+            "task_id": tid.strip(),
             "work_class": raw.get("work_class"),
-            "domains": raw.get("domains"),
-            "harness": raw.get("harness"),
-            "workspace": raw.get("workspace"),
-            "selected_skills": [s.get("name", "") for s in raw_sel],
-        })
-        return raw, task
+            "domains": _validate_str_list(dom_raw, "domains", lowercase=True),
+            "harness": _validate_opt_str(raw, "harness"),
+            "workspace": _validate_opt_str(raw, "workspace"),
+            "selected_skills": [str(s.get("name", "")) for s in raw_sel],
+        }
+        cls_field = raw.get("classification_field")
+        if isinstance(cls_field, str) and cls_field.strip():
+            task_raw[cls_field.strip()] = raw.get("classification_value")
+        return raw, task_raw
     except (json.JSONDecodeError, ValueError, TypeError) as exc:
         raise AgcBlockedError("CORRUPT_STATE_FILE", detail=str(exc)) from exc
 
 
 def _build_clean_state(
     raw: dict[str, Any],
-    task: dict[str, Any],
+    task_raw: dict[str, Any],
     roots: dict[str, Path],
 ) -> tuple[dict[str, Any], int, list[dict[str, str]]]:
     wf_refs, rb1, dr1 = _verify_ref_list(roots, raw["workflows"])
     req_refs, rb2, dr2 = _verify_ref_list(roots, raw["required_skills"])
     sel_refs, rb3, dr3 = _verify_ref_list(roots, raw.get("selected_skills", []))
+    gov_mode = str(raw.get("governance_mode") or "legacy_v1")
     clean_state: dict[str, Any] = {
         "schema": STATE_SCHEMA,
-        "task_id": task["task_id"],
-        "work_class": task["work_class"],
-        "domains": task["domains"],
-        **({"harness": task["harness"]} if task["harness"] else {}),
-        **({"workspace": task["workspace"]} if task["workspace"] else {}),
+        "task_id": task_raw["task_id"],
+        **({"work_class": task_raw["work_class"]} if task_raw.get("work_class") is not None else {}),
+        "domains": task_raw["domains"],
+        **({"harness": task_raw["harness"]} if task_raw.get("harness") else {}),
+        **({"workspace": task_raw["workspace"]} if task_raw.get("workspace") else {}),
+        **(
+            {
+                "catalog_schema": str(raw.get("catalog_schema") or "agc-catalog/v1"),
+                "governance_mode": gov_mode,
+                "profile_id": raw.get("profile_id"),
+                "profile_sha256": raw.get("profile_sha256"),
+                "classification_field": raw.get("classification_field"),
+                "classification_value": raw.get("classification_value"),
+                "policy_docs": raw.get("policy_docs") if isinstance(raw.get("policy_docs"), list) else [],
+            }
+            if gov_mode != "legacy_v1" or "catalog_schema" in raw or "profile_id" in raw
+            else {}
+        ),
         "workflows": wf_refs,
         "required_skills": req_refs,
         "selected_skills": sel_refs,
@@ -823,30 +1242,95 @@ def _build_clean_state(
     return clean_state, rb1 + rb2 + rb3, dr1 + dr2 + dr3
 
 
+def _compare_profile_and_docs(
+    raw: dict[str, Any], bundle: dict[str, Any]
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    saved_cat = str(raw.get("catalog_schema") or "agc-catalog/v1")
+    saved_mode = str(raw.get("governance_mode") or "legacy_v1")
+    saved_pid = raw.get("profile_id")
+    saved_psha = raw.get("profile_sha256")
+    profile_drift: dict[str, Any] = {}
+    if saved_cat != bundle["catalog_schema"]:
+        profile_drift["catalog_schema"] = {"saved": saved_cat, "current": bundle["catalog_schema"]}
+    if saved_mode != bundle["governance_mode"]:
+        profile_drift["governance_mode"] = {"saved": saved_mode, "current": bundle["governance_mode"]}
+    if saved_pid != bundle["profile_id"]:
+        profile_drift["profile_id"] = {"saved": saved_pid, "current": bundle["profile_id"]}
+    if saved_psha != bundle["profile_sha256"]:
+        profile_drift["profile_sha256"] = {"saved": saved_psha, "current": bundle["profile_sha256"]}
+
+    raw_docs = raw.get("policy_docs") if isinstance(raw.get("policy_docs"), list) else []
+    saved_map = {
+        (str(d.get("id")), str(d.get("source_root")), str(d.get("rel_path"))): d.get("sha256")
+        for d in raw_docs
+        if isinstance(d, dict)
+    }
+    cur_map = {
+        (d["id"], d["source_root"], d["rel_path"]): d.get("sha256")
+        for d in bundle.get("policy_docs", [])
+    }
+    docs_drifted: list[dict[str, Any]] = []
+    for key in sorted(set(saved_map) | set(cur_map)):
+        if saved_map.get(key) != cur_map.get(key):
+            docs_drifted.append({
+                "id": key[0],
+                "source_root": key[1],
+                "rel_path": key[2],
+                "saved_sha256": saved_map.get(key),
+                "current_sha256": cur_map.get(key),
+            })
+    return (profile_drift or None), docs_drifted
+
+
 def load_state(
     lib_dir: Path,
     roots: dict[str, Path],
     state_path: Path,
     expected_task_id: str | None = None,
     expected_workspace: str | None = None,
+    profile_path: Path | None = None,
 ) -> tuple[int, dict[str, Any]]:
-    """Load and validate an advisory snapshot against disk integrity AND current catalog rules."""
+    """Load and validate an advisory snapshot against disk integrity AND current catalog/profile rules."""
     load_lockfile(lib_dir)
     if not state_path.exists():
         return 1, {"status": "BLOCKED", "reason": "MISSING_STATE_FILE", "is_authorization_or_pass": False}
-    raw, task = _parse_saved_state(state_path)
-    if expected_task_id and task["task_id"] != expected_task_id.strip():
-        return 1, {"status": "BLOCKED", "reason": "TASK_MISMATCH", "is_authorization_or_pass": False, "expected": expected_task_id.strip(), "actual": task["task_id"]}
-    if expected_workspace and task["workspace"] != expected_workspace.strip():
-        return 1, {"status": "BLOCKED", "reason": "WORKSPACE_MISMATCH", "is_authorization_or_pass": False, "expected": expected_workspace.strip(), "actual": task["workspace"]}
+    bundle = load_governance_bundle(lib_dir, roots, profile_path=profile_path)
+    raw, task_raw = _parse_saved_state(state_path)
+    if expected_task_id and task_raw["task_id"] != expected_task_id.strip():
+        return 1, {"status": "BLOCKED", "reason": "TASK_MISMATCH", "is_authorization_or_pass": False, "expected": expected_task_id.strip(), "actual": task_raw["task_id"]}
+    if expected_workspace and task_raw["workspace"] != expected_workspace.strip():
+        return 1, {"status": "BLOCKED", "reason": "WORKSPACE_MISMATCH", "is_authorization_or_pass": False, "expected": expected_workspace.strip(), "actual": task_raw["workspace"]}
 
-    clean_state, rebound, drifted = _build_clean_state(raw, task, roots)
-    workflows, skills = load_catalog(lib_dir, roots)
+    clean_state, rebound, drifted = _build_clean_state(raw, task_raw, roots)
+    profile_drift, docs_drifted = _compare_profile_and_docs(raw, bundle)
+    if profile_drift or docs_drifted:
+        return 3, {
+            "status": "DRIFTED",
+            "integrity_ok": not drifted,
+            "governance_current": False,
+            "drifted": drifted,
+            **({"profile_drifted": profile_drift} if profile_drift else {}),
+            **({"policy_docs_drifted": docs_drifted} if docs_drifted else {}),
+            "untrusted_paths_rebound": rebound,
+            "is_authorization_or_pass": False,
+            "catalog_schema": bundle["catalog_schema"],
+            "governance_mode": bundle["governance_mode"],
+            "profile_id": bundle["profile_id"],
+            "note": ADVISORY_NOTE,
+            "state": clean_state,
+        }
+
+    try:
+        task = _validate_task(task_raw, bundle=bundle)
+    except ValueError as exc:
+        raise AgcBlockedError("CORRUPT_STATE_FILE", detail=str(exc)) from exc
+
+    workflows, skills = bundle["workflows"], bundle["skills"]
     for wf_ref in clean_state["workflows"]:
         if wf_ref["name"] not in workflows:
             raise AgcBlockedError("UNAPPROVED_WORKFLOW_IN_STATE", name=wf_ref["name"])
 
-    recomputed = _compute_resolution(workflows, skills, task, enforce_managed_integrity=False)
+    recomputed = _compute_resolution(workflows, skills, task, enforce_managed_integrity=False, bundle=bundle)
     seen_drifted = {d.get("name") for d in drifted if isinstance(d, dict)}
     for sk_key in ("required_skills", "selected_skills"):
         for sk_ref in recomputed.get(sk_key, []):
@@ -872,6 +1356,13 @@ def load_state(
         **diff,
         "untrusted_paths_rebound": rebound,
         "is_authorization_or_pass": False,
+        "catalog_schema": bundle["catalog_schema"],
+        "governance_mode": bundle["governance_mode"],
+        "profile_id": bundle["profile_id"],
+        "classification_field": task.get("classification_field"),
+        "classification_value": task.get("classification_value"),
+        "policy_docs": _policy_doc_refs(bundle),
+        "workflows": clean_state["workflows"],
         "note": ADVISORY_NOTE,
         "state": clean_state,
     }

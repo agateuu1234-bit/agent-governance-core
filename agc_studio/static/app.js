@@ -260,14 +260,26 @@
     ]);
     root.appendChild(advisory);
 
+    if (ov.governance_status === "BLOCKED") {
+      const ge = ov.governance_error || {};
+      root.appendChild(el("div", { className: "banner banner-err" }, [
+        el("strong", { text: "Governance Blocked: " + (ge.reason || "INVALID_PROFILE") }),
+        el("div", { className: "small", style: "margin-top:4px;", text: ge.detail || "Active governance profile or catalog configuration failed validation." }),
+      ]));
+    }
+
     const verStatus = (ov.verify && ov.verify.status) || "UNKNOWN";
     const verTone = verStatus === "VERIFIED" ? "ok" : verStatus === "DRIFTED" ? "warn" : "err";
+    const govModeLabel = ov.governance_mode === "skills_only"
+      ? "MD & Skills Only"
+      : (ov.profile && ov.profile.profile_id ? ov.governance_mode + " (" + ov.profile.profile_id + ")" : (ov.governance_mode || "legacy_v1"));
     const kpis = el("div", { className: "grid-kpi" }, [
       el("div", { className: "card" }, [el("div", { className: "kpi-label", text: "Discoverable Skills" }), el("div", { className: "kpi-value", text: ov.counts.total })]),
       el("div", { className: "card" }, [el("div", { className: "kpi-label", text: "Managed (Locked)" }), el("div", { className: "kpi-value", text: ov.counts.managed })]),
       el("div", { className: "card" }, [el("div", { className: "kpi-label", text: "Unmanaged Library" }), el("div", { className: "kpi-value", text: ov.counts.unmanaged_library })]),
       el("div", { className: "card" }, [el("div", { className: "kpi-label", text: "External (Read-Only)" }), el("div", { className: "kpi-value", text: ov.counts.external })]),
       el("div", { className: "card" }, [el("div", { className: "kpi-label", text: "Workflows" }), el("div", { className: "kpi-value", text: ov.counts.workflows })]),
+      el("div", { className: "card" }, [el("div", { className: "kpi-label", text: "Governance Mode" }), el("div", { style: "margin-top:10px;" }, [pill(govModeLabel, ov.governance_status === "BLOCKED" ? "err" : "accent")])]),
       el("div", { className: "card" }, [el("div", { className: "kpi-label", text: "Integrity State" }), el("div", { style: "margin-top:10px;" }, [pill(verStatus, verTone)])]),
     ]);
     root.appendChild(kpis);
@@ -780,8 +792,16 @@
 
     root.appendChild(el("div", { className: "banner banner-info small" }, [
       el("strong", { text: "Read-Only Governance Visualization: " }),
-      (data.graph && data.graph.note) + " Solid blue = required_skills; dashed gray = optional_skills; dotted amber = skill requires.",
+      (data.mode_note || ((data.graph && data.graph.note) + " Solid blue = required_skills; dashed gray = optional_skills; dotted amber = skill requires.")),
     ]));
+
+    if (data.governance_mode === "skills_only" && (!data.workflows || data.workflows.length === 0)) {
+      root.appendChild(el("div", { className: "card" }, [
+        el("h2", { text: "MD & Skills Only Mode" }),
+        el("p", { className: "small muted", text: "Workflow routing is disabled in the active profile. Central skills, lockfile verification, and whitelisted policy docs remain active." }),
+      ]));
+      return;
+    }
 
     const cards = el("div", { className: "grid-cards" }, (data.workflows || []).map((wf) => {
       const sel = state.selectedWorkflow === wf.name;
@@ -791,8 +811,8 @@
           pill(wf.kind, "accent"),
         ]),
         el("div", { className: "kv-grid" }, [
-          el("div", { className: "kv-key", text: "Work Classes" }), el("span", { text: (wf.work_classes || []).join(", ") }),
-          el("div", { className: "kv-key", text: "Domains" }), el("span", { text: (wf.domains || []).join(", ") }),
+          ...((wf.work_classes && wf.work_classes.length) ? [el("div", { className: "kv-key", text: "Work Classes" }), el("span", { text: wf.work_classes.join(", ") })] : []),
+          el("div", { className: "kv-key", text: "Domains" }), el("span", { text: (wf.domains || []).join(", ") || "Profile-routed" }),
           el("div", { className: "kv-key", text: "Required Skills" }), el("span", { text: (wf.required_skills || []).join(", ") || "None" }),
           el("div", { className: "kv-key", text: "Optional Skills" }), el("span", { text: (wf.optional_skills || []).join(", ") || "None" }),
           el("div", { className: "kv-key", text: "Source Root" }), el("code", { text: wf.source_root + ":" + wf.rel_path }),
