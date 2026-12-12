@@ -44,7 +44,7 @@
 
 ### Track D — `Governance-Neutral Core & Universal Integration`
 - **D0 (`WP-D0-01`, `DONE — MERGED PR #8 @ 8bbd216`):** Read-only baseline & `v0.3`/`v0.3.1` audit, OSS reuse evaluation, Governance-neutral Core/Adapter/Studio/Analytics/AI architecture, and confirmed user decisions (`docs/TRACK_D0_ARCHITECTURE_AND_REUSE.md`).
-- **D1 (`WP-D1-01`, `CANDIDATE_READY_PENDING_PREPR` — `feat/wp-d1-governance-neutral-core`, NO merge/deploy):** Minimal policy externalization (`agc-catalog/v2` + optional `profile.json`), SSOT rule/skill/workflow referencing, `v1` strictness preservation, and 4-profile verification (Profiles A–D, `34/34` unit tests `OK` outside sandbox).
+- **D1 (`WP-D1-01`, `CANDIDATE_PR_READY (D1-PREPR L2 PASS 2/6 — NOT MERGED / NOT DEPLOYED)` — `feat/wp-d1-governance-neutral-core` @ `319c90e8`):** Minimal policy externalization (`agc-catalog/v2` + optional `profile.json`), SSOT rule/skill/workflow referencing, `v1` strictness preservation, and 4-profile verification (Profiles A–D, `34/34` unit tests `OK` outside sandbox).
 - **D2 (`UNSTARTED — AWAITING SEPARATE AUTHORIZATION`):** Minimal `Config Adapter` (`detect/locate/render/deploy/verify/restore`), managed-block preservation with diff preview & rollback, `Antigravity ↔ Codex` bidirectional project handoff, and `Agent Diagnostics` alignment without modifying native permissions.
 - **D3 (`UNSTARTED — AWAITING SEPARATE AUTHORIZATION`):** Extend verified `Config Adapter` to `OMP` & `Claude Code`, document adapter contributor conventions, and add Studio one-click switch UI for `verified` harnesses only.
 

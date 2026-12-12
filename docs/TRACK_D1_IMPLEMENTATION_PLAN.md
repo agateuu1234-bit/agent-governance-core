@@ -78,7 +78,7 @@
 - Under `v2`:
   - `workflows` is optional (defaults to `[]` if omitted; may be `[]` in `skills_only` mode).
   - Workflow entries default `kind` to `"workflow"` when omitted; allowed workflow kinds: `ALL_WF_KINDS = {"workflow", "domain-workflow", "default-workflow"}`.
-  - `_scan_skill_root` and `_load_catalog_skills` explicit `skills[]` guards skip/reject kinds in `ALL_WF_KINDS` under `v2` (and preserve `WF_KINDS` under `v1`). Workflow assets belong in `workflows`, not `skill_roots`.
+  - `_scan_skill_root` skips `ALL_WF_KINDS` conservatively; `_load_catalog_skills` explicit `skills[]` guard uses `ALL_WF_KINDS` under `v2` (and preserves `WF_KINDS` under `v1`). Workflow assets belong in `workflows`, not `skill_roots`.
   - `mode`: optional `"skills_only"` ONLY honored when no `profile.json` / `--profile` is present. If `schema == "agc-catalog/v2"` without active profile AND without `"mode": "skills_only"`, `resolve`/`load`/policy checks fail closed (`MISSING_PROFILE`, exit `1`).
 
 ### 3.2 `agc-profile/v1` (`<library>/profile.json` or `--profile PATH`)
@@ -131,7 +131,7 @@
    - Missing file when `required: true` blocks (`MISSING_REQUIRED_POLICY_DOC`, exit `1`). Verified docs record `sha256` and `rel_path`/`source_root`.
 
 ### 3.3 Snapshot & Drift (`resolve_task`, `_parse_saved_state`, `load_state`)
-- `resolve_task(..., profile_path=None)` preserves `schema: "agc-state/v1"` and includes governance metadata:
+- `resolve_task(..., profile_path=None)` parses JSON syntax, validates `load_governance_bundle` first (fail-closed precedence on broken/missing governance configs -> exit `1`), validates task inputs via `_validate_task`, preserves `schema: "agc-state/v1"`, and includes governance metadata:
   - `catalog_schema`, `governance_mode` (`"legacy_v1"` | `"workflow"` | `"skills_only"`), `profile_id` (`str | None`), `profile_sha256` (`str | None`), `classification_field` (`str | None`), `classification_value` (`str | None`), `policy_docs` (`list[dict]`).
 - `_build_clean_state` returns verified state with `schema: "agc-state/v1"`, `task_id`, `domains`, `work_class` (when `legacy_v1`), `catalog_schema`, `governance_mode`, `profile_id`, `profile_sha256`, `classification_field`, `classification_value`, `policy_docs`, `workflows`, `required_skills`, `selected_skills`, plus optional `harness`, `workspace`, `saved_utc`, and `note`.
 - `load_state(lib_dir, roots, state_path, expected_task_id=None, expected_workspace=None, profile_path=None)` executes in this exact order:

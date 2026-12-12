@@ -133,7 +133,7 @@
 
 ## `D-020` — `WP-D1-01` Minimal Governance-Neutral Core (`agc-catalog/v2` + Optional `agc-profile/v1`)
 - **Date:** 2026-12-12
-- **Status:** `IMPLEMENTED_ON_CANDIDATE_BRANCH (PENDING D1-PREPR & CANDIDATE PR; NO MERGE / NO DEPLOY)` (`feat/wp-d1-governance-neutral-core`)
+- **Status:** `CANDIDATE_PR_READY (D1-PLAN L2 PASS 2/6; D1-PREPR L2 PASS 2/6 @ 319c90e8; NOT MERGED / NOT DEPLOYED)` (`feat/wp-d1-governance-neutral-core`)
 - **Evidence Tier:** `E2`/`E3` (`docs/TRACK_D1_IMPLEMENTATION_PLAN.md`, `docs/VERIFICATION_TRACK_D1.md`, `34/34` unit tests `OK` outside sandbox)
 - **Decision:** Implement minimal policy externalization across `agc_core`, `agc-wrapper.py`, `agc_studio`, and candidate `skills/agc-integration/SKILL.md` (`0.2.0`) while adding zero third-party dependencies and keeping `load_catalog(lib_dir, roots) -> (workflows, skills)` signature 100% compatible:
   1. `agc-catalog/v1` without `profile.json` / `--profile` preserves strict legacy `WORK_CLASSES` / `development-workflow` / `default-workflow` behavior and pre-D1 `agc-state/v1` snapshot compatibility.
