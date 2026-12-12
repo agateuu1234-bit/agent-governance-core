@@ -169,20 +169,32 @@
 
   async function refreshAll(keepSelected) {
     const prevName = keepSelected && state.selectedSkill ? state.selectedSkill.name : null;
-    try {
-      const [overview, skillsResp] = await Promise.all([
-        apiGet("/api/overview"),
-        apiGet("/api/skills?" + new URLSearchParams(state.skillFilters).toString()),
-      ]);
-      state.overview = overview;
-      state.skills = skillsResp.skills || [];
+    const [overviewRes, skillsRes] = await Promise.allSettled([
+      apiGet("/api/overview"),
+      apiGet("/api/skills?" + new URLSearchParams(state.skillFilters).toString()),
+    ]);
+    let failed = null;
+    if (overviewRes.status === "fulfilled") {
+      state.overview = overviewRes.value;
+    } else {
+      failed = overviewRes.reason;
+    }
+    if (skillsRes.status === "fulfilled") {
+      state.skills = skillsRes.value.skills || [];
       if (prevName) {
         state.selectedSkill = state.skills.find((s) => s.name === prevName) || null;
       }
-      updateTopbarSubtitle();
-      renderCurrentView();
-    } catch (err) {
-      handleError("Failed to refresh studio state", err);
+    } else {
+      state.skills = [];
+      state.selectedSkill = null;
+      if (!failed) {
+        failed = skillsRes.reason;
+      }
+    }
+    updateTopbarSubtitle();
+    renderCurrentView();
+    if (failed) {
+      handleError("Failed to refresh studio state", failed);
     }
   }
 

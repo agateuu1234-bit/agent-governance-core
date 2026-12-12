@@ -423,6 +423,100 @@ class InstallPreviewRollbackTests(unittest.TestCase):
         self.assertEqual(foreign_plist.read_bytes(), before_plist)
         self.assertEqual((agc_home / "current").resolve(), r031.resolve())
 
+        # 5b. R7 Major 1-4 checks: legacy bundle migration, standalone bin/agc & bin/agc-studio without AGC_HOME,
+        # live studio_launchers schema, mismatched/non-hex commit rejection, and pre-lock validation.
+        legacy_plist = app_dir / "AGC Studio.app" / "Contents" / "Info.plist"
+        legacy_plist.write_bytes(plistlib.dumps({"CFBundleIdentifier": "io.github.agateuu1234-bit.agc-studio"}))
+        mig = subprocess.run(
+            [sys.executable, str(rel_script), *common, "activate", "--release", "v0.3.1-testsha", "--version", "0.3.1", "--commit", "abcdef1"],
+            capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(json.loads(mig.stdout)["status"], "ACTIVATED")
+        migrated_plist = plistlib.loads((app_dir / "AGC Studio.app" / "Contents" / "Info.plist").read_bytes())
+        self.assertEqual(migrated_plist["CFBundleIdentifier"], "io.github.agateuu1234.agc-studio")
+        self.assertTrue(migrated_plist["LSBackgroundOnly"])
+
+        manifest_after_mig = json.loads((agc_home / "INSTALL_MANIFEST.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            set(manifest_after_mig["studio_launchers"].keys()),
+            {"cli_wrapper", "command_launcher", "app_bundle", "installed_release"},
+        )
+
+        # Standalone bin/agc and bin/agc-studio run cleanly even when AGC_HOME is absent from env
+        clean_env = {k: v for k, v in os.environ.items() if k != "AGC_HOME"}
+        disc_standalone = subprocess.run(
+            [str(bin_dir / "agc"), "discover"],
+            capture_output=True, text=True, env=clean_env, check=True,
+        )
+        self.assertEqual(json.loads(disc_standalone.stdout)["status"], "DISCOVERED")
+        studio_proc = subprocess.Popen(
+            [str(bin_dir / "agc-studio"), "--no-browser", "--print-url"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=clean_env,
+        )
+        try:
+            assert studio_proc.stdout is not None
+            first_line = studio_proc.stdout.readline().strip()
+            startup = json.loads(first_line)
+            self.assertEqual(startup["status"], "LISTENING")
+            self.assertEqual(startup["library"], str((agc_home / "library").resolve()))
+            self.assertIn("http://127.0.0.1:", startup["url"])
+        finally:
+            studio_proc.terminate()
+            studio_proc.wait(timeout=5)
+            if studio_proc.stdout:
+                studio_proc.stdout.close()
+            if studio_proc.stderr:
+                studio_proc.stderr.close()
+        self.assertEqual(studio_proc.returncode, 0)
+
+        # Pre-lock path safety: rejected BEFORE creating .agc-release.lock inside a fresh agc_home
+        prelock_home = self.tmp / "prelock_home"
+        prelock_home.mkdir()
+        bad_prelock = subprocess.run(
+            [sys.executable, str(rel_script), "--agc-home", str(prelock_home), "--bin-dir", "/system/bad-bin", "--app-dir", str(app_dir), "activate", "--release", "v0.3.1-testsha", "--commit", "abcdef1"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(bad_prelock.returncode, 1)
+        self.assertIn("UNSAFE_PATH", bad_prelock.stderr)
+        self.assertFalse((prelock_home / ".agc-release.lock").exists())
+
+        # Non-hex commit suffix and conflicting pinned_commit vs pinned_merge_commit are rejected
+        bad_hex = subprocess.run(
+            [sys.executable, str(rel_script), *common, "activate", "--release", "v0.3.1-testsha", "--commit", "not-a-hex-sha"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(bad_hex.returncode, 1)
+        self.assertIn("RELEASE_IDENTITY_MISMATCH", bad_hex.stderr)
+
+        snap_file = agc_home / "manifests" / "v0.3.1-testsha.json"
+        snap_orig = snap_file.read_text(encoding="utf-8")
+        snap_data = json.loads(snap_orig)
+        snap_data["pinned_commit"] = "abcdef1"
+        snap_data["pinned_merge_commit"] = "deadbeef"
+        snap_file.write_text(json.dumps(snap_data) + "\n", encoding="utf-8")
+        conflict_snap = subprocess.run(
+            [sys.executable, str(rel_script), *common, "rollback", "--to", "v0.3.1-testsha"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(conflict_snap.returncode, 1)
+        self.assertIn("RELEASE_IDENTITY_MISMATCH", conflict_snap.stderr)
+        snap_file.write_text(snap_orig, encoding="utf-8")
+
+        # Symlink or directory at manifests/<rel>.json fails closed with UNSAFE_PATH
+        snap_file.unlink()
+        snap_file.symlink_to(self.tmp / "outside.json")
+        try:
+            sym_snap = subprocess.run(
+                [sys.executable, str(rel_script), *common, "rollback", "--to", "v0.3.1-testsha", "--version", "0.3.1", "--commit", "abcdef1"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(sym_snap.returncode, 1)
+            self.assertIn("UNSAFE_PATH", sym_snap.stderr)
+        finally:
+            if snap_file.is_symlink() or snap_file.exists():
+                snap_file.unlink()
+            snap_file.write_text(snap_orig, encoding="utf-8")
+
         # Simulate split state where current points to r030 while manifest still names v0.3.1; explicit rollback repairs cleanly
         (agc_home / "current").unlink()
         (agc_home / "current").symlink_to(r030)

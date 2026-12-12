@@ -172,7 +172,7 @@ AGC_RELEASE_HELPER="$HOME/.local/share/agc/releases/$RELEASE_NAME/examples/integ
 # agc, and Studio launchers; requires --commit and backs up the prior manifest first)
 python3 "$AGC_RELEASE_HELPER" activate --release "$RELEASE_NAME" --version 0.3.1 --commit "$MERGE_COMMIT_SHA"
 
-# Roll back to a previously recorded release (uses manifests/<release>.json or previous_releases,
+# Roll back to a previously recorded release (uses manifests/<release>.json,
 # or pass --version and --commit explicitly for historical pre-snapshot releases such as v0.2.2)
 TARGET_RELEASE="v0.3-649cb90"
 python3 "$AGC_RELEASE_HELPER" rollback --to "$TARGET_RELEASE"

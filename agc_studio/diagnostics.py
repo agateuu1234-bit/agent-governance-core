@@ -95,12 +95,12 @@ def _default_version(binary_path: str) -> str | None:
         return None
 
 
-def read_bounded_text_preview_with_hash(
+def _read_bounded_bytes_with_hash(
     path: Path,
     max_bytes: int = MAX_READ_BYTES,
     *,
     prefetched: tuple[Path, bytes, bool] | None = None,
-) -> tuple[str, bool, str | None]:
+) -> tuple[bytes, bool, str | None]:
     """Read at most max_bytes + 1 bytes and hash complete payloads without extra disk reads."""
     if prefetched is not None and prefetched[0] == path.resolve():
         pre_bytes, pre_eof = prefetched[1], prefetched[2]
@@ -121,6 +121,17 @@ def read_bounded_text_preview_with_hash(
     truncated = len(data) > max_bytes
     chunk = data[:max_bytes]
     digest = None if truncated else hashlib.sha256(chunk).hexdigest()
+    return chunk, truncated, digest
+
+
+def read_bounded_text_preview_with_hash(
+    path: Path,
+    max_bytes: int = MAX_READ_BYTES,
+    *,
+    prefetched: tuple[Path, bytes, bool] | None = None,
+) -> tuple[str, bool, str | None]:
+    """Decode a bounded text preview while returning its completion hash."""
+    chunk, truncated, digest = _read_bounded_bytes_with_hash(path, max_bytes=max_bytes, prefetched=prefetched)
     if b"\x00" in chunk:
         return "[Binary file preview omitted]", truncated, digest
     return chunk.decode("utf-8", errors="replace"), truncated, digest
@@ -144,11 +155,12 @@ def read_bounded_text_preview(path: Path, max_bytes: int = MAX_READ_BYTES) -> tu
 def _git_ro_env() -> dict[str, str]:
     env = dict(os.environ)
     env["GIT_OPTIONAL_LOCKS"] = "0"
+    env["GIT_NO_LAZY_FETCH"] = "1"
     return env
 
 
 def _git_cmd(git_bin: str, repo_or_dir: Path, *args: str) -> list[str]:
-    return [git_bin, "-C", str(repo_or_dir), "-c", "core.fsmonitor=false", *args]
+    return [git_bin, "--no-lazy-fetch", "-C", str(repo_or_dir), "-c", "core.fsmonitor=false", *args]
 
 
 def _resolve_git_context(path: Path) -> tuple[str, Path, str, str, str] | str | None:
@@ -313,7 +325,12 @@ def _read_worktree_bytes_bounded(path: Path) -> tuple[bytes | None, str | None]:
         return None, "GIT_DIFF_SIZE_PROBE_FAILED"
 
 
-def _read_git_meta(path: Path, *, skip_content_status: bool = False) -> dict[str, Any] | None:
+def _read_git_meta(
+    path: Path,
+    *,
+    skip_content_status: bool = False,
+    worktree_bytes: bytes | None = None,
+) -> dict[str, Any] | None:
     ctx = _resolve_git_context(path)
     if ctx is None or isinstance(ctx, str):
         return None
@@ -327,7 +344,10 @@ def _read_git_meta(path: Path, *, skip_content_status: bool = False) -> dict[str
         }
     if not path.is_file():
         return {"branch": branch or None, "commit_short": commit or None, "dirty": False}
-    wt_bytes, wt_err = _read_worktree_bytes_bounded(path)
+    if worktree_bytes is not None:
+        wt_bytes, wt_err = worktree_bytes, None
+    else:
+        wt_bytes, wt_err = _read_worktree_bytes_bounded(path)
     if wt_err is not None or wt_bytes is None:
         return {
             "branch": branch or None,
@@ -347,13 +367,26 @@ def _read_git_meta(path: Path, *, skip_content_status: bool = False) -> dict[str
         if head_oid is None:
             try:
                 ign = subprocess.run(
-                    _git_cmd(git_bin, repo_root, "check-ignore", "-q", "--", f":(literal){rel_posix}"),
+                    _git_cmd(git_bin, repo_root, "check-ignore", "-q", "--stdin", "-z"),
+                    input=(rel_posix + "\0").encode("utf-8"),
                     capture_output=True, timeout=GIT_TIMEOUT_S, env=_git_ro_env(), check=False,
                 )
                 if ign.returncode == 0:
                     return {"branch": branch or None, "commit_short": commit or None, "dirty": False}
+                if ign.returncode != 1:
+                    return {
+                        "branch": branch or None,
+                        "commit_short": commit or None,
+                        "dirty": None,
+                        "status_omitted_reason": "GIT_DIFF_SIZE_PROBE_FAILED",
+                    }
             except (OSError, subprocess.SubprocessError):
-                pass
+                return {
+                    "branch": branch or None,
+                    "commit_short": commit or None,
+                    "dirty": None,
+                    "status_omitted_reason": "GIT_DIFF_SIZE_PROBE_FAILED",
+                }
         return {"branch": branch or None, "commit_short": commit or None, "dirty": True}
     if len(entries) > 1 or entries[0][0] != 0:
         return {"branch": branch or None, "commit_short": commit or None, "dirty": True}
@@ -416,10 +449,17 @@ def _kill_proc_group(proc: subprocess.Popen[bytes]) -> None:
             pass
 
 
-def _read_git_diff_with_reason(path: Path) -> tuple[str | None, str | None]:
+def _read_git_diff_with_reason(
+    path: Path,
+    *,
+    worktree_bytes: bytes | None = None,
+) -> tuple[str | None, str | None]:
     if not path.is_file():
         return None, None
-    wt_bytes, wt_err = _read_worktree_bytes_bounded(path)
+    if worktree_bytes is not None:
+        wt_bytes, wt_err = worktree_bytes, None
+    else:
+        wt_bytes, wt_err = _read_worktree_bytes_bounded(path)
     if wt_err is not None or wt_bytes is None:
         return None, wt_err or "GIT_DIFF_SIZE_PROBE_FAILED"
     ctx = _resolve_git_context(path)
@@ -526,10 +566,18 @@ def _resolve_cli_and_skill(
     return cli_path, skill_path
 
 
+def _is_skill_from_active_current(lib_dir: Path, skill_path: Path) -> bool:
+    cur = lib_dir.parent / "current"
+    try:
+        return cur.is_symlink() and skill_path == (cur / "skills" / "agc-integration" / "SKILL.md") and skill_path.is_file()
+    except OSError:
+        return False
+
+
 def _active_release_name(lib_dir: Path) -> str | None:
     cur = lib_dir.parent / "current"
     try:
-        if cur.exists():
+        if cur.is_symlink() and cur.is_dir():
             return cur.resolve().name
     except OSError:
         return None
@@ -546,6 +594,8 @@ def _evaluate_current_env_verification(
     skill_state: dict[str, Any],
     manifest: dict[str, Any] | None,
     active_release_name: str | None,
+    *,
+    skill_from_active_current: bool = True,
 ) -> dict[str, Any]:
     records = manifest.get("agent_verification_records") if isinstance(manifest, dict) else None
     record = records.get(agent_id) if isinstance(records, dict) else None
@@ -587,12 +637,21 @@ def _evaluate_current_env_verification(
     elif not obs_skill_sha or obs_skill_sha.lower() != rec_skill_sha.strip().lower():
         reasons.append("Shared Integration Skill SHA-256 changed or missing since recorded verification.")
 
+    if not skill_from_active_current:
+        reasons.append("Shared Integration Skill is not resolved from the active current release symlink.")
+
     rec_entry_path = record.get("verified_entry_path")
-    if rec_entry_path is not None and str(rec_entry_path) != str(entry_path):
+    if not isinstance(rec_entry_path, str) or not rec_entry_path.strip():
+        reasons.append("Verification record missing verified_entry_path.")
+    elif rec_entry_path != str(entry_path):
         reasons.append(f"Native entry path changed (observed={str(entry_path)!r}, verified={rec_entry_path!r}).")
 
     rec_release = record.get("verified_release")
-    if rec_release is not None and (not active_release_name or str(rec_release) != active_release_name):
+    if not active_release_name:
+        reasons.append("Active AGC release could not be resolved from current symlink.")
+    elif not isinstance(rec_release, str) or not rec_release.strip():
+        reasons.append("Verification record missing verified_release.")
+    elif rec_release != active_release_name:
         reasons.append(f"Active AGC release changed (observed={active_release_name!r}, verified={rec_release!r}).")
 
     return {
@@ -641,7 +700,16 @@ def _build_antigravity_diag(
     entry_has_agc = _entry_mentions_agc(entry_path)
     wired = cli_path.exists() and skill_path.exists() and entry_has_agc
     env_verif = _evaluate_current_env_verification(
-        "antigravity", bool(binary), wired, version, entry_path, entry_state, skill_state, manifest, active_release_name
+        "antigravity",
+        bool(binary),
+        wired,
+        version,
+        entry_path,
+        entry_state,
+        skill_state,
+        manifest,
+        active_release_name,
+        skill_from_active_current=_is_skill_from_active_current(lib_dir, skill_path),
     )
     status = _agent_status(bool(binary), entry_state, entry_has_agc, env_verif["verified"], wired)
     return {
@@ -721,7 +789,16 @@ def _build_omp_diag(
     entry_has_agc = False if entry_uncertain else _entry_mentions_agc(entry_path)
     wired = cli_path.exists() and skill_path.exists() and entry_has_agc
     env_verif = _evaluate_current_env_verification(
-        "omp", bool(binary), wired, version, entry_path, entry_state, skill_state, manifest, active_release_name
+        "omp",
+        bool(binary),
+        wired,
+        version,
+        entry_path,
+        entry_state,
+        skill_state,
+        manifest,
+        active_release_name,
+        skill_from_active_current=_is_skill_from_active_current(lib_dir, skill_path),
     )
     if entry_uncertain:
         env_verif = {
@@ -794,7 +871,16 @@ def _build_codex_diag(
     entry_has_agc = _entry_mentions_agc(entry_path)
     wired = cli_path.exists() and skill_path.exists() and entry_has_agc
     env_verif = _evaluate_current_env_verification(
-        "codex", bool(binary), wired, version, entry_path, entry_state, skill_state, manifest, active_release_name
+        "codex",
+        bool(binary),
+        wired,
+        version,
+        entry_path,
+        entry_state,
+        skill_state,
+        manifest,
+        active_release_name,
+        skill_from_active_current=_is_skill_from_active_current(lib_dir, skill_path),
     )
     status = _agent_status(bool(binary), entry_state, entry_has_agc, env_verif["verified"], wired)
     return {
@@ -960,16 +1046,20 @@ def read_whitelisted_gov_file(
     target = path.resolve() if state.get("kind") == "symlink_valid" else path
     if not target.is_file():
         raise AgcBlockedError("DOC_NOT_FOUND", doc_id=doc_id)
-    content, truncated, digest = read_bounded_text_preview_with_hash(target)
+    chunk, truncated, digest = _read_bounded_bytes_with_hash(target)
+    if b"\x00" in chunk:
+        content = "[Binary file preview omitted]"
+    else:
+        content = chunk.decode("utf-8", errors="replace")
     git_diff_omitted_reason: str | None = None
     if truncated:
         git_meta = _read_git_meta(target, skip_content_status=True)
         git_diff = None
         git_diff_omitted_reason = "DOCUMENT_EXCEEDS_PREVIEW_BUDGET"
     else:
-        git_meta = _read_git_meta(target)
+        git_meta = _read_git_meta(target, worktree_bytes=chunk)
         if git_meta is not None:
-            git_diff, git_diff_omitted_reason = _read_git_diff_with_reason(target)
+            git_diff, git_diff_omitted_reason = _read_git_diff_with_reason(target, worktree_bytes=chunk)
         else:
             git_diff = None
     out_doc: dict[str, Any] = {

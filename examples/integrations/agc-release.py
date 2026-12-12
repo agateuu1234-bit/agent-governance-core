@@ -27,9 +27,14 @@ import tempfile
 from typing import Any
 from uuid import uuid4
 
-BUNDLE_ID = "io.github.agateuu1234-bit.agc-studio"
+BUNDLE_ID = "io.github.agateuu1234.agc-studio"
+KNOWN_BUNDLE_IDS = frozenset({
+    "io.github.agateuu1234.agc-studio",
+    "io.github.agateuu1234-bit.agc-studio",
+})
 MAX_PLIST_BYTES = 256 * 1024
 _RELEASE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_HEX_COMMIT_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 _HEX_SUFFIX_RE = re.compile(r"-([0-9a-f]{7,40})$")
 _PROTECTED_ROOTS = (
     "/system",
@@ -62,8 +67,8 @@ class _FileLock:
         self._fd: int | None = None
 
     def __enter__(self) -> _FileLock:
-        if self.lock_path.is_symlink():
-            raise ReleaseError("UNSAFE_PATH", f"Lock path must not be a symlink: {self.lock_path}")
+        if self.lock_path.is_symlink() or self.lock_path.is_dir():
+            raise ReleaseError("UNSAFE_PATH", f"Unsafe lock path: {self.lock_path}")
         self.lock_path.parent.mkdir(parents=True, exist_ok=True)
         flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
         fd = os.open(str(self.lock_path), flags, 0o600)
@@ -95,6 +100,18 @@ def _ensure_not_symlink(path: Path) -> None:
         raise ReleaseError("UNSAFE_PATH", f"Path must not be a symlink: {path}")
 
 
+def _ensure_regular_file_target(path: Path) -> None:
+    _ensure_not_symlink(path)
+    if path.exists() and not path.is_file():
+        raise ReleaseError("UNSAFE_PATH", f"Expected regular file target (not directory): {path}")
+
+
+def _ensure_dir_target(path: Path) -> None:
+    _ensure_not_symlink(path)
+    if path.exists() and not path.is_dir():
+        raise ReleaseError("UNSAFE_PATH", f"Expected directory path (not file): {path}")
+
+
 def _check_protected_root(path: Path, label: str) -> None:
     resolved_lower = str(path.resolve()).rstrip("/").lower()
     if not resolved_lower:
@@ -114,11 +131,9 @@ def _validate_release_name(name: str) -> str:
 def _check_no_active_library_mutation(agc_home: Path) -> None:
     """Block release switches while skills_manager holds <AGC_HOME>/library/.agc-lock."""
     lib_dir = agc_home / "library"
-    if lib_dir.is_symlink():
-        raise ReleaseError("UNSAFE_PATH", f"Library path must not be a symlink: {lib_dir}")
+    _ensure_not_symlink(lib_dir)
     lock_path = lib_dir / ".agc-lock"
-    if lock_path.is_symlink():
-        raise ReleaseError("UNSAFE_PATH", f"Library lock must not be a symlink: {lock_path}")
+    _ensure_not_symlink(lock_path)
     if not lock_path.exists():
         return
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
@@ -160,7 +175,7 @@ def _validate_app_bundle_ownership(app_bundle: Path) -> None:
         raise
     except Exception as exc:
         raise ReleaseError("UNRECOGNIZED_APP_BUNDLE", f"Unreadable Info.plist at {plist_path}: {exc}") from exc
-    if not isinstance(info, dict) or info.get("CFBundleIdentifier") != BUNDLE_ID:
+    if not isinstance(info, dict) or info.get("CFBundleIdentifier") not in KNOWN_BUNDLE_IDS:
         raise ReleaseError(
             "UNRECOGNIZED_APP_BUNDLE",
             f"Existing bundle {app_bundle} has unexpected CFBundleIdentifier; refusing to overwrite.",
@@ -169,7 +184,7 @@ def _validate_app_bundle_ownership(app_bundle: Path) -> None:
 
 def _validate_confined_paths(agc_home: Path, bin_dir: Path, app_dir: Path) -> None:
     for label, path in (("agc_home", agc_home), ("bin_dir", bin_dir), ("app_dir", app_dir)):
-        _ensure_not_symlink(path)
+        _ensure_dir_target(path)
         _check_protected_root(path, label)
     home_res = agc_home.resolve()
     bin_res = bin_dir.resolve()
@@ -184,15 +199,16 @@ def _validate_confined_paths(agc_home: Path, bin_dir: Path, app_dir: Path) -> No
     if current_path.exists() and not current_path.is_symlink():
         raise ReleaseError("UNSAFE_PATH", f"{current_path} must be a symlink when present.")
     for sub in ("releases", "manifests"):
-        _ensure_not_symlink(agc_home / sub)
+        _ensure_dir_target(agc_home / sub)
     for managed in (
+        agc_home / ".agc-release.lock",
         agc_home / "INSTALL_MANIFEST.json",
         agc_home / "INSTALL_MANIFEST.json.prev",
         agc_home / "AGC Studio.command",
         bin_dir / "agc",
         bin_dir / "agc-studio",
     ):
-        _ensure_not_symlink(managed)
+        _ensure_regular_file_target(managed)
     _validate_app_bundle_ownership(app_dir / "AGC Studio.app")
 
 
@@ -243,21 +259,27 @@ def _read_release_identity(agc_home: Path, release_name: str) -> tuple[Path, str
     return resolved, version, has_studio, has_version_mod
 
 
-def _check_commit_matches_release_suffix(release_name: str, commit: str) -> None:
-    m = _HEX_SUFFIX_RE.search(release_name)
-    if not m:
-        return
-    suffix = m.group(1).lower()
-    if not commit.lower().startswith(suffix):
+def _validate_commit_identity(release_name: str, commit: str) -> str:
+    cleaned = commit.strip()
+    if not _HEX_COMMIT_RE.match(cleaned):
         raise ReleaseError(
             "RELEASE_IDENTITY_MISMATCH",
-            f"Commit {commit!r} does not match release suffix {suffix!r} in {release_name!r}.",
+            f"Invalid commit SHA {commit!r}; expected 7-40 hex characters.",
         )
+    m = _HEX_SUFFIX_RE.search(release_name)
+    if m:
+        suffix = m.group(1).lower()
+        if not cleaned.lower().startswith(suffix):
+            raise ReleaseError(
+                "RELEASE_IDENTITY_MISMATCH",
+                f"Commit {cleaned!r} does not match release suffix {suffix!r} in {release_name!r}.",
+            )
+    return cleaned
 
 
 def _atomic_write_bytes(path: Path, data: bytes, mode: int = 0o644) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    _ensure_not_symlink(path)
+    _ensure_regular_file_target(path)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.tmp-", dir=str(path.parent))
     tmp_path = Path(tmp_name)
     try:
@@ -294,7 +316,7 @@ def _atomic_symlink(link_path: Path, target: Path) -> None:
 
 
 def _read_json_dict(path: Path, reason: str) -> dict[str, Any]:
-    _ensure_not_symlink(path)
+    _ensure_regular_file_target(path)
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
@@ -305,7 +327,7 @@ def _read_json_dict(path: Path, reason: str) -> dict[str, Any]:
 
 
 def _remove_file_if_present(path: Path) -> None:
-    _ensure_not_symlink(path)
+    _ensure_regular_file_target(path)
     if path.exists():
         path.unlink()
 
@@ -319,12 +341,14 @@ def _stage_app_bundle(app_dir: Path, studio_bin: Path, version: str) -> Path:
         macos_dir.mkdir(parents=True, exist_ok=True)
         plist_bytes = plistlib.dumps(
             {
-                "CFBundleExecutable": "agc-studio-launcher",
-                "CFBundleIdentifier": BUNDLE_ID,
                 "CFBundleName": "AGC Studio",
+                "CFBundleDisplayName": "AGC Studio",
+                "CFBundleIdentifier": BUNDLE_ID,
+                "CFBundleExecutable": "agc-studio-launcher",
                 "CFBundlePackageType": "APPL",
                 "CFBundleShortVersionString": version,
                 "CFBundleVersion": version,
+                "LSBackgroundOnly": True,
             }
         )
         (stage_bundle / "Contents" / "Info.plist").write_bytes(plist_bytes)
@@ -366,6 +390,7 @@ def _shell_home_prelude(agc_home: Path) -> str:
         "#!/usr/bin/env sh\n"
         '_agc_home="${AGC_HOME:-}"\n'
         f'if [ -z "$_agc_home" ]; then _agc_home={shlex.quote(str(agc_home.resolve()))}; fi\n'
+        'export AGC_HOME="$_agc_home"\n'
     )
 
 
@@ -379,17 +404,16 @@ def _sync_launchers(
     staged_bundle: Path | None,
 ) -> dict[str, str]:
     bin_dir.mkdir(parents=True, exist_ok=True)
-    wrapper_src = release_dir / "examples" / "integrations" / "agc-wrapper.py"
-    if wrapper_src.is_file():
-        lines = wrapper_src.read_text(encoding="utf-8").splitlines(keepends=True)
-        shebang = f"#!{sys.executable} -P\n"
-        body = "".join(lines[1:] if lines and lines[0].startswith("#!") else lines)
-        agc_text = shebang + body
-    else:
-        agc_text = (
-            _shell_home_prelude(agc_home)
-            + f'PYTHONPATH="${{_agc_home}}/current" exec {shlex.quote(sys.executable)} -P -m agc_core "$@"\n'
-        )
+    prelude = _shell_home_prelude(agc_home)
+    py_exe = shlex.quote(sys.executable)
+    agc_text = (
+        prelude
+        + '_wrapper="$_agc_home/current/examples/integrations/agc-wrapper.py"\n'
+        + 'if [ -f "$_wrapper" ]; then\n'
+        + f'  exec {py_exe} -P "$_wrapper" "$@"\n'
+        + 'fi\n'
+        + f'PYTHONPATH="$_agc_home/current" exec {py_exe} -P -m agc_core "$@"\n'
+    )
     _atomic_write_text(bin_dir / "agc", agc_text, mode=0o755)
 
     studio_bin = bin_dir / "agc-studio"
@@ -405,8 +429,17 @@ def _sync_launchers(
 
     assert staged_bundle is not None
     studio_sh = (
-        _shell_home_prelude(agc_home)
-        + f'PYTHONPATH="${{_agc_home}}/current" exec {shlex.quote(sys.executable)} -P -m agc_studio "$@"\n'
+        prelude
+        + "_has_lib=0\n"
+        + 'for _arg in "$@"; do\n'
+        + '  case "$_arg" in\n'
+        + '    --library|--library=*|--version|-h|--help) _has_lib=1 ;;\n'
+        + '  esac\n'
+        + 'done\n'
+        + 'if [ "$_has_lib" -eq 0 ]; then\n'
+        + f'  PYTHONPATH="$_agc_home/current" exec {py_exe} -P -m agc_studio --library "$_agc_home/library" "$@"\n'
+        + 'fi\n'
+        + f'PYTHONPATH="$_agc_home/current" exec {py_exe} -P -m agc_studio "$@"\n'
     )
     _atomic_write_text(studio_bin, studio_sh, mode=0o755)
 
@@ -419,26 +452,37 @@ def _sync_launchers(
     _atomic_write_text(command_file, cmd_sh, mode=0o755)
     _install_staged_app_bundle(app_dir, staged_bundle)
     return {
-        "cli": str(studio_bin),
-        "command_file": str(command_file),
-        "macos_app": str(app_bundle),
+        "cli_wrapper": str(studio_bin),
+        "command_launcher": str(command_file),
+        "app_bundle": str(app_bundle),
+        "installed_release": str(release_dir),
     }
 
 
-def _backup_prior_manifest(agc_home: Path, manifests_dir: Path, current_manifest: dict[str, Any] | None) -> str | None:
+def _prior_release_target(current_manifest: dict[str, Any] | None) -> tuple[str | None, str | None]:
     if not current_manifest:
-        return None
-    _atomic_write_json(agc_home / "INSTALL_MANIFEST.json.prev", current_manifest)
+        return None, None
     sym = current_manifest.get("stable_release_symlink")
-    prev_target: str | None = None
     if isinstance(sym, dict) and isinstance(sym.get("target"), str) and sym["target"].strip():
         prev_target = sym["target"].strip()
         prev_rel = Path(prev_target).name
-        if _RELEASE_NAME_RE.match(prev_rel):
-            prev_snap = manifests_dir / f"{prev_rel}.json"
-            if not prev_snap.exists():
-                _atomic_write_json(prev_snap, current_manifest)
-    return prev_target
+        return prev_target, (prev_rel if _RELEASE_NAME_RE.match(prev_rel) else None)
+    return None, None
+
+
+def _backup_prior_manifest(
+    agc_home: Path,
+    manifests_dir: Path,
+    current_manifest: dict[str, Any] | None,
+    prev_rel: str | None,
+) -> None:
+    if not current_manifest:
+        return
+    _atomic_write_json(agc_home / "INSTALL_MANIFEST.json.prev", current_manifest)
+    if prev_rel:
+        prev_snap = manifests_dir / f"{prev_rel}.json"
+        if not prev_snap.exists():
+            _atomic_write_json(prev_snap, current_manifest)
 
 
 def _build_previous_releases(prior_manifest: dict[str, Any] | None, prev_target: str | None, release_dir: Path) -> list[str]:
@@ -494,6 +538,7 @@ def _verify_release_state(
 
 def _resolve_rollback_metadata(
     agc_home: Path,
+    release_dir: Path,
     rel_name: str,
     pkg_version: str,
     has_version_mod: bool,
@@ -505,12 +550,31 @@ def _resolve_rollback_metadata(
     saved_commit: str | None = None
     if snap_path.exists():
         snap = _read_json_dict(snap_path, "INVALID_RELEASE_SNAPSHOT")
-        if isinstance(snap.get("installed_version"), str):
+        sym = snap.get("stable_release_symlink")
+        if isinstance(sym, dict) and sym.get("target") is not None:
+            sym_target = str(sym.get("target", "")).strip()
+            if not sym_target or Path(sym_target).name != rel_name:
+                raise ReleaseError(
+                    "RELEASE_IDENTITY_MISMATCH",
+                    f"Snapshot {snap_path} target {sym_target!r} does not match release {rel_name!r}.",
+                )
+            if Path(sym_target).exists() and Path(sym_target).resolve() != release_dir.resolve():
+                raise ReleaseError(
+                    "RELEASE_IDENTITY_MISMATCH",
+                    f"Snapshot {snap_path} target {sym_target!r} does not match {release_dir}.",
+                )
+        if isinstance(snap.get("installed_version"), str) and snap["installed_version"].strip():
             saved_ver = snap["installed_version"].strip()
-        for key in ("pinned_commit", "pinned_merge_commit"):
-            if isinstance(snap.get(key), str) and snap[key].strip():
-                saved_commit = snap[key].strip()
-                break
+        raw_pc = snap.get("pinned_commit")
+        raw_pmc = snap.get("pinned_merge_commit")
+        pc = raw_pc.strip() if isinstance(raw_pc, str) and raw_pc.strip() else None
+        pmc = raw_pmc.strip() if isinstance(raw_pmc, str) and raw_pmc.strip() else None
+        if pc and pmc and pc.lower() != pmc.lower():
+            raise ReleaseError(
+                "RELEASE_IDENTITY_MISMATCH",
+                f"Snapshot {snap_path} has conflicting pinned_commit ({pc!r}) and pinned_merge_commit ({pmc!r}).",
+            )
+        saved_commit = pc or pmc
 
     if saved_ver is None and saved_commit is None and (version is None or commit is None):
         raise ReleaseError(
@@ -525,12 +589,14 @@ def _resolve_rollback_metadata(
             "RELEASE_IDENTITY_MISMATCH",
             f"Version mismatch for rollback to {rel_name!r}: requested={eff_ver!r}, saved={saved_ver!r}, package={pkg_version!r}.",
         )
-    if not eff_commit or (saved_commit and eff_commit != saved_commit):
+    if not eff_commit:
+        raise ReleaseError("RELEASE_IDENTITY_MISMATCH", f"Missing commit identity for rollback to {rel_name!r}.")
+    eff_commit = _validate_commit_identity(rel_name, eff_commit)
+    if saved_commit and eff_commit.lower() != saved_commit.lower():
         raise ReleaseError(
             "RELEASE_IDENTITY_MISMATCH",
             f"Commit mismatch for rollback to {rel_name!r}: requested={eff_commit!r}, saved={saved_commit!r}.",
         )
-    _check_commit_matches_release_suffix(rel_name, eff_commit)
     return eff_ver, eff_commit
 
 
@@ -543,16 +609,27 @@ def _apply_release_switch(
     version: str | None,
     commit: str | None,
 ) -> dict[str, Any]:
+    rel_name = _validate_release_name(release_name)
+    _validate_confined_paths(agc_home, bin_dir, app_dir)
+
     with _FileLock(agc_home / ".agc-release.lock", "RELEASE_LOCK_BUSY"):
         _validate_confined_paths(agc_home, bin_dir, app_dir)
         _check_no_active_library_mutation(agc_home)
 
-        rel_name = _validate_release_name(release_name)
         release_dir, pkg_version, has_studio, has_version_mod = _read_release_identity(agc_home, rel_name)
+        manifests_dir = agc_home / "manifests"
+        _ensure_dir_target(manifests_dir)
+        manifest_path = agc_home / "INSTALL_MANIFEST.json"
+        prior = _read_json_dict(manifest_path, "INVALID_INSTALL_MANIFEST") if manifest_path.exists() else None
+        prev_target, prev_rel = _prior_release_target(prior)
+        _ensure_regular_file_target(manifests_dir / f"{rel_name}.json")
+        if prev_rel:
+            _ensure_regular_file_target(manifests_dir / f"{prev_rel}.json")
+
         if mode == "activate":
             if not isinstance(commit, str) or not commit.strip():
                 raise ReleaseError("RELEASE_COMMIT_REQUIRED", "activate requires a non-empty --commit SHA.")
-            eff_commit = commit.strip()
+            eff_commit = _validate_commit_identity(rel_name, commit)
             if version is not None:
                 req_ver = version.strip()
                 if not req_ver or (has_version_mod and req_ver != pkg_version):
@@ -563,20 +640,16 @@ def _apply_release_switch(
                 eff_ver = req_ver
             else:
                 eff_ver = pkg_version
-            _check_commit_matches_release_suffix(rel_name, eff_commit)
         else:
             eff_ver, eff_commit = _resolve_rollback_metadata(
-                agc_home, rel_name, pkg_version, has_version_mod, version, commit
+                agc_home, release_dir, rel_name, pkg_version, has_version_mod, version, commit
             )
 
         # Stage AGC Studio.app BEFORE mutating current/launchers/manifest so staging faults leave live state untouched.
         staged_bundle = _stage_app_bundle(app_dir, bin_dir / "agc-studio", eff_ver) if has_studio else None
         try:
-            manifests_dir = agc_home / "manifests"
             manifests_dir.mkdir(parents=True, exist_ok=True)
-            manifest_path = agc_home / "INSTALL_MANIFEST.json"
-            prior = _read_json_dict(manifest_path, "INVALID_INSTALL_MANIFEST") if manifest_path.exists() else None
-            prev_target = _backup_prior_manifest(agc_home, manifests_dir, prior)
+            _backup_prior_manifest(agc_home, manifests_dir, prior, prev_rel)
 
             new_manifest: dict[str, Any] = dict(prior or {})
             new_manifest.pop("agent_verification_records", None)

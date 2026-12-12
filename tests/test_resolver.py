@@ -508,6 +508,34 @@ class AgcCoreTests(unittest.TestCase):
         self.assertEqual(c_vd, 3)
         self.assertFalse(o_vd["governance_current"])
         self.assertEqual(o_vd["version_drifted"][0]["catalog_version"], "2.0.0")
+        shutil.copyfile(EXAMPLE_LIBRARY / "catalog.json", self.lib / "catalog.json")
+
+        # 7. Invalid UTF-8 bytes in SKILL.md frontmatter fail closed with INVALID_FRONTMATTER;
+        # valid multi-byte UTF-8 body spanning the 4096-byte read chunk boundary succeeds cleanly.
+        from agc_core.resolver import parse_frontmatter_bounded_with_bytes
+
+        bad_utf8_dir = self.lib / "skills" / "bad-utf8-skill"
+        bad_utf8_dir.mkdir(parents=True)
+        (bad_utf8_dir / "SKILL.md").write_bytes(b"---\nname: bad-utf8\ndescription: \xff\xfe\n---\nBody\n")
+        c_u8, o_u8, _ = _run_cli(["--library", str(self.lib), "discover"])
+        self.assertEqual(c_u8, 1)
+        self.assertEqual(o_u8["reason"], "INVALID_FRONTMATTER")
+        shutil.rmtree(bad_utf8_dir)
+
+        utf8_ok_dir = self.lib / "skills" / "utf8-boundary-skill"
+        utf8_ok_dir.mkdir(parents=True)
+        fm_header = b"---\nname: utf8-boundary-skill\ndescription: Valid UTF-8 boundary skill\n---\n"
+        pad_len = max(0, 4095 - len(fm_header))
+        (utf8_ok_dir / "SKILL.md").write_bytes(fm_header + (b"B" * pad_len) + "中文边界测试\n".encode("utf-8"))
+        c_u8ok, o_u8ok, _ = _run_cli(["--library", str(self.lib), "discover"])
+        self.assertEqual(c_u8ok, 0)
+        self.assertEqual(o_u8ok["status"], "DISCOVERED")
+        shutil.rmtree(utf8_ok_dir)
+
+        plain_split_doc = self.work / "plain_split_utf8.md"
+        plain_split_doc.write_bytes(b"# Heading\n" + (b"A" * 4085) + "中文边界\n".encode("utf-8"))
+        meta_split, _, _ = parse_frontmatter_bounded_with_bytes(plain_split_doc)
+        self.assertEqual(meta_split, {})
 
 
 if __name__ == "__main__":

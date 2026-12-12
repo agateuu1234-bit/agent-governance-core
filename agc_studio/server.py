@@ -1,6 +1,7 @@
 """Loopback HTTP server and security middleware for AGC Studio GUI."""
 from __future__ import annotations
 
+import ast
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -337,6 +338,50 @@ def create_studio_server(config: StudioConfig) -> StudioHTTPServer:
     return StudioHTTPServer(("127.0.0.1", config.port), config)
 
 
+def _read_release_package_version(release_dir: Path) -> str | None:
+    """Safely extract __version__ from a release snapshot without importing or executing it."""
+    max_ast_bytes = 64 * 1024
+    try:
+        root_resolved = release_dir.resolve()
+    except OSError:
+        return None
+    for rel in ("agc_core/version.py", "agc_core/__init__.py", "agc_core/cli.py"):
+        cand = release_dir / rel
+        try:
+            if not cand.is_file():
+                continue
+            cand_resolved = cand.resolve()
+            cand_resolved.relative_to(root_resolved)
+            with cand_resolved.open("rb") as fh:
+                raw = fh.read(max_ast_bytes + 1)
+            if len(raw) > max_ast_bytes:
+                continue
+            tree = ast.parse(raw.decode("utf-8"), filename=str(cand_resolved))
+        except (OSError, ValueError, UnicodeDecodeError, SyntaxError):
+            continue
+        for node in tree.body:
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if (
+                        isinstance(target, ast.Name)
+                        and target.id == "__version__"
+                        and isinstance(node.value, ast.Constant)
+                        and isinstance(node.value.value, str)
+                        and node.value.value.strip()
+                    ):
+                        return node.value.value.strip()
+            elif (
+                isinstance(node, ast.AnnAssign)
+                and isinstance(node.target, ast.Name)
+                and node.target.id == "__version__"
+                and isinstance(node.value, ast.Constant)
+                and isinstance(node.value.value, str)
+                and node.value.value.strip()
+            ):
+                return node.value.value.strip()
+    return None
+
+
 def _emit_stderr_best_effort(payload: dict[str, Any]) -> None:
     """Emit compact JSON shutdown telemetry to stderr without blocking shutdown."""
     stream = sys.stderr
@@ -349,20 +394,32 @@ def _emit_stderr_best_effort(payload: dict[str, Any]) -> None:
         fd = None
     if isinstance(fd, int) and fd >= 0:
         sel: selectors.BaseSelector | None = None
+        writable = True
         try:
             sel = selectors.DefaultSelector()
             sel.register(fd, selectors.EVENT_WRITE)
-            if not sel.select(timeout=0.0):
-                return
-            os.write(fd, raw_text.encode("utf-8"))
+            writable = bool(sel.select(timeout=0.0))
         except Exception:
-            pass
+            writable = True
         finally:
             if sel is not None:
                 try:
                     sel.close()
                 except Exception:
                     pass
+        if not writable:
+            return
+        raw_bytes = raw_text.encode("utf-8")
+
+        def _write_fd() -> None:
+            try:
+                os.write(fd, raw_bytes)
+            except Exception:
+                pass
+
+        t = threading.Thread(target=_write_fd, name="agc-stderr-telemetry", daemon=True)
+        t.start()
+        t.join(timeout=0.05)
         return
 
     def _write() -> None:
@@ -446,6 +503,10 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         morsel = jar.get("agc_studio_session")
         return morsel.value if morsel is not None else ""
 
+    @staticmethod
+    def _safe_digest_eq(candidate: str | None, expected: str) -> bool:
+        return bool(candidate) and candidate.isascii() and hmac.compare_digest(candidate, expected)
+
     def _authenticate_request(self, allow_header: bool = True) -> str | None:
         raw_cookies = self.headers.get_all("Cookie") or []
         if len(raw_cookies) > 1:
@@ -454,11 +515,11 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         if len(hdrs) > 1:
             return None
         tok = self._cookie_token()
-        if tok and hmac.compare_digest(tok, self.server.session_token):
+        if self._safe_digest_eq(tok, self.server.session_token):
             return "cookie"
         if allow_header and len(hdrs) == 1:
             hdr = hdrs[0].strip()
-            if hdr and hmac.compare_digest(hdr, self.server.session_token):
+            if self._safe_digest_eq(hdr, self.server.session_token):
                 return "token_header"
         return None
 
@@ -480,7 +541,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 return False
         csrf_hdrs = self.headers.get_all("X-AGC-CSRF") or []
         csrf = csrf_hdrs[0].strip() if len(csrf_hdrs) == 1 else ""
-        if not csrf or not hmac.compare_digest(csrf, self.server.csrf_token):
+        if not self._safe_digest_eq(csrf, self.server.csrf_token):
             self._send_json(403, {"status": "BLOCKED", "reason": "CSRF_TOKEN_INVALID", "is_authorization_or_pass": False})
             return False
         return True
@@ -587,6 +648,14 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 mismatches.append("Active current path is not a symlink.")
             elif cfg.manifest_path is not None:
                 mismatches.append("Active current symlink is missing.")
+            if active_release:
+                target_ver = _read_release_package_version(Path(active_release))
+                if not target_ver:
+                    mismatches.append(f"Active current release missing package version ({active_release}).")
+                elif target_ver != __version__:
+                    mismatches.append(
+                        f"Running package version ({__version__}) != active current release version ({target_ver})."
+                    )
             if manifest is not None:
                 m_ver = manifest.get("installed_version")
                 if not m_ver:
@@ -913,16 +982,16 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         self._response_started = False
-        if not self._check_host():
-            return
-        auth_mode = self._authenticate_request(allow_header=True)
-        if auth_mode is None:
-            self._send_json(401, {"status": "BLOCKED", "reason": "UNAUTHORIZED", "is_authorization_or_pass": False})
-            return
-        if not self._check_post_csrf_and_origin(auth_mode):
-            return
-        parsed = urlparse(self.path)
         try:
+            if not self._check_host():
+                return
+            auth_mode = self._authenticate_request(allow_header=True)
+            if auth_mode is None:
+                self._send_json(401, {"status": "BLOCKED", "reason": "UNAUTHORIZED", "is_authorization_or_pass": False})
+                return
+            if not self._check_post_csrf_and_origin(auth_mode):
+                return
+            parsed = urlparse(self.path)
             self._handle_post_api(parsed.path)
         except AgcBlockedError as exc:
             self._send_blocked(exc)

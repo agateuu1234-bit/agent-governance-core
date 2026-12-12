@@ -309,7 +309,23 @@ def parse_frontmatter_bounded_with_bytes(
     except OSError as exc:
         raise AgcBlockedError("IO_ERROR", detail=str(exc)) from exc
     raw = bytes(buf)
-    return _parse_frontmatter_lines(raw.decode("utf-8", errors="replace").splitlines(), path.name), raw, eof
+    first_nl = raw.find(b"\n")
+    first_line = raw if first_nl == -1 else raw[:first_nl]
+    if first_line.strip() != b"---":
+        return {}, raw, eof
+    close_match = _FM_CLOSE_RE.search(raw, first_nl) if first_nl != -1 else None
+    if close_match is None:
+        raise AgcBlockedError("INVALID_FRONTMATTER", rel_path=path.name, detail="Unclosed YAML frontmatter fence.")
+    fm_raw = raw[: close_match.end()]
+    try:
+        text = fm_raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise AgcBlockedError(
+            "INVALID_FRONTMATTER",
+            rel_path=path.name,
+            detail=f"Frontmatter in {path.name} is not valid UTF-8: {exc}.",
+        ) from exc
+    return _parse_frontmatter_lines(text.splitlines(), path.name), raw, eof
 
 
 def parse_frontmatter_bounded(path: Path, max_bytes: int = MAX_FRONTMATTER_BYTES) -> dict[str, Any]:

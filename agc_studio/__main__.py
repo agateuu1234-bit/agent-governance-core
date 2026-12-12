@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import signal
 import subprocess
@@ -20,6 +21,9 @@ CHROME_APP_BIN = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chr
 
 
 def _default_library_path() -> Path:
+    env_home = (os.environ.get("AGC_HOME") or "").strip()
+    if env_home:
+        return Path(env_home).expanduser() / "library"
     return Path.home() / ".local" / "share" / "agc" / "library"
 
 

@@ -805,6 +805,62 @@ class StudioAcceptanceTests(unittest.TestCase):
             except OSError:
                 pass
 
+        # R7 Major 7: blocking os.pipe() + readiness race where select() lies right before os.write blocks
+        from unittest import mock
+        from agc_studio.server import _emit_stderr_best_effort
+
+        blk_r, blk_w = os.pipe()
+        os.set_blocking(blk_w, False)
+        try:
+            while True:
+                try:
+                    os.write(blk_w, b"Y" * 4096)
+                except BlockingIOError:
+                    break
+        except OSError:
+            pass
+        os.set_blocking(blk_w, True)
+        blk_stream = os.fdopen(blk_w, "w", buffering=1)
+        race_gate = threading.Event()
+        try:
+            with redirect_stderr(blk_stream):
+                t_blk = time.monotonic()
+                _emit_stderr_best_effort({"status": "SHUTDOWN_COMMIT_WAIT_TIMEOUT", "in_commit": 1})
+                self.assertLess(time.monotonic() - t_blk, 0.5)
+            self.assertTrue(os.get_blocking(blk_w))
+
+            class _FakeSel:
+                def register(self, *_args: Any, **_kwargs: Any) -> None:
+                    pass
+
+                def select(self, timeout: float = 0.0) -> list[tuple[Any, int]]:
+                    return [(None, 1)]
+
+                def close(self) -> None:
+                    pass
+
+            def _blocking_write(_fd: int, data: bytes) -> int:
+                race_gate.wait(timeout=2.0)
+                return len(data)
+
+            with redirect_stderr(blk_stream), \
+                 mock.patch("agc_studio.server.selectors.DefaultSelector", return_value=_FakeSel()), \
+                 mock.patch("agc_studio.server.os.write", side_effect=_blocking_write):
+                t_race = time.monotonic()
+                _emit_stderr_best_effort({"status": "SHUTDOWN_COMMIT_WAIT_TIMEOUT", "in_commit": 1})
+                self.assertLess(time.monotonic() - t_race, 0.5)
+            self.assertTrue(os.get_blocking(blk_w))
+        finally:
+            race_gate.set()
+            try:
+                blk_stream.close()
+            except OSError:
+                pass
+            try:
+                os.close(blk_r)
+            except OSError:
+                pass
+
     def test_07_http_origin_cookie_and_token_precedence_boundaries(self) -> None:
         origin = f"http://127.0.0.1:{self.port}"
         payload = {"skill": "nonexistent-skill"}
@@ -973,6 +1029,32 @@ class StudioAcceptanceTests(unittest.TestCase):
         st_dt, pay_dt = _send_raw_http(raw_dup_tok)
         self.assertEqual(st_dt, 401)
         self.assertEqual(pay_dt["reason"], "UNAUTHORIZED")
+
+        # R7 Minor 2: Non-ASCII tokens in Cookie / X-AGC-Token / X-AGC-CSRF return JSON 401/403 (never 500 TypeError)
+        raw_nonascii_tok = (
+            f"POST /api/skills/verify HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{self.port}\r\n"
+            f"Cookie: agc_studio_session=π\r\n"
+            f"X-AGC-Token: π\r\n"
+            f"Origin: {origin}\r\n"
+        ).encode("utf-8") + common_tail
+        st_nat, pay_nat = _send_raw_http(raw_nonascii_tok)
+        self.assertEqual(st_nat, 401)
+        self.assertEqual(pay_nat["reason"], "UNAUTHORIZED")
+
+        raw_nonascii_csrf = (
+            f"POST /api/skills/verify HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{self.port}\r\n"
+            f"Cookie: {self.cookie}\r\n"
+            f"Origin: {origin}\r\n"
+            f"X-AGC-CSRF: π\r\n"
+            f"Content-Type: application/json\r\n"
+            f"Content-Length: {len(body_bytes)}\r\n"
+            f"Connection: close\r\n\r\n"
+        ).encode("utf-8") + body_bytes
+        st_nac, pay_nac = _send_raw_http(raw_nonascii_csrf)
+        self.assertEqual(st_nac, 403)
+        self.assertEqual(pay_nac["reason"], "CSRF_TOKEN_INVALID")
 
     def test_08_discover_inspect_to_install_http_consistency(self) -> None:
         # Git Commit A inspected -> repo advances to B -> install pinned to A succeeds with A's hash
@@ -1262,6 +1344,31 @@ class StudioAcceptanceTests(unittest.TestCase):
         self.assertFalse(ag_unwired["current_env_verification"]["verified"])
         gem_entry.write_text("# GEMINI modified\nagc-integration\n", encoding="utf-8")
         manifest_data["agent_verification_records"]["antigravity"]["verified_entry_sha256"] = sha256_file(gem_entry)
+        manifest_path.write_text(json.dumps(manifest_data) + "\n", encoding="utf-8")
+
+        # 3g. R7 Major 9: omitting verified_entry_path, omitting verified_release, or broken current symlink fails closed
+        for omitted_key in ("verified_entry_path", "verified_release"):
+            rec_partial = dict(manifest_data["agent_verification_records"]["antigravity"])
+            rec_partial.pop(omitted_key)
+            m_partial = dict(manifest_data, agent_verification_records={"antigravity": rec_partial})
+            manifest_path.write_text(json.dumps(m_partial) + "\n", encoding="utf-8")
+            d_part = collect_agent_diagnostics(lib_dir, roots, manifest_path, home, which_ok, ver_v1, env={})
+            ag_part = {a["id"]: a for a in d_part["agents"]}["antigravity"]
+            self.assertEqual(ag_part["status"], "deployed", omitted_key)
+            self.assertFalse(ag_part["current_env_verification"]["verified"], omitted_key)
+        manifest_path.write_text(json.dumps(manifest_data) + "\n", encoding="utf-8")
+
+        (agc_dir / "current").unlink()
+        m_with_fallback = dict(
+            manifest_data,
+            stable_release_symlink={"link": str(agc_dir / "current"), "target": str(rel_v1)},
+        )
+        manifest_path.write_text(json.dumps(m_with_fallback) + "\n", encoding="utf-8")
+        d_nocurrent = collect_agent_diagnostics(lib_dir, roots, manifest_path, home, which_ok, ver_v1, env={})
+        ag_nocurrent = {a["id"]: a for a in d_nocurrent["agents"]}["antigravity"]
+        self.assertEqual(ag_nocurrent["status"], "deployed")
+        self.assertFalse(ag_nocurrent["current_env_verification"]["verified"])
+        (agc_dir / "current").symlink_to(rel_v1)
         manifest_path.write_text(json.dumps(manifest_data) + "\n", encoding="utf-8")
 
         # 4. PI_CODING_AGENT_DIR handling for OMP (missing path + unexpandable ~user)
@@ -1857,6 +1964,182 @@ class StudioAcceptanceTests(unittest.TestCase):
         self.assertIsNone(ov["installed_version"])
         self.assertTrue(ov["release_consistency"]["consistent"])
 
+        # R7 Major 5: 128 KiB tracked modified doc does at most MAX_READ_BYTES + 1 worktree read bytes in read_whitelisted_gov_file
+        big_git_repo = self.tmp / "big_git_read_repo"
+        (big_git_repo / "sub").mkdir(parents=True)
+        subprocess.run(["git", "-C", str(big_git_repo), "init"], capture_output=True, text=True, check=True)
+        subprocess.run(["git", "-C", str(big_git_repo), "config", "user.email", "t@example.com"], capture_output=True, check=True)
+        subprocess.run(["git", "-C", str(big_git_repo), "config", "user.name", "Test"], capture_output=True, check=True)
+        big_home = self.tmp / "big_read_home"
+        big_doc = big_home / ".gemini" / "config" / "GEMINI.md"
+        big_doc.parent.mkdir(parents=True)
+        tracked_128 = big_git_repo / "GEMINI_BIG.md"
+        tracked_128.write_bytes(b"A" * 1024 + b"\n")
+        subprocess.run(["git", "-C", str(big_git_repo), "add", "GEMINI_BIG.md"], capture_output=True, check=True)
+        subprocess.run(["git", "-C", str(big_git_repo), "commit", "-m", "base"], capture_output=True, check=True)
+        tracked_128.write_bytes(b"B" * (128 * 1024) + b"\n")
+        big_doc.symlink_to(tracked_128)
+        bytes_on_target: list[int] = [0]
+        orig_path_open = Path.open
+        resolved_128 = tracked_128.resolve()
+
+        class _CountingReader:
+            def __init__(self, inner: Any) -> None:
+                self._inner = inner
+
+            def __enter__(self) -> _CountingReader:
+                self._inner.__enter__()
+                return self
+
+            def __exit__(self, *args: Any) -> Any:
+                return self._inner.__exit__(*args)
+
+            def read(self, n: int = -1) -> Any:
+                out = self._inner.read(n)
+                bytes_on_target[0] += len(out)
+                return out
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(self._inner, name)
+
+        def _counting_open(p_self: Path, *args: Any, **kwargs: Any) -> Any:
+            fh = orig_path_open(p_self, *args, **kwargs)
+            try:
+                if p_self.resolve() == resolved_128:
+                    return _CountingReader(fh)
+            except OSError:
+                pass
+            return fh
+
+        with mock.patch.object(Path, "open", _counting_open):
+            mid_doc_res = studio_diag.read_whitelisted_gov_file(
+                "gemini_md", self.lib, {"library": self.lib, "ext": self.ext}, home_dir=big_home
+            )
+        self.assertFalse(mid_doc_res["truncated"])
+        self.assertTrue((mid_doc_res.get("git") or {}).get("dirty"))
+        self.assertIsNotNone(mid_doc_res.get("git_diff"))
+        self.assertLessEqual(bytes_on_target[0], MAX_READ_BYTES + 1)
+
+        bytes_on_target[0] = 0
+        tracked_128.write_bytes(b"C" * (MAX_READ_BYTES + 16384) + b"\n")
+        with mock.patch.object(Path, "open", _counting_open):
+            big_doc_res = studio_diag.read_whitelisted_gov_file(
+                "gemini_md", self.lib, {"library": self.lib, "ext": self.ext}, home_dir=big_home
+            )
+        self.assertTrue(big_doc_res["truncated"])
+        self.assertIsNone(big_doc_res["git_diff"])
+        self.assertEqual(big_doc_res["git_diff_omitted_reason"], "DOCUMENT_EXCEEDS_PREVIEW_BUDGET")
+        self.assertLessEqual(bytes_on_target[0], MAX_READ_BYTES + 1)
+
+        # R7 Minor 1: Untracked .gitignore'd file in clean repo -> dirty=False; failed check-ignore -> dirty=None
+        ign_repo = self.tmp / "ign_repo"
+        ign_repo.mkdir()
+        subprocess.run(["git", "-C", str(ign_repo), "init"], capture_output=True, check=True)
+        subprocess.run(["git", "-C", str(ign_repo), "config", "user.email", "t@example.com"], capture_output=True, check=True)
+        subprocess.run(["git", "-C", str(ign_repo), "config", "user.name", "Test"], capture_output=True, check=True)
+        (ign_repo / ".gitignore").write_text("ignored.md\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(ign_repo), "add", ".gitignore"], capture_output=True, check=True)
+        subprocess.run(["git", "-C", str(ign_repo), "commit", "-m", "init"], capture_output=True, check=True)
+        ign_file = ign_repo / "ignored.md"
+        ign_file.write_text("# ignored locally\n", encoding="utf-8")
+        ign_meta = studio_diag._read_git_meta(ign_file)
+        self.assertIsNotNone(ign_meta)
+        assert ign_meta is not None
+        self.assertFalse(ign_meta["dirty"])
+        orig_sub_run = subprocess.run
+
+        def _fail_check_ignore(cmd: list[str], *args: Any, **kwargs: Any) -> Any:
+            if "check-ignore" in cmd:
+                return subprocess.CompletedProcess(cmd, 2, b"", b"fatal")
+            return orig_sub_run(cmd, *args, **kwargs)
+
+        with mock.patch("agc_studio.diagnostics.subprocess.run", side_effect=_fail_check_ignore):
+            ign_fail = studio_diag._read_git_meta(ign_file)
+        self.assertIsNotNone(ign_fail)
+        assert ign_fail is not None
+        self.assertIsNone(ign_fail["dirty"])
+        self.assertEqual(ign_fail.get("status_omitted_reason"), "GIT_DIFF_SIZE_PROBE_FAILED")
+
+        # R7 Major 6: Real --filter=blob:none --sparse partial clone does NOT lazy-fetch missing promisor blob
+        prom_remote = self.tmp / "prom_remote"
+        prom_seed = self.tmp / "prom_seed"
+        prom_clone = self.tmp / "prom_clone"
+        subprocess.run(["git", "init", "--bare", str(prom_remote)], capture_output=True, check=True)
+        subprocess.run(["git", "-C", str(prom_remote), "config", "uploadpack.allowFilter", "true"], capture_output=True, check=True)
+        subprocess.run(["git", "-C", str(prom_remote), "config", "uploadpack.allowAnySHA1InWant", "true"], capture_output=True, check=True)
+        subprocess.run(["git", "clone", str(prom_remote), str(prom_seed)], capture_output=True, check=True)
+        subprocess.run(["git", "-C", str(prom_seed), "config", "user.email", "t@example.com"], capture_output=True, check=True)
+        subprocess.run(["git", "-C", str(prom_seed), "config", "user.name", "Test"], capture_output=True, check=True)
+        (prom_seed / "README.md").write_text("# Seed\n", encoding="utf-8")
+        (prom_seed / "sub").mkdir()
+        (prom_seed / "sub" / "GEMINI.md").write_text("# Unfetched Remote Doc\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(prom_seed), "add", "README.md", "sub/GEMINI.md"], capture_output=True, check=True)
+        subprocess.run(["git", "-C", str(prom_seed), "commit", "-m", "both"], capture_output=True, check=True)
+        subprocess.run(["git", "-C", str(prom_seed), "push", "origin", "HEAD"], capture_output=True, check=True)
+        subprocess.run(
+            ["git", "clone", "--filter=blob:none", "--sparse", f"file://{prom_remote}", str(prom_clone)],
+            capture_output=True, check=True,
+        )
+        # Write a worktree sub/GEMINI.md without fetching the HEAD promisor blob from prom_remote
+        prom_doc = prom_clone / "sub" / "GEMINI.md"
+        prom_doc.parent.mkdir(parents=True, exist_ok=True)
+        prom_doc.write_text("# Local replacement\n", encoding="utf-8")
+        obj_files_before = sorted(str(p.relative_to(prom_clone / ".git" / "objects")) for p in (prom_clone / ".git" / "objects").rglob("*") if p.is_file())
+        prom_home = self.tmp / "prom_home"
+        (prom_home / ".gemini" / "config").mkdir(parents=True)
+        (prom_home / ".gemini" / "config" / "GEMINI.md").symlink_to(prom_doc)
+        prom_res = studio_diag.read_whitelisted_gov_file(
+            "gemini_md", self.lib, {"library": self.lib, "ext": self.ext}, home_dir=prom_home
+        )
+        obj_files_after = sorted(str(p.relative_to(prom_clone / ".git" / "objects")) for p in (prom_clone / ".git" / "objects").rglob("*") if p.is_file())
+        self.assertEqual(obj_files_before, obj_files_after, "Partial clone fetched promisor objects during read-only inspection!")
+        self.assertIsNotNone(prom_res.get("git_diff_omitted_reason"))
+
+        # R7 Major 8: Active current symlink target package version mismatch vs matching target version in /api/overview
+        ov_agc = self.tmp / "ov_ver_agc"
+        shutil.copytree(REPO_ROOT / "examples" / "library", ov_agc / "library")
+        rel_good = ov_agc / "releases" / "v0.3.1-good"
+        (rel_good / "agc_core").mkdir(parents=True)
+        (rel_good / "agc_core" / "version.py").write_text(f'__version__ = "{__version__}"\n', encoding="utf-8")
+        rel_stale = ov_agc / "releases" / "v0.3.0-stale"
+        (rel_stale / "agc_core").mkdir(parents=True)
+        (rel_stale / "agc_core" / "version.py").write_text('__version__ = "0.3.0"\n', encoding="utf-8")
+        ov_manifest = ov_agc / "INSTALL_MANIFEST.json"
+        ov_cur = ov_agc / "current"
+        for target_rel, expect_ok in ((rel_good, True), (rel_stale, False)):
+            if ov_cur.is_symlink() or ov_cur.exists():
+                ov_cur.unlink()
+            ov_cur.symlink_to(target_rel)
+            ov_manifest.write_text(
+                json.dumps(
+                    {
+                        "installed_version": __version__,
+                        "stable_release_symlink": {"link": str(ov_cur), "target": str(target_rel)},
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            srv_ov = create_studio_server(
+                StudioConfig(library_dir=ov_agc / "library", source_specs=[], manifest_path=ov_manifest, home_dir=self.home)
+            )
+            t_ov = threading.Thread(target=srv_ov.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            t_ov.start()
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", srv_ov.bound_port, timeout=10.0)
+                try:
+                    conn.request("GET", "/api/overview", headers={"X-AGC-Token": srv_ov.session_token})
+                    pay_v = json.loads(conn.getresponse().read().decode("utf-8"))
+                finally:
+                    conn.close()
+                self.assertEqual(pay_v["release_consistency"]["consistent"], expect_ok, pay_v)
+                if not expect_ok:
+                    self.assertIn("Running package version", " ".join(pay_v["release_consistency"]["mismatches"]))
+            finally:
+                srv_ov.shutdown()
+                t_ov.join(timeout=2.0)
+                srv_ov.server_close()
+
     def test_11_discover_ui_stale_inspect_and_mismatch_recovery_js(self) -> None:
         node_found = shutil.which("node") or ("/opt/homebrew/bin/node" if Path("/opt/homebrew/bin/node").is_file() else None)
         self.assertIsNotNone(node_found, "Expected Node binary on PATH or /opt/homebrew/bin/node")
@@ -1957,6 +2240,8 @@ let deferredInspectResolve = null;
 let deferredInstallResolve = null;
 let installPayloads = [];
 let installMode = "mismatch";
+let failSkillsGet = false;
+let overviewRelease = "/tmp/releases/v0.3.1-test";
 
 const fetchMock = async (url, opts) => {
   const body = opts && opts.body ? JSON.parse(opts.body) : null;
@@ -1966,7 +2251,7 @@ const fetchMock = async (url, opts) => {
       json: async () => ({
         status: "OK",
         package_version: null,
-        active_release: "/tmp/releases/v0.3.1-test",
+        active_release: overviewRelease,
         library_path: "/tmp/lib",
         source_roots: { library: "/tmp/lib" },
         installed_version: "0.3.1",
@@ -1979,6 +2264,9 @@ const fetchMock = async (url, opts) => {
     };
   }
   if (url.startsWith("/api/skills?")) {
+    if (failSkillsGet) {
+      return { ok: false, status: 500, json: async () => ({ status: "BLOCKED", reason: "SKILLS_FAIL", detail: "Simulated skills catalog error" }) };
+    }
     return { ok: true, json: async () => ({ status: "OK", skills: [] }) };
   }
   if (url === "/api/skills/search") {
@@ -2126,6 +2414,13 @@ vm.runInContext(fs.readFileSync(process.env.APP_JS_PATH, "utf8"), ctx);
   deferredInstallResolve[0]({ ok: false, json: async () => ({ status: "BLOCKED", reason: "INSPECTED_PACKAGE_MISMATCH", detail: "Late stale mismatch" }) });
   await lateInstallPromise;
   assert(discRoot.textContent.includes("Pre-Install Inspection: demo-sk"), "Late install error clobbered newer inspect card");
+
+  // Case (e): R7 Minor 3 — refreshAll renders /api/overview independently even when /api/skills rejects
+  failSkillsGet = true;
+  overviewRelease = "/tmp/releases/v0.3.1-partial-ok";
+  await navButtons[0].dispatch("click");
+  await new Promise((r) => setTimeout(r, 15));
+  assert(byId["view-overview"].textContent.includes("/tmp/releases/v0.3.1-partial-ok"), "Overview did not render when /api/skills rejected");
   console.log("APP_JS_OK");
 })();
 """
