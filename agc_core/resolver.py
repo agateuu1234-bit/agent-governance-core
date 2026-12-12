@@ -407,7 +407,7 @@ def _load_catalog_workflows(
         kind = wf.get("kind")
         if kind is None and catalog_schema == "agc-catalog/v2":
             kind = "workflow"
-        if kind not in allowed_kinds:
+        if not isinstance(kind, str) or kind not in allowed_kinds:
             raise AgcBlockedError("MISSING_OR_INVALID_CATALOG", detail="Invalid workflow catalog entry.")
         src = str(wf.get("source_root", "library"))
         target = _load_asset_ref(roots, src, str(wf["rel_path"]))
@@ -443,7 +443,10 @@ def _load_catalog_skills(
         src = str(sk.get("source_root", "library"))
         target = _load_asset_ref(roots, src, str(sk["rel_path"]))
         meta = _parse_frontmatter(target)
-        if sk.get("kind") in wf_kinds or meta.get("kind") in wf_kinds:
+        sk_kind = sk.get("kind")
+        if sk_kind is not None and not isinstance(sk_kind, str):
+            raise AgcBlockedError("MISSING_OR_INVALID_CATALOG", detail="Invalid skill catalog entry.")
+        if (isinstance(sk_kind, str) and sk_kind in wf_kinds) or meta.get("kind") in wf_kinds:
             raise AgcBlockedError("UNAPPROVED_WORKFLOW_IN_SKILLS", name=str(sk["name"]))
         _register_unique(
             skills,
@@ -507,7 +510,10 @@ def _validate_policy_docs(raw_docs: Any, roots: dict[str, Path]) -> list[dict[st
         if doc_id_clean in seen_ids:
             raise AgcBlockedError("INVALID_PROFILE", detail=f"Duplicate policy_docs id: {doc_id_clean}")
         seen_ids.add(doc_id_clean)
-        src = str(doc.get("source_root", "library"))
+        src_raw = doc.get("source_root", "library")
+        if not isinstance(src_raw, str) or not src_raw.strip():
+            raise AgcBlockedError("INVALID_PROFILE", detail=f"policy_docs[{doc_id_clean}].source_root must be a non-empty string.")
+        src = src_raw.strip()
         if src not in roots:
             raise AgcBlockedError("UNKNOWN_SOURCE_ROOT", source_root=src)
         required = doc.get("required", True)
@@ -524,7 +530,7 @@ def _validate_policy_docs(raw_docs: Any, roots: dict[str, Path]) -> list[dict[st
             "rel_path": rel_path.strip(),
             "required": required,
             "exists": exists,
-            "path": str(target),
+            "path": str(target) if exists else None,
             "sha256": _sha256(target) if exists else None,
         })
     return docs
@@ -601,10 +607,13 @@ def _parse_profile(
     pid = raw.get("profile_id")
     if not isinstance(pid, str) or not pid.strip():
         raise AgcBlockedError("INVALID_PROFILE", detail="Field 'profile_id' must be a non-empty string.")
-    if raw.get("fail_closed") is False:
+    fail_closed = raw.get("fail_closed")
+    if fail_closed is not None and not isinstance(fail_closed, bool):
+        raise AgcBlockedError("INVALID_PROFILE", detail="Field 'fail_closed' must be a boolean when provided.")
+    if fail_closed is False:
         raise AgcBlockedError("INVALID_PROFILE", detail="Disabling fail-closed governance enforcement is not supported.")
     mode = raw.get("mode")
-    if mode not in {"workflow", "skills_only"}:
+    if not isinstance(mode, str) or mode not in {"workflow", "skills_only"}:
         raise AgcBlockedError("INVALID_PROFILE", detail="Field 'mode' must be 'workflow' or 'skills_only'.")
 
     classification: dict[str, Any] | None = None
@@ -1007,6 +1016,7 @@ def _policy_doc_refs(bundle: dict[str, Any]) -> list[dict[str, Any]]:
             "rel_path": d["rel_path"],
             "required": d["required"],
             "exists": d["exists"],
+            "path": d["path"],
             "sha256": d["sha256"],
         }
         for d in bundle.get("policy_docs", [])
@@ -1204,6 +1214,51 @@ def _parse_saved_state(state_path: Path) -> tuple[dict[str, Any], dict[str, Any]
         raise AgcBlockedError("CORRUPT_STATE_FILE", detail=str(exc)) from exc
 
 
+def _verify_saved_policy_docs(roots: dict[str, Path], raw_docs: Any) -> tuple[list[dict[str, Any]], int]:
+    """Revalidate saved policy_docs entries against trusted source roots without trusting saved paths."""
+    if raw_docs is None:
+        return [], 0
+    if not isinstance(raw_docs, list):
+        raise AgcBlockedError("CORRUPT_STATE_FILE", detail="Field 'policy_docs' in state must be a list.")
+    seen_ids: set[str] = set()
+    cleaned: list[dict[str, Any]] = []
+    rebound_total = 0
+    for doc in raw_docs:
+        if not isinstance(doc, dict) or not all(
+            isinstance(doc.get(k), str) and doc[k].strip() for k in ("id", "source_root", "rel_path")
+        ):
+            raise AgcBlockedError("CORRUPT_STATE_FILE", detail="Malformed policy_docs entry in state.")
+        doc_id = doc["id"].strip()
+        if doc_id in seen_ids:
+            raise AgcBlockedError("CORRUPT_STATE_FILE", detail=f"Duplicate policy_docs id in state: {doc_id}")
+        seen_ids.add(doc_id)
+        src = doc["source_root"].strip()
+        if src not in roots:
+            raise AgcBlockedError("UNKNOWN_SOURCE_ROOT", source_root=src)
+        rel_path = doc["rel_path"].strip()
+        target = _resolve_safe_path(roots[src], rel_path)
+        exists = target.is_file()
+        canonical_path = str(target) if exists else None
+        saved_path = doc.get("path")
+        if saved_path is not None and saved_path != canonical_path:
+            rebound_total += 1
+        raw_label = doc.get("label")
+        label = raw_label.strip() if isinstance(raw_label, str) and raw_label.strip() else doc_id
+        required = doc.get("required") if isinstance(doc.get("required"), bool) else True
+        sha = doc.get("sha256") if isinstance(doc.get("sha256"), str) else None
+        cleaned.append({
+            "id": doc_id,
+            "label": label,
+            "source_root": src,
+            "rel_path": rel_path,
+            "required": required,
+            "exists": exists,
+            "path": canonical_path,
+            "sha256": sha,
+        })
+    return cleaned, rebound_total
+
+
 def _build_clean_state(
     raw: dict[str, Any],
     task_raw: dict[str, Any],
@@ -1213,6 +1268,8 @@ def _build_clean_state(
     req_refs, rb2, dr2 = _verify_ref_list(roots, raw["required_skills"])
     sel_refs, rb3, dr3 = _verify_ref_list(roots, raw.get("selected_skills", []))
     gov_mode = str(raw.get("governance_mode") or "legacy_v1")
+    has_profile_meta = gov_mode != "legacy_v1" or "catalog_schema" in raw or "profile_id" in raw
+    doc_refs, rb4 = _verify_saved_policy_docs(roots, raw.get("policy_docs")) if has_profile_meta else ([], 0)
     clean_state: dict[str, Any] = {
         "schema": STATE_SCHEMA,
         "task_id": task_raw["task_id"],
@@ -1228,9 +1285,9 @@ def _build_clean_state(
                 "profile_sha256": raw.get("profile_sha256"),
                 "classification_field": raw.get("classification_field"),
                 "classification_value": raw.get("classification_value"),
-                "policy_docs": raw.get("policy_docs") if isinstance(raw.get("policy_docs"), list) else [],
+                "policy_docs": doc_refs,
             }
-            if gov_mode != "legacy_v1" or "catalog_schema" in raw or "profile_id" in raw
+            if has_profile_meta
             else {}
         ),
         "workflows": wf_refs,
@@ -1239,7 +1296,7 @@ def _build_clean_state(
         **({"saved_utc": str(raw["saved_utc"])} if isinstance(raw.get("saved_utc"), str) else {}),
         "note": ADVISORY_NOTE,
     }
-    return clean_state, rb1 + rb2 + rb3, dr1 + dr2 + dr3
+    return clean_state, rb1 + rb2 + rb3 + rb4, dr1 + dr2 + dr3
 
 
 def _compare_profile_and_docs(

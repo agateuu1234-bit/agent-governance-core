@@ -629,6 +629,107 @@ class GovernanceNeutralTests(unittest.TestCase):
         )
         self.assertEqual(argv_eq, ["--library", str(self.lib), f"--profile={p1}", "resolve", "--task-json", "{}"])
 
+    def test_policy_docs_canonical_path_optional_missing_and_snapshot_rebind(self) -> None:
+        _write_skill(self.lib, "skills/helper", "helper")
+        req_doc = self.lib / "POLICY.md"
+        req_doc.write_text("# Mandatory Policy\n", encoding="utf-8")
+
+        (self.lib / "catalog.json").write_text(json.dumps({
+            "schema": "agc-catalog/v2",
+            "workflows": [],
+            "skill_roots": [{"source_root": "library", "subdir": "skills"}],
+        }, indent=2), encoding="utf-8")
+        (self.lib / "profile.json").write_text(json.dumps({
+            "schema": "agc-profile/v1",
+            "profile_id": "docs-contract",
+            "mode": "skills_only",
+            "policy_docs": [
+                {"id": "req", "label": "Required Policy", "source_root": "library", "rel_path": "POLICY.md", "required": True},
+                {"id": "opt", "label": "Optional Policy", "source_root": "library", "rel_path": "OPTIONAL.md", "required": False},
+            ],
+        }, indent=2), encoding="utf-8")
+
+        st = self.work / "docs_state.json"
+        c_res, o_res, _ = _run_cli([
+            "--library", str(self.lib), "resolve",
+            "--task-json", json.dumps({"task_id": "docs-check"}),
+            "--save", str(st),
+        ])
+        self.assertEqual(c_res, 0)
+        docs_by_id = {d["id"]: d for d in o_res["policy_docs"]}
+        self.assertEqual(docs_by_id["req"]["path"], str(req_doc.resolve()))
+        self.assertTrue(docs_by_id["req"]["exists"])
+        self.assertIsNotNone(docs_by_id["req"]["sha256"])
+        self.assertFalse(docs_by_id["opt"]["exists"])
+        self.assertIsNone(docs_by_id["opt"]["path"])
+        self.assertIsNone(docs_by_id["opt"]["sha256"])
+
+        # Tamper saved snapshot policy_docs path -> load_state must rebind to canonical path cleanly
+        snap = json.loads(st.read_text(encoding="utf-8"))
+        snap["policy_docs"][0]["path"] = "/etc/passwd"
+        st.write_text(json.dumps(snap, indent=2), encoding="utf-8")
+
+        c_load, o_load, _ = _run_cli(["--library", str(self.lib), "load", "--state", str(st)])
+        self.assertEqual(c_load, 0)
+        self.assertEqual(o_load["status"], "LOADED")
+        self.assertGreaterEqual(o_load["untrusted_paths_rebound"], 1)
+        loaded_top = {d["id"]: d for d in o_load["policy_docs"]}
+        loaded_state = {d["id"]: d for d in o_load["state"]["policy_docs"]}
+        self.assertEqual(loaded_top["req"]["path"], str(req_doc.resolve()))
+        self.assertEqual(loaded_state["req"]["path"], str(req_doc.resolve()))
+        self.assertIsNone(loaded_state["opt"]["path"])
+
+        # Tamper saved snapshot policy_docs rel_path -> fail closed with PATH_TRAVERSAL_BLOCKED
+        snap["policy_docs"][0]["rel_path"] = "../../etc/passwd"
+        st.write_text(json.dumps(snap, indent=2), encoding="utf-8")
+        c_trav, o_trav, _ = _run_cli(["--library", str(self.lib), "load", "--state", str(st)])
+        self.assertEqual(c_trav, 1)
+        self.assertEqual(o_trav["reason"], "PATH_TRAVERSAL_BLOCKED")
+
+    def test_unhashable_profile_mode_and_catalog_kind_fail_closed(self) -> None:
+        (self.lib / "catalog.json").write_text(json.dumps({
+            "schema": "agc-catalog/v2",
+            "workflows": [],
+            "skill_roots": [],
+        }, indent=2), encoding="utf-8")
+
+        for bad_mode in (["workflow"], {"bad": 1}, 123):
+            (self.lib / "profile.json").write_text(json.dumps({
+                "schema": "agc-profile/v1",
+                "profile_id": "bad-mode",
+                "mode": bad_mode,
+            }), encoding="utf-8")
+            c_cli, o_cli, _ = _run_cli([
+                "--library", str(self.lib), "resolve",
+                "--task-json", json.dumps({"task_id": "x"}),
+            ])
+            self.assertEqual(c_cli, 1)
+            self.assertEqual(o_cli["status"], "BLOCKED")
+            self.assertEqual(o_cli["reason"], "INVALID_PROFILE")
+
+        sess = StudioSession(self._studio_cfg())
+        try:
+            st_wf, wf = sess.api("GET", "/api/workflows")
+            self.assertEqual(st_wf, 422)
+            self.assertEqual(wf["reason"], "INVALID_PROFILE")
+
+            st_ov, ov = sess.api("GET", "/api/overview")
+            self.assertEqual(st_ov, 200)
+            self.assertEqual(ov["governance_status"], "BLOCKED")
+            self.assertEqual(ov["governance_error"]["reason"], "INVALID_PROFILE")
+        finally:
+            sess.close()
+
+        # Unhashable catalog workflow kind must raise MISSING_OR_INVALID_CATALOG instead of TypeError
+        _write_skill(self.lib, "workflows/wf-1", "wf-1", kind="workflow")
+        (self.lib / "catalog.json").write_text(json.dumps({
+            "schema": "agc-catalog/v2",
+            "workflows": [{"name": "wf-1", "kind": ["workflow"], "rel_path": "workflows/wf-1/SKILL.md"}],
+        }), encoding="utf-8")
+        with self.assertRaises(resolver.AgcBlockedError) as ctx:
+            resolver.load_catalog(self.lib, {"library": self.lib})
+        self.assertEqual(ctx.exception.reason, "MISSING_OR_INVALID_CATALOG")
+
 
 if __name__ == "__main__":
     unittest.main()
