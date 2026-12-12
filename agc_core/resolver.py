@@ -117,8 +117,9 @@ def _collect_package_files(
                 continue
             raw_data = _read_bytes_safe(resolved)
             data = raw_data.replace(b"\r\n", b"\n") if (normalize_crlf and b"\x00" not in raw_data) else raw_data
-            exec_bit = b"1" if (os.stat(resolved).st_mode & 0o111) else b"0"
-            entries.append((child.relative_to(base).as_posix(), data, exec_bit))
+            mode_val = os.stat(resolved).st_mode & 0o777
+            mode_bytes = (f"{mode_val:04o}" if not normalize_crlf else ("1" if (mode_val & 0o111) else "0")).encode("ascii")
+            entries.append((child.relative_to(base).as_posix(), data, mode_bytes))
 
 
 def compute_package_hash(skill_dir: Path, limit_root: Path | None = None) -> tuple[str, int]:
@@ -147,7 +148,7 @@ def compute_package_hash(skill_dir: Path, limit_root: Path | None = None) -> tup
 
 
 def compute_payload_digest(skill_dir: Path, limit_root: Path | None = None) -> str:
-    """Compute strict raw-bytes + executable-mode digest over promoted package files."""
+    """Compute strict raw-bytes + full 0o777 permission-mode digest over promoted package files."""
     try:
         base = skill_dir.resolve()
         limit = (limit_root or base).resolve()
@@ -162,10 +163,10 @@ def compute_payload_digest(skill_dir: Path, limit_root: Path | None = None) -> s
     entries.sort(key=lambda item: item[0].encode("utf-8"))
 
     digest = hashlib.sha256()
-    for rel_posix, data, exec_bit in entries:
+    for rel_posix, data, mode_bytes in entries:
         digest.update(rel_posix.encode("utf-8"))
         digest.update(b"\x00")
-        digest.update(exec_bit)
+        digest.update(mode_bytes)
         digest.update(b"\x00")
         digest.update(str(len(data)).encode("ascii"))
         digest.update(b"\x00")
@@ -238,8 +239,7 @@ def _handle_fm_kv(meta: dict[str, Any], line: str, name: str) -> tuple[str | Non
     return None, None, None
 
 
-def _parse_frontmatter(path: Path) -> dict[str, Any]:
-    lines = _read_text_safe(path).splitlines()
+def _parse_frontmatter_lines(lines: list[str], rel_name: str) -> dict[str, Any]:
     if not lines or lines[0].strip() != "---":
         return {}
     meta: dict[str, Any] = {}
@@ -271,12 +271,26 @@ def _parse_frontmatter(path: Path) -> dict[str, Any]:
             if map_key and ":" in stripped and not stripped.startswith("- "):
                 sk, sv = (s.strip() for s in stripped.split(":", 1))
                 if sv in {">", "|", ">-", "|-"} or not sk:
-                    raise AgcBlockedError("UNSUPPORTED_FRONTMATTER", rel_path=path.name, detail=f"Unsupported nested metadata syntax: {stripped}")
+                    raise AgcBlockedError("UNSUPPORTED_FRONTMATTER", rel_path=rel_name, detail=f"Unsupported nested metadata syntax: {stripped}")
                 meta[map_key][sk] = _strip_quotes(sv)
                 continue
-            raise AgcBlockedError("UNSUPPORTED_FRONTMATTER", rel_path=path.name, detail=f"Unsupported indentation: {line.strip()}")
-        list_key, block_key, map_key = _handle_fm_kv(meta, line, path.name)
-    raise AgcBlockedError("INVALID_FRONTMATTER", rel_path=path.name, detail="Unclosed YAML frontmatter fence.")
+            raise AgcBlockedError("UNSUPPORTED_FRONTMATTER", rel_path=rel_name, detail=f"Unsupported indentation: {line.strip()}")
+        list_key, block_key, map_key = _handle_fm_kv(meta, line, rel_name)
+    raise AgcBlockedError("INVALID_FRONTMATTER", rel_path=rel_name, detail="Unclosed YAML frontmatter fence.")
+
+
+def _parse_frontmatter(path: Path) -> dict[str, Any]:
+    return _parse_frontmatter_lines(_read_text_safe(path).splitlines(), path.name)
+
+
+def parse_frontmatter_bounded(path: Path, max_bytes: int = 64 * 1024) -> dict[str, Any]:
+    """Parse YAML frontmatter reading at most ``max_bytes`` from disk."""
+    try:
+        with path.open("rb") as fh:
+            raw = fh.read(max_bytes)
+    except OSError as exc:
+        raise AgcBlockedError("IO_ERROR", detail=str(exc)) from exc
+    return _parse_frontmatter_lines(raw.decode("utf-8", errors="replace").splitlines(), path.name)
 
 
 parse_frontmatter = _parse_frontmatter
@@ -489,6 +503,94 @@ def load_catalog(lib_dir: Path, roots: dict[str, Path]) -> tuple[dict[str, dict[
     except (json.JSONDecodeError, ValueError) as exc:
         raise AgcBlockedError("MISSING_OR_INVALID_CATALOG", detail=str(exc)) from exc
     return _load_catalog_workflows(cat["workflows"], roots), _load_catalog_skills(cat, roots, lock_skills)
+
+
+def _read_catalog_json(lib_dir: Path) -> dict[str, Any]:
+    cat_path = _resolve_safe_path(lib_dir, "catalog.json")
+    if not cat_path.is_file():
+        raise AgcBlockedError("MISSING_OR_INVALID_CATALOG", detail="catalog.json not found.")
+    try:
+        cat = json.loads(_read_text_safe(cat_path))
+        if not isinstance(cat, dict) or not isinstance(cat.get("workflows"), list):
+            raise ValueError("catalog.json must be an object with a workflows list.")
+        return cat
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise AgcBlockedError("MISSING_OR_INVALID_CATALOG", detail=str(exc)) from exc
+
+
+def resolve_catalog_workflow_path(lib_dir: Path, roots: dict[str, Path], name: str) -> Path:
+    """Resolve one catalog workflow file honoring trust & root confinement without hashing."""
+    cat = _read_catalog_json(lib_dir)
+    seen: set[str] = set()
+    matched: Path | None = None
+    for wf in cat["workflows"]:
+        if not isinstance(wf, dict) or not wf.get("name") or not wf.get("rel_path") or wf.get("kind") not in WF_KINDS:
+            raise AgcBlockedError("MISSING_OR_INVALID_CATALOG", detail="Invalid workflow catalog entry.")
+        wf_name = str(wf["name"]).strip()
+        if wf_name in seen:
+            raise AgcBlockedError("DUPLICATE_CATALOG_ASSET", name=wf_name)
+        seen.add(wf_name)
+        src = str(wf.get("source_root", "library"))
+        target = _load_asset_ref(roots, src, str(wf["rel_path"]))
+        if wf_name == name:
+            matched = target
+    if matched is None:
+        raise AgcBlockedError("WORKFLOW_NOT_FOUND", code=1, workflow=name)
+    return matched
+
+
+def resolve_catalog_skill_dir(lib_dir: Path, roots: dict[str, Path], name: str) -> tuple[Path, Path]:
+    """Resolve one catalog skill directory honoring catalog identity, skill_roots, and root confinement without full-file reads."""
+    cat = _read_catalog_json(lib_dir)
+    seen: set[str] = set()
+    matched: tuple[Path, Path] | None = None
+
+    for sk in cat.get("skills", []) or []:
+        if not isinstance(sk, dict) or not sk.get("name") or not sk.get("rel_path"):
+            raise AgcBlockedError("MISSING_OR_INVALID_CATALOG", detail="Invalid skill catalog entry.")
+        src = str(sk.get("source_root", "library"))
+        target = _load_asset_ref(roots, src, str(sk["rel_path"]))
+        meta = parse_frontmatter_bounded(target)
+        if sk.get("kind") in WF_KINDS or meta.get("kind") in WF_KINDS:
+            raise AgcBlockedError("UNAPPROVED_WORKFLOW_IN_SKILLS", name=str(sk["name"]))
+        sk_name = str(sk["name"]).strip()
+        if sk_name in seen:
+            raise AgcBlockedError("DUPLICATE_CATALOG_ASSET", name=sk_name)
+        seen.add(sk_name)
+        if sk_name == name:
+            matched = (target.parent, target.parent if src == "library" else roots[src].resolve())
+
+    for sr in cat.get("skill_roots", []) or []:
+        if not isinstance(sr, dict) or not isinstance(sr.get("subdir"), str) or not sr["subdir"].strip():
+            raise AgcBlockedError("MISSING_OR_INVALID_CATALOG", detail="Invalid skill_roots entry.")
+        src = str(sr.get("source_root", "library"))
+        if src not in roots:
+            raise AgcBlockedError("UNKNOWN_SOURCE_ROOT", source_root=src)
+        base = _resolve_safe_path(roots[src], sr["subdir"])
+        if not base.is_dir():
+            raise AgcBlockedError("MISSING_SKILL_ROOT", source_root=src, subdir=sr["subdir"])
+        root_res = roots[src].resolve()
+        try:
+            candidates = sorted(base.glob("*/SKILL.md"))
+        except OSError as exc:
+            raise AgcBlockedError("IO_ERROR", detail=str(exc)) from exc
+        for md in candidates:
+            if md.parent.name.startswith("."):
+                continue
+            target = _resolve_safe_path(root_res, (Path(sr["subdir"]) / md.parent.name / "SKILL.md").as_posix())
+            meta = parse_frontmatter_bounded(target)
+            if meta.get("kind") in WF_KINDS:
+                continue
+            sk_name = str(meta.get("name") or md.parent.name).strip()
+            if sk_name in seen:
+                raise AgcBlockedError("DUPLICATE_CATALOG_ASSET", name=sk_name)
+            seen.add(sk_name)
+            if sk_name == name:
+                matched = (target.parent, target.parent if src == "library" else root_res)
+
+    if matched is None:
+        raise AgcBlockedError("SKILL_NOT_FOUND", code=1, skill=name)
+    return matched
 
 
 def _asset_ref(item: dict[str, Any]) -> dict[str, str]:

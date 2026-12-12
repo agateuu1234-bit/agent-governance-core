@@ -15,7 +15,10 @@ from .resolver import (
     load_catalog,
     load_lockfile,
     load_state,
+    parse_frontmatter_bounded,
     parse_source_roots,
+    resolve_catalog_skill_dir,
+    resolve_catalog_workflow_path,
     resolve_task,
 )
 from .skills_manager import (
@@ -49,7 +52,10 @@ __all__ = [
     "load_catalog",
     "load_lockfile",
     "load_state",
+    "parse_frontmatter_bounded",
     "parse_source_roots",
+    "resolve_catalog_skill_dir",
+    "resolve_catalog_workflow_path",
     "resolve_task",
     "rollback_skill",
     "search_skills",

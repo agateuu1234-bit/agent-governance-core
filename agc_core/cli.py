@@ -93,6 +93,10 @@ def _build_parser() -> argparse.ArgumentParser:
         "--expected-payload-sha256",
         help="Optional inspected 64-hex raw payload + mode SHA-256 to enforce exact install binding.",
     )
+    p_inst.add_argument(
+        "--expected-license-sha256",
+        help="Optional inspected 64-hex license evidence SHA-256 to bind resolved root/skill license.",
+    )
 
     p_adp = sk_sub.add_parser("adopt", help="Adopt an existing unmanaged_library skill into skills-lock.json.")
     p_adp.add_argument("skill", help="Existing library skill name.")
@@ -136,6 +140,7 @@ def _run_skill_cmd(args: argparse.Namespace, lib_res: Path, roots: dict[str, Pat
             args.allow_unlicensed,
             expected_package_sha256=args.expected_package_sha256,
             expected_payload_sha256=args.expected_payload_sha256,
+            expected_license_sha256=args.expected_license_sha256,
             expected_commit=args.expected_commit,
         )
     if sc == "adopt":

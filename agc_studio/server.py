@@ -17,12 +17,12 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from agc_core.resolver import (
     ADVISORY_NOTE,
-    PACKAGE_EXCLUDED_DIRS,
     AgcBlockedError,
     load_catalog,
     load_lockfile,
-    parse_frontmatter,
     parse_source_roots,
+    resolve_catalog_skill_dir,
+    resolve_catalog_workflow_path,
     resolve_safe_path,
 )
 from agc_core.skills_manager import (
@@ -45,7 +45,6 @@ from .diagnostics import (
     collect_history,
     list_safe_bundle_files,
     load_manifest_summary,
-    read_bounded_text_preview,
     read_bounded_text_preview_with_hash,
     read_safe_bundle_file,
     read_whitelisted_gov_file,
@@ -377,15 +376,19 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         return morsel.value if morsel is not None else ""
 
     def _authenticate_request(self, allow_header: bool = True) -> str | None:
+        raw_cookies = self.headers.get_all("Cookie") or []
+        if len(raw_cookies) > 1:
+            return None
+        hdrs = (self.headers.get_all("X-AGC-Token") or []) if allow_header else []
+        if len(hdrs) > 1:
+            return None
         tok = self._cookie_token()
         if tok and hmac.compare_digest(tok, self.server.session_token):
             return "cookie"
-        if allow_header:
-            hdrs = self.headers.get_all("X-AGC-Token") or []
-            if len(hdrs) == 1:
-                hdr = hdrs[0].strip()
-                if hdr and hmac.compare_digest(hdr, self.server.session_token):
-                    return "token_header"
+        if allow_header and len(hdrs) == 1:
+            hdr = hdrs[0].strip()
+            if hdr and hmac.compare_digest(hdr, self.server.session_token):
+                return "token_header"
         return None
 
     def _check_post_csrf_and_origin(self, auth_mode: str) -> bool:
@@ -480,67 +483,11 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             return
         self._send_bytes(200, content_type, target.read_bytes(), {"Content-Security-Policy": CSP_HEADER})
 
-    def _read_raw_catalog(self, lib_dir: Path) -> dict[str, Any]:
-        cat_path = resolve_safe_path(lib_dir, "catalog.json")
-        if not cat_path.is_file():
-            raise AgcBlockedError("MISSING_OR_INVALID_CATALOG", detail=f"Catalog not found: {cat_path}")
-        try:
-            raw = json.loads(cat_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            raise AgcBlockedError("MISSING_OR_INVALID_CATALOG", detail=str(exc)) from exc
-        if not isinstance(raw, dict):
-            raise AgcBlockedError("MISSING_OR_INVALID_CATALOG", detail="Catalog root must be an object.")
-        return raw
-
     def _skill_dir_for_name(self, lib_dir: Path, roots: dict[str, Path], name: str) -> tuple[Path, Path]:
-        raw_cat = self._read_raw_catalog(lib_dir)
-        for item in raw_cat.get("skills", []) if isinstance(raw_cat.get("skills"), list) else []:
-            if isinstance(item, dict) and item.get("name") == name:
-                src = str(item.get("source_root") or "library")
-                if src not in roots:
-                    raise AgcBlockedError("UNKNOWN_SOURCE_ROOT", source_root=src)
-                target_md = resolve_safe_path(roots[src], str(item.get("rel_path") or ""))
-                sk_dir = target_md.parent
-                return sk_dir, (sk_dir if src == "library" else roots[src])
-
-        lib_skills = lib_dir / "skills"
-        if lib_skills.is_dir():
-            cand = resolve_safe_path(lib_skills, name)
-            if (cand / "SKILL.md").is_file():
-                return cand, cand
-
-        for alias, root in sorted(roots.items()):
-            if alias == "library" or not root.is_dir():
-                continue
-            direct = root / name
-            if (direct / "SKILL.md").is_file():
-                target_md = resolve_safe_path(root, f"{name}/SKILL.md")
-                return target_md.parent, root
-            for md_file in sorted(root.rglob("SKILL.md")):
-                if any(part in PACKAGE_EXCLUDED_DIRS for part in md_file.parts):
-                    continue
-                if md_file.parent.name == name:
-                    rel = md_file.relative_to(root).as_posix()
-                    target_md = resolve_safe_path(root, rel)
-                    return target_md.parent, root
-                head_text, _ = read_bounded_text_preview(md_file, max_bytes=32 * 1024)
-                if f"name: {name}" in head_text or f"name: '{name}'" in head_text or f'name: "{name}"' in head_text:
-                    rel = md_file.relative_to(root).as_posix()
-                    target_md = resolve_safe_path(root, rel)
-                    fm = parse_frontmatter(target_md)
-                    if str(fm.get("name") or "").strip() == name:
-                        return target_md.parent, root
-        raise AgcBlockedError("SKILL_NOT_FOUND", code=1, skill=name)
+        return resolve_catalog_skill_dir(lib_dir, roots, name)
 
     def _workflow_target_for_name(self, lib_dir: Path, roots: dict[str, Path], name: str) -> Path:
-        raw_cat = self._read_raw_catalog(lib_dir)
-        for item in raw_cat.get("workflows", []) if isinstance(raw_cat.get("workflows"), list) else []:
-            if isinstance(item, dict) and item.get("name") == name:
-                src = str(item.get("source_root") or "library")
-                if src not in roots:
-                    raise AgcBlockedError("UNKNOWN_SOURCE_ROOT", source_root=src)
-                return resolve_safe_path(roots[src], str(item.get("rel_path") or ""))
-        raise AgcBlockedError("WORKFLOW_NOT_FOUND", code=1, workflow=name)
+        return resolve_catalog_workflow_path(lib_dir, roots, name)
 
     def _handle_get_api(self, path: str, query: dict[str, list[str]]) -> None:
         cfg = self.server.config
@@ -553,7 +500,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             ver_code, ver_payload = verify_skills(lib_dir, roots, None)
             cur_link = lib_dir.parent / "current"
             active_release = None
-            if cur_link.exists():
+            if cur_link.is_symlink() and cur_link.exists():
                 try:
                     active_release = str(cur_link.resolve())
                 except OSError:
@@ -569,6 +516,8 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                         mismatches.append("Active current symlink is broken/dangling.")
                     elif not cur_link.exists():
                         mismatches.append("Active current symlink is missing.")
+                    elif not cur_link.is_symlink():
+                        mismatches.append("Active current path is not a symlink.")
                     elif active_release:
                         try:
                             if str(Path(str(sym["target"])).resolve()) != active_release:
@@ -712,6 +661,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 bool(self._opt_bool(body, "allow_unlicensed", False)),
                 expected_package_sha256=self._opt_raw_str(body, "expected_package_sha256"),
                 expected_payload_sha256=self._opt_raw_str(body, "expected_payload_sha256"),
+                expected_license_sha256=self._opt_raw_str(body, "expected_license_sha256"),
                 expected_commit=self._opt_raw_str(body, "expected_commit"),
                 cancel_event=self.server.cancel_event,
                 commit_context=self.server.commit_guard,
@@ -721,7 +671,16 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/skills/adopt":
             skill = self._req_str(body, "skill")
-            self._send_json(200, adopt_skill(lib_dir, roots, skill, bool(self._opt_bool(body, "allow_unlicensed", False))))
+            self._send_json(
+                200,
+                adopt_skill(
+                    lib_dir,
+                    roots,
+                    skill,
+                    bool(self._opt_bool(body, "allow_unlicensed", False)),
+                    commit_context=self.server.commit_guard,
+                ),
+            )
             return
 
         if path == "/api/skills/update":
@@ -742,12 +701,31 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/skills/rollback":
             skill = self._req_str(body, "skill")
-            self._send_json(200, rollback_skill(lib_dir, roots, skill, self._opt_str(body, "rev_id")))
+            self._send_json(
+                200,
+                rollback_skill(
+                    lib_dir,
+                    roots,
+                    skill,
+                    self._opt_str(body, "rev_id"),
+                    cancel_event=self.server.cancel_event,
+                    commit_context=self.server.commit_guard,
+                ),
+            )
             return
 
         if path == "/api/skills/uninstall":
             skill = self._req_str(body, "skill")
-            self._send_json(200, uninstall_skill(lib_dir, roots, skill, bool(self._opt_bool(body, "keep_backup", False))))
+            self._send_json(
+                200,
+                uninstall_skill(
+                    lib_dir,
+                    roots,
+                    skill,
+                    bool(self._opt_bool(body, "keep_backup", False)),
+                    commit_context=self.server.commit_guard,
+                ),
+            )
             return
 
     def _handle_post_api(self, path: str) -> None:

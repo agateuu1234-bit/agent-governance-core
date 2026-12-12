@@ -10,7 +10,7 @@ Closing AGC Studio **never** interrupts `agc` CLI commands or any AI agent (`Ant
 
 ## Architecture & Direct Reuse of `agc_core`
 
-- **Runtime:** Python `>= 3.11` standard library only (`http.server.ThreadingHTTPServer`, `secrets`, `hmac`, `json`, `pathlib`, `argparse`, `webbrowser`). Zero third-party Python or Node/npm runtime dependencies (`pyproject.toml` `dependencies = []`).
+- **Runtime:** Python `>= 3.11` standard library only (`http.server.ThreadingHTTPServer`, `secrets`, `hmac`, `json`, `pathlib`, `argparse`, `webbrowser`). Zero third-party Python or Node/npm runtime dependencies (`pyproject.toml` `dependencies = []`). *(Optional developer/test-only dependency: `node` on `PATH` is used by `tests/test_studio.py` `test_11` to execute UI JavaScript DOM unit checks.)*
 - **UI Assets:** Static HTML/CSS/ES5-compatible vanilla JavaScript served from `agc_studio/static/` using DOM helpers (`textContent` + `createElement`, never `innerHTML`) and inline read-only SVG workflow dependency rendering.
 - **Direct Reuse:** `agc_studio.server` imports and invokes `agc_core.resolver` (`load_catalog`, `load_lockfile`, `parse_source_roots`, `resolve_safe_path`) and `agc_core.skills_manager` (`list_skills`, `search_skills`, `inspect_skill`, `install_skill`, `adopt_skill`, `update_skill`, `rollback_skill`, `uninstall_skill`, `verify_skills`) directly inside the same Python process.
 - **Zero Coupling Reverse Direction:** `agc_core/` contains zero imports or runtime references to `agc_studio`.
@@ -77,7 +77,7 @@ If `agc` is installed with editable or package entry points (`pyproject.toml` ex
 
 ## Architectural Security & Hardening Guarantees (`v0.3.1`)
 
-- **Inspect-to-Install Binding:** Discover inspections bind one-time `expected_commit` (without poisoning persistent `ref` for future updates), `expected_package_sha256`, and strict raw+exec-mode `expected_payload_sha256` digests (`409 INSPECTED_PACKAGE_MISMATCH` / `409 INSPECTED_COMMIT_MISMATCH` / `400 INVALID_EXPECTED_HASH` / `400 INVALID_EXPECTED_COMMIT`), invalidating stale UI inspections on input edits or mismatched installs while retaining all license, static security, and governance-kind checks.
+- **Inspect-to-Install Binding:** Discover inspections bind one-time `expected_commit` (without poisoning persistent `ref` for future updates), `expected_package_sha256`, `expected_license_sha256`, and strict raw+exec-mode (`0o777`) `expected_payload_sha256` digests (`409 INSPECTED_PACKAGE_MISMATCH` / `409 INSPECTED_COMMIT_MISMATCH` / `400 INVALID_EXPECTED_HASH` / `400 INVALID_EXPECTED_COMMIT`), invalidating stale UI inspections on input edits or mismatched installs while retaining all license, static security, and governance-kind checks.
 - **Evidence-Accurate Agent Diagnostics:** Current-environment verification fails closed (`deployed` / `no_current_evidence`) unless `INSTALL_MANIFEST.json` `agent_verification_records` matches live binary version, native entry SHA-256, Integration Skill SHA-256, entry path, active release, `installed`, and `wired`; `PI_CODING_AGENT_DIR` is checked explicitly (`unknown_or_unsupported` if unconfirmed) and historical `T5` `workflow-routing` post-recovery gap is reported transparently.
 - **HTTP Origin & Auth Precedence:** Browser cookie-authenticated `POST` requests strictly require an exact Host-matched same-origin `Origin` (`403 FORBIDDEN_ORIGIN` on missing, empty, `"null"`, or cross-origin/cross-alias `Origin`, even when `X-AGC-Token` is also supplied, plus `400`/`403` rejection of repeated `Host`/`Origin`/`Cookie` headers); non-browser `X-AGC-Token` + `X-AGC-CSRF` callers may omit `Origin` but still fail `403 FORBIDDEN_ORIGIN` if a non-matching/`"null"` `Origin` is sent.
 - **Bounded Previews & Safe Shutdown Drain:** Skill bundle files, allow-listed governance documents, and `/api/workflows/<name>/doc` read at most `MAX_READ_BYTES + 1` bytes from disk; `run_studio` cancels active `_run_git` process groups cleanly (even when the leader exits while descendants remain), waits for active lockfile commits via `commit_guard` before exiting, cleans `.agc-staging`, and reports `SHUTDOWN_DRAIN_TIMEOUT` on timeout with exit code `1`.
@@ -89,7 +89,7 @@ Because `AGC Studio` stores **zero persistent daemon state**, **zero databases**
 1. Stop the `python3 -m agc_studio` / `agc-studio` process (`Ctrl+C`, Terminal close/`SIGHUP`, or `SIGTERM`).
 2. To switch between snapshotted releases atomically (preserving `<AGC_HOME>/library/` and `skills-lock.json` read-only and removing Studio launchers cleanly when rolling back to a pre-GUI release such as `v0.2.2`), use:
    ```bash
-   python3 ~/.local/share/agc/current/examples/integrations/agc-release.py rollback --to v0.3-649cb90
+   python3 ~/.local/share/agc/releases/<v0.3.1-release>/examples/integrations/agc-release.py rollback --to v0.3-649cb90
    ```
 3. To remove optional local Studio launchers manually: `rm -f ~/.local/bin/agc-studio ~/.local/share/agc/"AGC Studio.command" && rm -rf ~/Applications/"AGC Studio.app"` — `<library>/catalog.json`, `<library>/skills-lock.json`, installed skill packages, `.agc/tasks/*.json`, and native `GEMINI.md` / `AGENTS.md` files continue working with `agc` CLI unchanged.
 

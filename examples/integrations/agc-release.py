@@ -15,6 +15,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import plistlib
 import re
 import shutil
 import sys
@@ -77,6 +78,68 @@ def _ensure_not_symlink(path: Path, reason: str = "PROTECTED_PATH_VIOLATION") ->
         raise ReleaseError(reason, f"Refusing symlinked management path: {path}")
 
 
+def _check_not_protected_target(path: Path, protected_roots: tuple[Path, ...]) -> None:
+    resolved = Path(os.path.realpath(path))
+    for protected in protected_roots:
+        if _is_within(resolved, protected):
+            raise ReleaseError(
+                "PROTECTED_PATH_VIOLATION",
+                f"Refusing path resolving inside protected directory {protected}: {path}",
+            )
+    if path.is_symlink():
+        raw_target = Path(os.readlink(path))
+        joined = (path.parent / raw_target) if not raw_target.is_absolute() else raw_target
+        resolved_target = Path(os.path.realpath(joined))
+        for protected in protected_roots:
+            if _is_within(resolved_target, protected):
+                raise ReleaseError(
+                    "PROTECTED_PATH_VIOLATION",
+                    f"Refusing symlink targeting protected directory {protected}: {path}",
+                )
+
+
+def _validate_launcher_file_path(path: Path, protected_roots: tuple[Path, ...]) -> None:
+    _ensure_not_symlink(path)
+    _check_not_protected_target(path, protected_roots)
+    if path.exists() and not path.is_file():
+        raise ReleaseError(
+            "PROTECTED_PATH_VIOLATION",
+            f"Expected regular file (or absent) at launcher path, found non-file: {path}",
+        )
+
+
+def _validate_app_bundle_paths(app_bundle: Path, protected_roots: tuple[Path, ...]) -> None:
+    """Validate AGC Studio.app bundle structure, symlinks, and exact CFBundleIdentifier."""
+    contents = app_bundle / "Contents"
+    macos = contents / "MacOS"
+    plist = contents / "Info.plist"
+    launcher = macos / "agc-studio-launcher"
+    for comp in (app_bundle, contents, macos, plist, launcher):
+        _ensure_not_symlink(comp, "UNRECOGNIZED_APP_BUNDLE")
+        _check_not_protected_target(comp, protected_roots)
+
+    if app_bundle.exists():
+        if not app_bundle.is_dir():
+            raise ReleaseError("UNRECOGNIZED_APP_BUNDLE", f"App bundle path is not a directory: {app_bundle}")
+        if contents.exists() and not contents.is_dir():
+            raise ReleaseError("UNRECOGNIZED_APP_BUNDLE", f"Bundle Contents is not a directory: {contents}")
+        if macos.exists() and not macos.is_dir():
+            raise ReleaseError("UNRECOGNIZED_APP_BUNDLE", f"Bundle MacOS is not a directory: {macos}")
+        if launcher.exists() and not launcher.is_file():
+            raise ReleaseError("UNRECOGNIZED_APP_BUNDLE", f"Bundle launcher is not a file: {launcher}")
+        if not plist.is_file():
+            raise ReleaseError("UNRECOGNIZED_APP_BUNDLE", f"Existing bundle lacks Contents/Info.plist: {app_bundle}")
+        try:
+            parsed = plistlib.loads(plist.read_bytes())
+        except Exception as exc:
+            raise ReleaseError("UNRECOGNIZED_APP_BUNDLE", f"Failed parsing {plist}: {exc}") from exc
+        if not isinstance(parsed, dict) or parsed.get("CFBundleIdentifier") != STUDIO_BUNDLE_ID:
+            raise ReleaseError(
+                "UNRECOGNIZED_APP_BUNDLE",
+                f"Existing bundle CFBundleIdentifier does not equal {STUDIO_BUNDLE_ID!r}: {app_bundle}",
+            )
+
+
 def _validate_confined_paths(
     agc_home: Path,
     release: str,
@@ -84,6 +147,7 @@ def _validate_confined_paths(
     app_dir: Path | None = None,
 ) -> tuple[Path, Path]:
     _validate_release_id(release)
+    _ensure_not_symlink(agc_home)
     releases_root = agc_home / "releases"
     manifests_root = agc_home / "manifests"
     library_root = agc_home / "library"
@@ -105,30 +169,16 @@ def _validate_confined_paths(
         raise ReleaseError("PROTECTED_PATH_VIOLATION", f"Snapshot path escaped {manifests_root}: {snap_path}")
 
     protected_roots = (library_resolved, manifests_resolved, releases_resolved)
-    launcher_candidates: list[Path] = [agc_home / "AGC Studio.command"]
+    _validate_launcher_file_path(agc_home / "AGC Studio.command", protected_roots)
     if bin_dir is not None:
-        launcher_candidates.extend([bin_dir, bin_dir / "agc", bin_dir / "agc-studio"])
+        _ensure_not_symlink(bin_dir)
+        _check_not_protected_target(bin_dir, protected_roots)
+        _validate_launcher_file_path(bin_dir / "agc", protected_roots)
+        _validate_launcher_file_path(bin_dir / "agc-studio", protected_roots)
     if app_dir is not None:
-        launcher_candidates.extend([app_dir, app_dir / "AGC Studio.app"])
-
-    for cand in launcher_candidates:
-        resolved_cand = Path(os.path.realpath(cand))
-        for protected in protected_roots:
-            if _is_within(resolved_cand, protected):
-                raise ReleaseError(
-                    "PROTECTED_PATH_VIOLATION",
-                    f"Refusing launcher/dir path inside protected directory {protected}: {cand}",
-                )
-        if cand.is_symlink():
-            raw_target = Path(os.readlink(cand))
-            joined = (cand.parent / raw_target) if not raw_target.is_absolute() else raw_target
-            resolved_target = Path(os.path.realpath(joined))
-            for protected in protected_roots:
-                if _is_within(resolved_target, protected):
-                    raise ReleaseError(
-                        "PROTECTED_PATH_VIOLATION",
-                        f"Refusing symlinked launcher targeting protected directory {protected}: {cand}",
-                    )
+        _ensure_not_symlink(app_dir)
+        _check_not_protected_target(app_dir, protected_roots)
+        _validate_app_bundle_paths(app_dir / "AGC Studio.app", protected_roots)
     return release_dir, snap_path
 
 
@@ -240,32 +290,11 @@ def _release_supports_studio(release_dir: Path) -> bool:
     return (release_dir / "agc_studio" / "__main__.py").is_file()
 
 
-def _verify_app_bundle_ownership(app_bundle: Path) -> None:
-    if app_bundle.is_symlink() or app_bundle.is_file():
-        raise ReleaseError(
-            "UNRECOGNIZED_APP_BUNDLE",
-            f"Refusing non-directory app bundle path: {app_bundle}",
-        )
-    if app_bundle.is_dir():
-        plist = app_bundle / "Contents" / "Info.plist"
-        if not plist.is_file():
-            raise ReleaseError(
-                "UNRECOGNIZED_APP_BUNDLE",
-                f"Existing directory lacks Contents/Info.plist: {app_bundle}",
-            )
-        content = plist.read_text(encoding="utf-8", errors="replace")
-        if STUDIO_BUNDLE_ID not in content:
-            raise ReleaseError(
-                "UNRECOGNIZED_APP_BUNDLE",
-                f"Existing bundle does not carry {STUDIO_BUNDLE_ID}: {app_bundle}",
-            )
-
-
-def _remove_path(path: Path) -> None:
-    if path.is_symlink() or path.is_file():
+def _unlink_regular_file(path: Path) -> None:
+    if path.is_file() and not path.is_symlink():
         path.unlink()
-    elif path.is_dir():
-        shutil.rmtree(path)
+    elif path.is_symlink() or path.exists():
+        raise ReleaseError("PROTECTED_PATH_VIOLATION", f"Refusing removal of non-regular path: {path}")
 
 
 def _snapshot_file_state(path: Path) -> tuple[str, bytes | str | None, int | None]:
@@ -281,7 +310,8 @@ def _snapshot_file_state(path: Path) -> tuple[str, bytes | str | None, int | Non
 def _restore_file_state(path: Path, state: tuple[str, bytes | str | None, int | None]) -> None:
     kind, data, mode = state
     if kind == "absent":
-        _remove_path(path)
+        if path.is_symlink() or path.is_file():
+            path.unlink()
     elif kind == "symlink" and isinstance(data, str):
         _atomic_symlink(Path(data), path)
     elif kind == "file" and isinstance(data, bytes):
@@ -294,32 +324,40 @@ def _capture_tx_state(
     app_dir: Path,
     snap_path: Path | None = None,
 ) -> dict[str, Any]:
+    tx_dir = agc_home / f".release-tx-{uuid.uuid4().hex[:8]}"
+    tx_dir.mkdir(parents=True, exist_ok=True)
     app_bundle = app_dir / "AGC Studio.app"
-    plist_file = app_bundle / "Contents" / "Info.plist"
-    launcher_file = app_bundle / "Contents" / "MacOS" / "agc-studio-launcher"
-    app_state: dict[str, Any] = {"exists": app_bundle.exists() and not app_bundle.is_symlink()}
-    if app_state["exists"]:
-        app_state["plist"] = _snapshot_file_state(plist_file)
-        app_state["launcher"] = _snapshot_file_state(launcher_file)
+    backup_bundle = tx_dir / "AGC Studio.app"
+    had_bundle = app_bundle.is_dir() and not app_bundle.is_symlink()
+    if had_bundle:
+        shutil.copytree(app_bundle, backup_bundle, symlinks=True)
     return {
+        "tx_dir": tx_dir,
+        "backup_bundle": backup_bundle if had_bundle else None,
         "current": _snapshot_file_state(agc_home / "current"),
         "manifest": _snapshot_file_state(agc_home / "INSTALL_MANIFEST.json"),
         "snapshot": _snapshot_file_state(snap_path) if snap_path is not None else None,
         "agc": _snapshot_file_state(bin_dir / "agc"),
         "agc_studio": _snapshot_file_state(bin_dir / "agc-studio"),
         "command": _snapshot_file_state(agc_home / "AGC Studio.command"),
-        "app": app_state,
         "snap_path": snap_path,
         "agc_home": agc_home,
         "bin_dir": bin_dir,
-        "app_dir": app_dir,
+        "app_bundle": app_bundle,
     }
 
 
-def _restore_tx_state(tx: dict[str, Any]) -> None:
+def _cleanup_tx_state(tx: dict[str, Any]) -> None:
+    tx_dir: Path = tx["tx_dir"]
+    if tx_dir.exists():
+        shutil.rmtree(tx_dir, ignore_errors=True)
+
+
+def _restore_tx_state(tx: dict[str, Any]) -> list[str]:
     agc_home: Path = tx["agc_home"]
     bin_dir: Path = tx["bin_dir"]
-    app_dir: Path = tx["app_dir"]
+    app_bundle: Path = tx["app_bundle"]
+    errors: list[str] = []
     for path, key in (
         (agc_home / "current", "current"),
         (agc_home / "INSTALL_MANIFEST.json", "manifest"),
@@ -329,29 +367,32 @@ def _restore_tx_state(tx: dict[str, Any]) -> None:
     ):
         try:
             _restore_file_state(path, tx[key])
-        except OSError:
-            pass
+        except OSError as exc:
+            errors.append(f"{path}: {exc}")
     if tx.get("snap_path") is not None and tx.get("snapshot") is not None:
         try:
             _restore_file_state(tx["snap_path"], tx["snapshot"])
-        except OSError:
-            pass
-    app_bundle = app_dir / "AGC Studio.app"
-    app_state = tx["app"]
+        except OSError as exc:
+            errors.append(f"{tx['snap_path']}: {exc}")
+    backup_bundle: Path | None = tx.get("backup_bundle")
     try:
-        if not app_state["exists"]:
+        if backup_bundle is None:
             if app_bundle.is_dir() and not app_bundle.is_symlink():
                 plist = app_bundle / "Contents" / "Info.plist"
-                if plist.is_file() and STUDIO_BUNDLE_ID in plist.read_text(encoding="utf-8", errors="replace"):
-                    shutil.rmtree(app_bundle)
+                if plist.is_file():
+                    try:
+                        parsed = plistlib.loads(plist.read_bytes())
+                    except Exception:
+                        parsed = None
+                    if isinstance(parsed, dict) and parsed.get("CFBundleIdentifier") == STUDIO_BUNDLE_ID:
+                        shutil.rmtree(app_bundle)
         else:
-            _restore_file_state(app_bundle / "Contents" / "Info.plist", app_state["plist"])
-            _restore_file_state(
-                app_bundle / "Contents" / "MacOS" / "agc-studio-launcher",
-                app_state["launcher"],
-            )
-    except OSError:
-        pass
+            if app_bundle.is_dir() and not app_bundle.is_symlink():
+                shutil.rmtree(app_bundle)
+            shutil.copytree(backup_bundle, app_bundle, symlinks=True)
+    except OSError as exc:
+        errors.append(f"{app_bundle}: {exc}")
+    return errors
 
 
 def _sync_launchers(
@@ -368,11 +409,10 @@ def _sync_launchers(
     cli_studio = bin_dir / "agc-studio"
     command_file = agc_home / "AGC Studio.command"
     app_bundle = app_dir / "AGC Studio.app"
-    _verify_app_bundle_ownership(app_bundle)
 
     if not _release_supports_studio(release_dir):
-        _remove_path(cli_studio)
-        _remove_path(command_file)
+        _unlink_regular_file(cli_studio)
+        _unlink_regular_file(command_file)
         if app_bundle.is_dir():
             shutil.rmtree(app_bundle)
         return {}
@@ -439,6 +479,9 @@ def _verify_release_state(
     agc_home: Path,
     release_dir: Path,
     bin_dir: Path,
+    app_dir: Path,
+    expected_version: str,
+    expected_commit: str,
 ) -> dict[str, Any]:
     manifest_path = agc_home / "INSTALL_MANIFEST.json"
     if not manifest_path.is_file():
@@ -446,8 +489,8 @@ def _verify_release_state(
     manifest = _read_json_dict(manifest_path)
 
     cur_link = agc_home / "current"
-    if not cur_link.is_symlink() and not cur_link.exists():
-        raise ReleaseError("RELEASE_VERIFY_FAILED", f"Missing current symlink at {cur_link}")
+    if not cur_link.is_symlink() or not cur_link.exists():
+        raise ReleaseError("RELEASE_VERIFY_FAILED", f"Missing or non-symlink current at {cur_link}")
     cur_resolved = cur_link.resolve()
     rel_resolved = release_dir.resolve()
     if cur_resolved != rel_resolved:
@@ -463,22 +506,49 @@ def _verify_release_state(
             "INSTALL_MANIFEST.json stable_release_symlink.target does not match current.",
         )
     installed_ver = manifest.get("installed_version")
-    if not isinstance(installed_ver, str) or not installed_ver.strip():
+    if installed_ver != expected_version:
         raise ReleaseError(
             "RELEASE_VERIFY_FAILED",
-            "INSTALL_MANIFEST.json missing installed_version.",
+            f"INSTALL_MANIFEST.json installed_version {installed_ver!r} != {expected_version!r}.",
         )
+    ver_py = _read_release_version(rel_resolved, "")
+    if ver_py and ver_py != installed_ver:
+        raise ReleaseError(
+            "RELEASE_VERIFY_FAILED",
+            f"Persisted installed_version {installed_ver!r} != release version.py {ver_py!r}.",
+        )
+    if (
+        manifest.get("pinned_merge_commit") != expected_commit
+        or manifest.get("pinned_commit") != expected_commit
+    ):
+        raise ReleaseError(
+            "RELEASE_VERIFY_FAILED",
+            "INSTALL_MANIFEST.json pinned commits do not match expected target commit.",
+        )
+    if (rel_resolved / "examples" / "integrations" / "agc-wrapper.py").is_file() and not (bin_dir / "agc").is_file():
+        raise ReleaseError("RELEASE_VERIFY_FAILED", f"Missing CLI wrapper at {bin_dir / 'agc'}")
+
     has_studio = _release_supports_studio(rel_resolved)
-    studio_bin_exists = (bin_dir / "agc-studio").exists()
-    if has_studio != studio_bin_exists:
-        raise ReleaseError(
-            "RELEASE_VERIFY_FAILED",
-            f"agc-studio presence ({studio_bin_exists}) inconsistent with release GUI capability ({has_studio}).",
-        )
+    studio_bin = bin_dir / "agc-studio"
+    command_file = agc_home / "AGC Studio.command"
+    app_bundle = app_dir / "AGC Studio.app"
+    if has_studio:
+        if not (
+            studio_bin.is_file()
+            and command_file.is_file()
+            and (app_bundle / "Contents" / "Info.plist").is_file()
+            and (app_bundle / "Contents" / "MacOS" / "agc-studio-launcher").is_file()
+        ):
+            raise ReleaseError("RELEASE_VERIFY_FAILED", "Incomplete AGC Studio launcher set after activation.")
+    else:
+        if studio_bin.exists() or command_file.exists() or app_bundle.exists():
+            raise ReleaseError("RELEASE_VERIFY_FAILED", "Stale AGC Studio launcher survived pre-GUI rollback.")
+
     return {
         "current_target": str(cur_resolved),
         "release": rel_resolved.name,
         "installed_version": installed_ver,
+        "pinned_commit": expected_commit,
         "studio_enabled": has_studio,
     }
 
@@ -515,19 +585,26 @@ def snapshot_release(
     commit: str | None = None,
 ) -> dict[str, Any]:
     """Save a release manifest snapshot to ``<AGC_HOME>/manifests/<release>.json``."""
+    version = version.strip() if isinstance(version, str) and version.strip() else None
+    commit = commit.strip() if isinstance(commit, str) and commit.strip() else None
     with _acquire_release_lock(agc_home):
         release_dir, snap_path = _validate_confined_paths(agc_home, release)
         if not release_dir.is_dir():
             raise ReleaseError("RELEASE_NOT_FOUND", f"Release directory does not exist: {release_dir}")
-        live_manifest = agc_home / "INSTALL_MANIFEST.json"
-        src = manifest_src if manifest_src is not None else live_manifest
+        src = manifest_src if manifest_src is not None else (agc_home / "INSTALL_MANIFEST.json")
         if not src.is_file():
             raise ReleaseError("MISSING_MANIFEST", f"Source manifest not found: {src}")
         data = dict(_read_json_dict(src))
 
         resolved_dir = release_dir.resolve()
         explicit_seed = bool(version and commit)
-        src_is_live = src.resolve() == live_manifest.resolve()
+        ver_py = _read_release_version(resolved_dir, "")
+        if ver_py and version and version != ver_py:
+            raise ReleaseError(
+                "RELEASE_IDENTITY_MISMATCH",
+                f"Explicit --version {version!r} disagrees with release version.py {ver_py!r}.",
+            )
+
         sym = data.get("stable_release_symlink")
         sym_target = sym.get("target") if isinstance(sym, dict) else None
         target_matches_release = False
@@ -537,23 +614,53 @@ def snapshot_release(
             except OSError:
                 target_matches_release = False
 
-        if src_is_live and not target_matches_release and not explicit_seed:
-            raise ReleaseError(
-                "RELEASE_IDENTITY_MISMATCH",
-                f"Live manifest points to {sym_target!r}, not {resolved_dir}; pass --version and --commit to seed a non-active snapshot.",
-            )
+        if not explicit_seed:
+            if not target_matches_release:
+                raise ReleaseError(
+                    "RELEASE_IDENTITY_MISMATCH",
+                    f"Source manifest targets {sym_target!r}, not {resolved_dir}; pass --version and --commit to seed a non-active snapshot.",
+                )
+            if ver_py and data.get("installed_version") and str(data.get("installed_version")) != ver_py:
+                raise ReleaseError(
+                    "RELEASE_IDENTITY_MISMATCH",
+                    f"Source manifest installed_version {data.get('installed_version')!r} != release version.py {ver_py!r}.",
+                )
 
         if explicit_seed and not target_matches_release:
             data.pop("agent_verification_records", None)
+
+        snap_commit = (
+            commit.strip()
+            if isinstance(commit, str) and commit.strip()
+            else (data.get("pinned_merge_commit") or data.get("pinned_commit"))
+        )
+        if not isinstance(snap_commit, str) or not snap_commit.strip():
+            raise ReleaseError(
+                "RELEASE_COMMIT_REQUIRED",
+                f"Snapshot for {release} requires a valid pinned commit SHA (pass --commit <sha>).",
+            )
+        snap_commit = snap_commit.strip()
+        if not explicit_seed:
+            mc, pc = data.get("pinned_merge_commit"), data.get("pinned_commit")
+            if mc and pc and str(mc).strip() != str(pc).strip():
+                raise ReleaseError(
+                    "RELEASE_IDENTITY_MISMATCH",
+                    f"Source manifest has conflicting commits ({mc!r} vs {pc!r}).",
+                )
+
+        snap_version = version or ver_py or (str(data.get("installed_version") or "").strip())
+        if not snap_version:
+            raise ReleaseError("RELEASE_IDENTITY_MISMATCH", f"Snapshot for {release} requires an installed_version.")
+
         data["stable_release_symlink"] = {
             "link": str(agc_home / "current"),
             "target": str(resolved_dir),
         }
-        ver_fallback = str(version or data.get("installed_version") or release)
-        data["installed_version"] = version or _read_release_version(release_dir, ver_fallback)
-        if commit:
-            data["pinned_merge_commit"] = commit
-            data["pinned_commit"] = commit
+        data["installed_version"] = snap_version
+        data["pinned_merge_commit"] = snap_commit
+        data["pinned_commit"] = snap_commit
+        if not _release_supports_studio(resolved_dir):
+            data["studio_launchers"] = {}
         data["snapshot_recorded_utc"] = _now_iso()
         _atomic_write_json(snap_path, data)
         return {"status": "SNAPSHOTTED", "release": release, "snapshot_path": str(snap_path)}
@@ -568,6 +675,8 @@ def activate_release(
     commit: str | None = None,
 ) -> dict[str, Any]:
     """Activate ``<AGC_HOME>/releases/<release>`` atomically and save its snapshot."""
+    version = version.strip() if isinstance(version, str) and version.strip() else None
+    commit = commit.strip() if isinstance(commit, str) and commit.strip() else None
     with _acquire_release_lock(agc_home):
         release_dir, snap_path = _validate_confined_paths(agc_home, release, bin_dir=bin_dir, app_dir=app_dir)
         if not (release_dir / "agc_core").is_dir():
@@ -581,6 +690,12 @@ def activate_release(
         prev_commit = base.get("pinned_merge_commit") or base.get("pinned_commit")
 
         resolved_dir = release_dir.resolve()
+        ver_py = _read_release_version(resolved_dir, "")
+        if ver_py and version and version != ver_py:
+            raise ReleaseError(
+                "RELEASE_IDENTITY_MISMATCH",
+                f"Explicit --version {version!r} disagrees with release version.py {ver_py!r}.",
+            )
         target_snap = _read_json_dict(snap_path) if snap_path.is_file() else {}
         same_release = prev_target is not None and prev_target == str(resolved_dir)
         target_commit = (
@@ -596,7 +711,7 @@ def activate_release(
             )
         target_commit = target_commit.strip()
 
-        resolved_ver = version or _read_release_version(release_dir, release)
+        resolved_ver = version or ver_py or str(target_snap.get("installed_version") or release)
         updated: dict[str, Any] = {}
         for key in _PRESERVED_INSTALL_KEYS:
             if key in base:
@@ -623,10 +738,17 @@ def activate_release(
             _atomic_symlink(resolved_dir, cur_link)
             _atomic_write_json(snap_path, updated)
             _atomic_write_json(manifest_path, updated)
-            verified = _verify_release_state(agc_home, resolved_dir, bin_dir)
-        except Exception:
-            _restore_tx_state(tx)
+            verified = _verify_release_state(agc_home, resolved_dir, bin_dir, app_dir, resolved_ver, target_commit)
+        except Exception as exc:
+            rec_errs = _restore_tx_state(tx)
+            if rec_errs:
+                raise ReleaseError(
+                    "RELEASE_RECOVERY_INCOMPLETE",
+                    f"Activation failed ({exc}) and recovery hit errors (backup kept at {tx['tx_dir']}): {rec_errs}",
+                ) from exc
+            _cleanup_tx_state(tx)
             raise
+        _cleanup_tx_state(tx)
         return {
             "status": "ACTIVATED",
             "snapshot_path": str(snap_path),
@@ -660,23 +782,54 @@ def rollback_release(
                 f"No manifest snapshot found at {snap_cand} or {rel_manifest_cand}.",
             )
 
+        resolved_dir = release_dir.resolve()
+        sym = snap.get("stable_release_symlink")
+        sym_target = sym.get("target") if isinstance(sym, dict) else None
+        if not sym_target:
+            raise ReleaseError(
+                "RELEASE_IDENTITY_MISMATCH",
+                f"Snapshot {snap_source} missing stable_release_symlink.target.",
+            )
+        try:
+            if Path(str(sym_target)).resolve() != resolved_dir:
+                raise ReleaseError(
+                    "RELEASE_IDENTITY_MISMATCH",
+                    f"Snapshot {snap_source} targets {sym_target!r}, expected {resolved_dir}.",
+                )
+        except OSError as exc:
+            raise ReleaseError("RELEASE_IDENTITY_MISMATCH", f"Invalid snapshot target: {exc}") from exc
+
+        snap_ver = snap.get("installed_version")
+        if not isinstance(snap_ver, str) or not snap_ver.strip():
+            raise ReleaseError("RELEASE_IDENTITY_MISMATCH", f"Snapshot {snap_source} missing installed_version.")
+        snap_ver = snap_ver.strip()
+        ver_py = _read_release_version(resolved_dir, "")
+        if ver_py and snap_ver != ver_py:
+            raise ReleaseError(
+                "RELEASE_IDENTITY_MISMATCH",
+                f"Snapshot version {snap_ver!r} != release version.py {ver_py!r}.",
+            )
+
+        mc, pc = snap.get("pinned_merge_commit"), snap.get("pinned_commit")
+        if mc and pc and str(mc).strip() != str(pc).strip():
+            raise ReleaseError(
+                "RELEASE_IDENTITY_MISMATCH",
+                f"Snapshot {snap_source} has conflicting commits ({mc!r} vs {pc!r}).",
+            )
+        snap_commit = (str(mc or pc)).strip() if (mc or pc) else ""
+        if not snap_commit:
+            raise ReleaseError("RELEASE_COMMIT_REQUIRED", f"Snapshot {snap_source} missing pinned commit SHA.")
+
         manifest_path = agc_home / "INSTALL_MANIFEST.json"
         live_base = _read_json_dict(manifest_path) if manifest_path.is_file() else {}
-        resolved_dir = release_dir.resolve()
 
         restored = dict(snap)
         for preserve_key in _ROLLBACK_PRESERVED_KEYS:
             if preserve_key in live_base:
                 restored[preserve_key] = live_base[preserve_key]
-        snap_commit = snap.get("pinned_merge_commit") or snap.get("pinned_commit")
-        if snap_commit:
-            restored["pinned_merge_commit"] = snap_commit
-            restored["pinned_commit"] = snap_commit
-        else:
-            restored.pop("pinned_merge_commit", None)
-            restored.pop("pinned_commit", None)
-        if not restored.get("installed_version"):
-            restored["installed_version"] = _read_release_version(release_dir, target_release)
+        restored["installed_version"] = snap_ver
+        restored["pinned_merge_commit"] = snap_commit
+        restored["pinned_commit"] = snap_commit
         restored["stable_release_symlink"] = {
             "link": str(agc_home / "current"),
             "target": str(resolved_dir),
@@ -692,10 +845,17 @@ def rollback_release(
             restored["studio_launchers"] = launchers
             _atomic_symlink(resolved_dir, agc_home / "current")
             _atomic_write_json(manifest_path, restored)
-            verified = _verify_release_state(agc_home, resolved_dir, bin_dir)
-        except Exception:
-            _restore_tx_state(tx)
+            verified = _verify_release_state(agc_home, resolved_dir, bin_dir, app_dir, snap_ver, snap_commit)
+        except Exception as exc:
+            rec_errs = _restore_tx_state(tx)
+            if rec_errs:
+                raise ReleaseError(
+                    "RELEASE_RECOVERY_INCOMPLETE",
+                    f"Rollback failed ({exc}) and recovery hit errors (backup kept at {tx['tx_dir']}): {rec_errs}",
+                ) from exc
+            _cleanup_tx_state(tx)
             raise
+        _cleanup_tx_state(tx)
         return {
             "status": "ROLLED_BACK",
             "snapshot_source": snap_source,

@@ -912,6 +912,125 @@ class SkillsManagerTests(unittest.TestCase):
         staging_left = list((self.lib / ".agc-staging").iterdir()) if (self.lib / ".agc-staging").exists() else []
         self.assertEqual(staging_left, [])
 
+    def test_license_evidence_mode_granularity_and_commit_guard_restore(self) -> None:
+        from contextlib import contextmanager
+
+        roots = {"library": self.lib, "ext": self.ext}
+
+        # 1. Repo-root LICENSE change (MIT -> Apache-2.0) keeps package/payload hashes identical
+        #    while expected_license_sha256 rejects the mutation.
+        lic_repo = self.tmp / "lic_repo"
+        (lic_repo / "skills" / "lic-pin").mkdir(parents=True)
+        (lic_repo / "LICENSE").write_text(MIT_TEXT, encoding="utf-8")
+        (lic_repo / "skills" / "lic-pin" / "SKILL.md").write_text(
+            "---\nname: lic-pin\ndescription: Repo license evidence check.\nversion: 1.0.0\n---\n# Lic\n",
+            encoding="utf-8",
+        )
+        run_sh = lic_repo / "skills" / "lic-pin" / "run.sh"
+        run_sh.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+        run_sh.chmod(0o755)
+
+        insp = skills_manager.inspect_skill(self.lib, roots, str(lic_repo), "lic-pin", ref=None, subpath=None)
+        self.assertRegex(insp["skill"]["license_sha256"], r"^[0-9a-f]{64}$")
+
+        (lic_repo / "LICENSE").write_text(
+            "Apache License, Version 2.0\nhttp://www.apache.org/licenses/LICENSE-2.0\n",
+            encoding="utf-8",
+        )
+        with self.assertRaises(resolver.AgcBlockedError) as lic_ctx:
+            skills_manager.install_skill(
+                self.lib,
+                roots,
+                str(lic_repo),
+                "lic-pin",
+                expected_package_sha256=insp["skill"]["package_sha256"],
+                expected_payload_sha256=insp["skill"]["payload_sha256"],
+                expected_license_sha256=insp["skill"]["license_sha256"],
+            )
+        self.assertEqual(lic_ctx.exception.reason, "INSPECTED_PACKAGE_MISMATCH")
+
+        # 2. Group/other mode bit changes (0o755 -> 0o750, keeping exec bit set; and 0o644 -> 0o600)
+        #    change payload_sha256 and are rejected even though package_sha256 is unchanged.
+        insp_mit = skills_manager.inspect_skill(self.lib, roots, str(lic_repo), "lic-pin", ref=None, subpath=None)
+        run_sh.chmod(0o750)
+        with self.assertRaises(resolver.AgcBlockedError) as mode750_ctx:
+            skills_manager.install_skill(
+                self.lib,
+                roots,
+                str(lic_repo),
+                "lic-pin",
+                expected_package_sha256=insp_mit["skill"]["package_sha256"],
+                expected_payload_sha256=insp_mit["skill"]["payload_sha256"],
+                expected_license_sha256=insp_mit["skill"]["license_sha256"],
+            )
+        self.assertEqual(mode750_ctx.exception.reason, "INSPECTED_PACKAGE_MISMATCH")
+
+        (lic_repo / "skills" / "lic-pin" / "SKILL.md").chmod(0o600)
+        with self.assertRaises(resolver.AgcBlockedError) as mode600_ctx:
+            skills_manager.install_skill(
+                self.lib,
+                roots,
+                str(lic_repo),
+                "lic-pin",
+                expected_package_sha256=insp_mit["skill"]["package_sha256"],
+                expected_payload_sha256=insp_mit["skill"]["payload_sha256"],
+                expected_license_sha256=insp_mit["skill"]["license_sha256"],
+            )
+        self.assertEqual(mode600_ctx.exception.reason, "INSPECTED_PACKAGE_MISMATCH")
+        (lic_repo / "skills" / "lic-pin" / "SKILL.md").chmod(0o644)
+        run_sh.chmod(0o755)
+
+        # 3. _save_lockfile failure inside commit_context restores active directory BEFORE leaving guard
+        #    for update_skill, rollback_skill, and uninstall_skill.
+        git_repo = self.tmp / "guard_repo"
+        _init_git_skill_repo(git_repo, "guard-skill", "1.0.0", MIT_TEXT, "v1\n")
+        skills_manager.install_skill(self.lib, roots, str(git_repo), "guard-skill")
+        (git_repo / "skills" / "guard-skill" / "references" / "guide.md").write_text("v2\n", encoding="utf-8")
+        (git_repo / "skills" / "guard-skill" / "SKILL.md").write_text(
+            "---\nname: guard-skill\ndescription: Skill guard-skill\nversion: 2.0.0\n---\n# guard-skill\n",
+            encoding="utf-8",
+        )
+        _git(git_repo, "add", "-A")
+        _git(git_repo, "commit", "-m", "v2")
+        skills_manager.update_skill(self.lib, roots, "guard-skill")
+        (git_repo / "skills" / "guard-skill" / "references" / "guide.md").write_text("v3\n", encoding="utf-8")
+        (git_repo / "skills" / "guard-skill" / "SKILL.md").write_text(
+            "---\nname: guard-skill\ndescription: Skill guard-skill\nversion: 3.0.0\n---\n# guard-skill\n",
+            encoding="utf-8",
+        )
+        _git(git_repo, "add", "-A")
+        _git(git_repo, "commit", "-m", "v3")
+
+        events: list[str] = []
+
+        @contextmanager
+        def _guard_ctx():
+            events.append("enter")
+            try:
+                yield
+            finally:
+                events.append("exit:" + (self.lib / "skills" / "guard-skill" / "references" / "guide.md").read_text(encoding="utf-8").strip())
+
+        with mock.patch("agc_core.skills_manager._save_lockfile", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                skills_manager.update_skill(self.lib, roots, "guard-skill", commit_context=_guard_ctx)
+        self.assertEqual(events, ["enter", "exit:v2"])
+        self.assertEqual(skills_manager.verify_skills(self.lib, roots, None)[0], 0)
+
+        events.clear()
+        with mock.patch("agc_core.skills_manager._save_lockfile", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                skills_manager.rollback_skill(self.lib, roots, "guard-skill", None, commit_context=_guard_ctx)
+        self.assertEqual(events, ["enter", "exit:v2"])
+        self.assertEqual(skills_manager.verify_skills(self.lib, roots, None)[0], 0)
+
+        events.clear()
+        with mock.patch("agc_core.skills_manager._save_lockfile", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                skills_manager.uninstall_skill(self.lib, roots, "guard-skill", commit_context=_guard_ctx)
+        self.assertEqual(events, ["enter", "exit:v2"])
+        self.assertEqual(skills_manager.verify_skills(self.lib, roots, None)[0], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

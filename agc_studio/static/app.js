@@ -712,6 +712,7 @@
               showAlert("warn", "Inspection state is stale; re-search and re-inspect before installing.");
               return;
             }
+            const inspectedToken = state.inspectedSkill;
             try {
               const installed = await apiPost("/api/skills/install", {
                 source: sk.source,
@@ -721,13 +722,17 @@
                 expected_commit: sk.source_type === "git" ? (sk.commit || null) : null,
                 expected_package_sha256: sk.package_sha256,
                 expected_payload_sha256: sk.payload_sha256,
+                expected_license_sha256: sk.license_sha256 || null,
                 allow_unlicensed: allowChk.checked,
               });
               showAlert("ok", "Installed " + sk.name + " into Central Library", { commit: installed.skill.commit, package_sha256: installed.skill.package_sha256 });
               await refreshAll(false);
             } catch (err) {
               const reason = err && (err.reason || err.code);
-              if (reason === "INSPECTED_PACKAGE_MISMATCH" || reason === "INSPECTED_COMMIT_MISMATCH" || reason === "SOURCE_FETCH_FAILED") {
+              if (
+                state.inspectedSkill === inspectedToken &&
+                (reason === "INSPECTED_PACKAGE_MISMATCH" || reason === "INSPECTED_COMMIT_MISMATCH" || reason === "SOURCE_FETCH_FAILED")
+              ) {
                 state.inspectedSkill = null;
                 state.inspectedSourceInput = "";
                 renderResults();
@@ -746,6 +751,7 @@
       const hadInspected = Boolean(state.inspectedSkill);
       const hadResults = Boolean(state.discoverResults);
       if (hadInspected || hadResults) {
+        state.discoverResults = null;
         state.inspectedSkill = null;
         state.inspectedSourceInput = "";
         renderResults();

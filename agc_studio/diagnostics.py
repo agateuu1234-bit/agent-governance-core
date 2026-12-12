@@ -7,9 +7,12 @@ import json
 import os
 from pathlib import Path
 import re
+import selectors
 import shutil
+import signal
 import stat
 import subprocess
+import time
 from typing import Any, Callable
 
 from agc_core.resolver import AgcBlockedError, load_catalog, load_lockfile, resolve_safe_path
@@ -157,36 +160,103 @@ def _read_git_meta(path: Path) -> dict[str, Any] | None:
         return None
 
 
+def _kill_proc_group(proc: subprocess.Popen[bytes]) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except (OSError, ProcessLookupError):
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=0.3)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (OSError, ProcessLookupError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=0.3)
+    except subprocess.TimeoutExpired:
+        pass
+
+
 def _read_git_diff(path: Path) -> str | None:
     if not path.exists():
         return None
     git_bin = "/usr/bin/git" if Path("/usr/bin/git").is_file() else "git"
     proc: subprocess.Popen[bytes] | None = None
+    sel: selectors.BaseSelector | None = None
     try:
         proc = subprocess.Popen(
             [git_bin, "-C", str(path.parent), "diff", "--", str(path)],
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
+            start_new_session=True,
         )
-        raw = proc.stdout.read(MAX_READ_BYTES + 1) if proc.stdout is not None else b""
-        try:
-            proc.wait(timeout=GIT_TIMEOUT_S)
-        except subprocess.TimeoutExpired:
-            proc.terminate()
-            try:
-                proc.wait(timeout=0.5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=0.5)
+        if proc.stdout is None:
             return None
-        if proc.returncode == 0 and raw:
-            text = raw[:MAX_READ_BYTES].decode("utf-8", errors="replace")
-            if len(raw) > MAX_READ_BYTES:
-                text += "\n... [diff preview truncated]"
+        fd = proc.stdout.fileno()
+        os.set_blocking(fd, False)
+        sel = selectors.DefaultSelector()
+        sel.register(fd, selectors.EVENT_READ)
+        deadline = time.monotonic() + GIT_TIMEOUT_S
+        buf = bytearray()
+        truncated = False
+        timed_out = False
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                timed_out = True
+                break
+            events = sel.select(timeout=rem)
+            if not events:
+                timed_out = True
+                break
+            try:
+                chunk = os.read(fd, 65536)
+            except BlockingIOError:
+                continue
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if len(buf) > MAX_READ_BYTES:
+                truncated = True
+                break
+        sel.close()
+        sel = None
+        proc.stdout.close()
+        if truncated:
+            _kill_proc_group(proc)
+            text = bytes(buf[:MAX_READ_BYTES]).decode("utf-8", errors="replace")
+            return (text + "\n... [diff preview truncated]") if text.strip() else None
+        if timed_out:
+            _kill_proc_group(proc)
+            return None
+        rem = max(0.05, deadline - time.monotonic())
+        try:
+            proc.wait(timeout=rem)
+        except subprocess.TimeoutExpired:
+            _kill_proc_group(proc)
+            return None
+        if proc.returncode == 0 and buf:
+            text = bytes(buf).decode("utf-8", errors="replace")
             return text if text.strip() else None
     except (OSError, subprocess.SubprocessError):
+        if proc is not None and proc.poll() is None:
+            _kill_proc_group(proc)
         return None
     finally:
+        if sel is not None:
+            try:
+                sel.close()
+            except OSError:
+                pass
         if proc is not None and proc.stdout is not None:
             try:
                 proc.stdout.close()
@@ -196,13 +266,17 @@ def _read_git_diff(path: Path) -> str | None:
 
 
 def load_manifest_summary(manifest_path: Path | None) -> dict[str, Any] | None:
-    """Safely load optional INSTALL_MANIFEST.json for display/diagnostics."""
+    """Safely load optional INSTALL_MANIFEST.json for display/diagnostics using a bounded read."""
     if manifest_path is None or not manifest_path.is_file():
         return None
     try:
-        raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+        with manifest_path.open("rb") as fh:
+            raw_bytes = fh.read(MAX_READ_BYTES + 1)
+        if len(raw_bytes) > MAX_READ_BYTES:
+            return None
+        raw = json.loads(raw_bytes.decode("utf-8"))
         return raw if isinstance(raw, dict) else None
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return None
 
 
@@ -266,7 +340,7 @@ def _evaluate_current_env_verification(
         if not installed:
             reasons.append("Agent binary not found on PATH.")
         if not wired:
-            reasons.append("AGC CLI wrapper or Shared Integration Skill missing.")
+            reasons.append("AGC CLI wrapper, Shared Integration Skill, or native entry AGC reference missing.")
         return {
             "verified": False,
             "state": "no_current_evidence",
@@ -278,7 +352,7 @@ def _evaluate_current_env_verification(
     if not installed:
         reasons.append("Agent binary not found on PATH.")
     if not wired:
-        reasons.append("AGC CLI wrapper or Shared Integration Skill missing.")
+        reasons.append("AGC CLI wrapper, Shared Integration Skill, or native entry AGC reference missing.")
     rec_ver = record.get("verified_agent_version")
     if not isinstance(rec_ver, str) or not rec_ver.strip():
         reasons.append("Verification record missing verified_agent_version.")
@@ -351,7 +425,7 @@ def _build_antigravity_diag(
     entry_path = home / ".gemini" / "config" / "GEMINI.md"
     entry_state = inspect_path_state(entry_path)
     entry_has_agc = _entry_mentions_agc(entry_path)
-    wired = cli_path.exists() and skill_path.exists()
+    wired = cli_path.exists() and skill_path.exists() and entry_has_agc
     env_verif = _evaluate_current_env_verification(
         "antigravity", bool(binary), wired, version, entry_path, entry_state, skill_state, manifest, active_release_name
     )
@@ -431,7 +505,7 @@ def _build_omp_diag(
 
     entry_state = inspect_path_state(entry_path)
     entry_has_agc = False if entry_uncertain else _entry_mentions_agc(entry_path)
-    wired = cli_path.exists() and skill_path.exists()
+    wired = cli_path.exists() and skill_path.exists() and entry_has_agc
     env_verif = _evaluate_current_env_verification(
         "omp", bool(binary), wired, version, entry_path, entry_state, skill_state, manifest, active_release_name
     )
@@ -504,7 +578,7 @@ def _build_codex_diag(
     entry_path = home / ".codex" / "AGENTS.md"
     entry_state = inspect_path_state(entry_path)
     entry_has_agc = _entry_mentions_agc(entry_path)
-    wired = cli_path.exists() and skill_path.exists()
+    wired = cli_path.exists() and skill_path.exists() and entry_has_agc
     env_verif = _evaluate_current_env_verification(
         "codex", bool(binary), wired, version, entry_path, entry_state, skill_state, manifest, active_release_name
     )
@@ -583,6 +657,8 @@ def _governance_doc_specs(
     roots: dict[str, Path],
     manifest_path: Path | None,
     home: Path,
+    *,
+    include_manifest_skill: bool = True,
 ) -> list[tuple[str, str, str, Path]]:
     specs: list[tuple[str, str, str, Path]] = [
         ("catalog_json", "Central Catalog (catalog.json)", "library", lib_dir / "catalog.json"),
@@ -590,9 +666,10 @@ def _governance_doc_specs(
     ]
     if manifest_path is not None:
         specs.append(("install_manifest", "Installation Manifest (INSTALL_MANIFEST.json)", "install", manifest_path))
-    _, skill_path = _resolve_cli_and_skill(lib_dir, home, load_manifest_summary(manifest_path), _default_which)
+    if include_manifest_skill:
+        _, skill_path = _resolve_cli_and_skill(lib_dir, home, load_manifest_summary(manifest_path), _default_which)
+        specs.append(("integration_skill", "Shared Integration Skill (agc-integration/SKILL.md)", "agc", skill_path))
     specs.extend([
-        ("integration_skill", "Shared Integration Skill (agc-integration/SKILL.md)", "agc", skill_path),
         ("gemini_md", "Antigravity Native Entry (GEMINI.md)", "native_entry", home / ".gemini" / "config" / "GEMINI.md"),
         ("omp_agents_md", "OMP Native Entry (AGENTS.md)", "native_entry", home / ".omp" / "agent" / "AGENTS.md"),
         ("codex_agents_md", "Codex Native Entry (AGENTS.md)", "native_entry", home / ".codex" / "AGENTS.md"),
@@ -650,7 +727,16 @@ def read_whitelisted_gov_file(
 ) -> dict[str, Any]:
     """Read one allow-listed governance file safely by server-mapped ID."""
     home = home_dir if home_dir is not None else Path.home()
-    spec_map = {d[0]: d for d in _governance_doc_specs(lib_dir, roots, manifest_path, home)}
+    spec_map = {
+        d[0]: d
+        for d in _governance_doc_specs(
+            lib_dir,
+            roots,
+            manifest_path,
+            home,
+            include_manifest_skill=(doc_id == "integration_skill"),
+        )
+    }
     if doc_id not in spec_map:
         raise AgcBlockedError("DOC_NOT_FOUND", doc_id=doc_id)
     _, label, category, path = spec_map[doc_id]
