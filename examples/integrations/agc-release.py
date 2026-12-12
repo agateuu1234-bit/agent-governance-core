@@ -12,6 +12,7 @@ import argparse
 import contextlib
 import ctypes
 from datetime import datetime, timezone
+import errno
 import fcntl
 import json
 import os
@@ -28,6 +29,8 @@ import uuid
 
 _VERSION_ATTR_RE = re.compile(r'__version__\s*=\s*["\']([^"\']+)["\']')
 RELEASE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_TX_ID_RE = re.compile(r"^[0-9a-f]{8}$")
+_VALID_ITEM_KINDS = frozenset({"file", "symlink", "absent"})
 _COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 STUDIO_BUNDLE_ID = "io.github.agateuu1234-bit.agc-studio"
 _PRESERVED_INSTALL_KEYS = (
@@ -330,11 +333,12 @@ def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
     _atomic_write_text(path, json.dumps(data, indent=2) + "\n")
 
 
-def _atomic_symlink(target: Path, link_path: Path) -> None:
+def _atomic_symlink(target: Path | str, link_path: Path) -> None:
     link_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = link_path.parent / f".{link_path.name}.{uuid.uuid4().hex[:8]}.tmp"
+    raw_target = target if isinstance(target, str) else str(target)
     try:
-        os.symlink(str(target), tmp)
+        os.symlink(raw_target, tmp)
         os.replace(tmp, link_path)
     except Exception:
         try:
@@ -422,41 +426,43 @@ def _safe_rmtree(path: Path, agc_home: Path, *, ignore_errors: bool = False) -> 
 
 
 def _atomic_swap_dirs(src: Path, dst: Path) -> None:
-    """Atomically exchange two existing directories when supported by the OS kernel."""
+    """Atomically exchange two existing directories using native OS kernel exchange."""
     if sys.platform == "darwin":
         libc = ctypes.CDLL(None, use_errno=True)
-        renamex_np = libc.renamex_np
+        renamex_np = getattr(libc, "renamex_np", None)
+        if renamex_np is None:
+            raise ReleaseError("ATOMIC_EXCHANGE_UNSUPPORTED", f"Kernel atomic directory exchange unavailable for {src} <-> {dst}")
         renamex_np.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
         renamex_np.restype = ctypes.c_int
         rc = renamex_np(os.fsencode(src), os.fsencode(dst), 0x00000002)
         if rc != 0:
             err = ctypes.get_errno()
+            if err in (errno.ENOSYS, errno.ENOTSUP):
+                raise ReleaseError("ATOMIC_EXCHANGE_UNSUPPORTED", f"Kernel atomic directory exchange unsupported ({os.strerror(err)}) for {src} <-> {dst}")
             raise OSError(err, os.strerror(err), str(src), None, str(dst))
         return
     if sys.platform.startswith("linux"):
         libc = ctypes.CDLL(None, use_errno=True)
         renameat2 = getattr(libc, "renameat2", None)
-        if renameat2 is not None:
-            renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
-            renameat2.restype = ctypes.c_int
-            rc = renameat2(-100, os.fsencode(src), -100, os.fsencode(dst), 2)
-            if rc != 0:
-                err = ctypes.get_errno()
-                raise OSError(err, os.strerror(err), str(src), None, str(dst))
-            return
-    tmp_old = dst.parent / f".AGC Studio.app.swapold-{uuid.uuid4().hex[:8]}"
-    os.replace(dst, tmp_old)
-    try:
-        os.replace(src, dst)
-    except Exception:
-        if not dst.exists() and tmp_old.exists():
-            os.replace(tmp_old, dst)
-        raise
-    os.replace(tmp_old, src)
+        if renameat2 is None:
+            raise ReleaseError("ATOMIC_EXCHANGE_UNSUPPORTED", f"Kernel atomic directory exchange unavailable for {src} <-> {dst}")
+        renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        renameat2.restype = ctypes.c_int
+        rc = renameat2(-100, os.fsencode(src), -100, os.fsencode(dst), 2)
+        if rc != 0:
+            err = ctypes.get_errno()
+            if err in (errno.ENOSYS, errno.ENOTSUP):
+                raise ReleaseError("ATOMIC_EXCHANGE_UNSUPPORTED", f"Kernel atomic directory exchange unsupported ({os.strerror(err)}) for {src} <-> {dst}")
+            raise OSError(err, os.strerror(err), str(src), None, str(dst))
+        return
+    raise ReleaseError(
+        "ATOMIC_EXCHANGE_UNSUPPORTED",
+        f"Kernel atomic directory exchange unsupported on platform {sys.platform!r} for {src} <-> {dst}",
+    )
 
 
 def _collect_tree_inventory(root: Path) -> dict[str, tuple[Any, ...]]:
-    inv: dict[str, tuple[Any, ...]] = {}
+    inv: dict[str, tuple[Any, ...]] = {".": ("dir", os.lstat(root).st_mode & 0o777)}
 
     def _walk(cur: Path, prefix: str) -> None:
         for entry in sorted(cur.iterdir(), key=lambda p: p.name):
@@ -506,17 +512,19 @@ def _snapshot_file_state(path: Path, backup_path: Path | None = None) -> dict[st
 
 
 def _restore_file_state(path: Path, state: dict[str, Any]) -> None:
-    kind = state["kind"]
+    kind = state.get("kind")
     if kind == "absent":
         if path.is_symlink() or path.is_file():
             path.unlink()
         elif path.is_dir():
-            shutil.rmtree(path)
+            raise OSError(f"Refusing recursive deletion of unexpected directory at file destination: {path}")
         if path.is_symlink() or path.exists():
             raise OSError(f"Failed restoring absent path: {path}")
     elif kind == "symlink":
-        target = str(state["symlink_target"])
-        _atomic_symlink(Path(target), path)
+        target = state.get("symlink_target")
+        if not isinstance(target, str) or not target:
+            raise OSError(f"Invalid symlink target in restore state for {path}: {target!r}")
+        _atomic_symlink(target, path)
         if not path.is_symlink() or os.readlink(path) != target:
             raise OSError(f"Failed verifying restored symlink target at {path}")
     elif kind == "file":
@@ -538,6 +546,17 @@ def _restore_file_state(path: Path, state: dict[str, Any]) -> None:
             raise OSError(
                 f"Failed verifying restored file mode at {path}: {oct(os.stat(path).st_mode & 0o777)} != {oct(int(expected_mode))}"
             )
+    else:
+        raise OSError(f"Unsupported restore item kind: {kind!r}")
+
+
+def _allowed_temp_prefixes(tx_id: str) -> tuple[str, ...]:
+    return (
+        f".AGC Studio.app.stage-{tx_id}-",
+        f".AGC Studio.app.removed-{tx_id}-",
+        f".AGC Studio.app.stage-restore-{tx_id}-",
+        f".AGC Studio.app.restore-trash-{tx_id}-",
+    )
 
 
 def _persist_tx_meta(tx: dict[str, Any]) -> None:
@@ -548,6 +567,7 @@ def _persist_tx_meta(tx: dict[str, Any]) -> None:
     }
     serializable_meta = {
         "schema_version": 1,
+        "state": str(tx.get("state") or "pending"),
         "tx_id": tx["tx_id"],
         "agc_home": str(tx["agc_home"]),
         "bin_dir": str(tx["bin_dir"]),
@@ -560,6 +580,11 @@ def _persist_tx_meta(tx: dict[str, Any]) -> None:
         "items": items,
     }
     _atomic_write_json(tx_dir / "tx_meta.json", serializable_meta)
+
+
+def _mark_tx_committed(tx: dict[str, Any]) -> None:
+    tx["state"] = "committed"
+    _persist_tx_meta(tx)
 
 
 def _add_owned_temp_path(tx: dict[str, Any], temp_path: Path) -> None:
@@ -576,39 +601,45 @@ def _capture_tx_state(
     app_dir: Path,
     snap_path: Path | None = None,
 ) -> dict[str, Any]:
+    agc_home_abs = agc_home.resolve()
+    bin_dir_abs = bin_dir.resolve()
+    app_dir_abs = app_dir.resolve()
+    snap_abs = snap_path.resolve() if snap_path is not None else None
     tx_id = uuid.uuid4().hex[:8]
-    tx_dir = agc_home / f".release-tx-{tx_id}"
+    tx_dir = agc_home_abs / f".release-tx-{tx_id}"
     files_dir = tx_dir / "files"
     files_dir.mkdir(parents=True, exist_ok=True)
-    app_bundle = app_dir / "AGC Studio.app"
+    app_bundle = app_dir_abs / "AGC Studio.app"
     backup_bundle = tx_dir / "AGC Studio.app"
     had_bundle = app_bundle.is_dir() and not app_bundle.is_symlink()
     if had_bundle:
         shutil.copytree(app_bundle, backup_bundle, symlinks=True)
+        os.chmod(backup_bundle, os.lstat(app_bundle).st_mode & 0o777)
 
     states = {
-        "current": _snapshot_file_state(agc_home / "current"),
-        "manifest": _snapshot_file_state(agc_home / "INSTALL_MANIFEST.json", files_dir / "INSTALL_MANIFEST.json"),
-        "agc": _snapshot_file_state(bin_dir / "agc", files_dir / "agc"),
-        "agc_studio": _snapshot_file_state(bin_dir / "agc-studio", files_dir / "agc-studio"),
-        "command": _snapshot_file_state(agc_home / "AGC Studio.command", files_dir / "AGC Studio.command"),
+        "current": _snapshot_file_state(agc_home_abs / "current"),
+        "manifest": _snapshot_file_state(agc_home_abs / "INSTALL_MANIFEST.json", files_dir / "INSTALL_MANIFEST.json"),
+        "agc": _snapshot_file_state(bin_dir_abs / "agc", files_dir / "agc"),
+        "agc_studio": _snapshot_file_state(bin_dir_abs / "agc-studio", files_dir / "agc-studio"),
+        "command": _snapshot_file_state(agc_home_abs / "AGC Studio.command", files_dir / "AGC Studio.command"),
     }
-    if snap_path is not None:
-        states["snapshot"] = _snapshot_file_state(snap_path, files_dir / "snapshot.json")
+    if snap_abs is not None:
+        states["snapshot"] = _snapshot_file_state(snap_abs, files_dir / "snapshot.json")
     else:
         states["snapshot"] = None
 
     tx = {
         "tx_id": tx_id,
+        "state": "pending",
         "tx_dir": tx_dir,
         "had_bundle": had_bundle,
         "backup_bundle": backup_bundle if had_bundle else None,
         "owned_temp_paths": [],
         **states,
-        "snap_path": snap_path,
-        "agc_home": agc_home,
-        "bin_dir": bin_dir,
-        "app_dir": app_dir,
+        "snap_path": snap_abs,
+        "agc_home": agc_home_abs,
+        "bin_dir": bin_dir_abs,
+        "app_dir": app_dir_abs,
         "app_bundle": app_bundle,
     }
     _persist_tx_meta(tx)
@@ -670,6 +701,7 @@ def _restore_tx_state(tx: dict[str, Any]) -> list[str]:
                 _add_owned_temp_path(tx, stage_res)
                 app_bundle.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copytree(backup_bundle, stage_res, symlinks=True)
+                os.chmod(stage_res, os.lstat(backup_bundle).st_mode & 0o777)
                 if app_bundle.is_dir() and not app_bundle.is_symlink():
                     _atomic_swap_dirs(stage_res, app_bundle)
                     _safe_rmtree(stage_res, agc_home, ignore_errors=True)
@@ -995,29 +1027,48 @@ def snapshot_release(
             else None
         )
 
+        existing_ver: str | None = None
+        existing_commit: str | None = None
+        if snap_path.is_file():
+            existing_snap = _read_json_dict(snap_path)
+            existing_ver, existing_commit = _validate_release_identity(existing_snap, str(snap_path), resolved_dir)
+
+        live_ver: str | None = None
+        live_commit: str | None = None
+        live_manifest = agc_home / "INSTALL_MANIFEST.json"
+        if live_manifest.is_file() and live_manifest.resolve() != src.resolve():
+            live_data = _read_json_dict(live_manifest)
+            if _manifest_targets_release(live_data, resolved_dir):
+                live_ver, live_commit = _validate_release_identity(
+                    live_data, str(live_manifest), resolved_dir, allow_missing_commit=True
+                )
+
+        data_ver: str | None = None
+        data_commit: str | None = None
         target_matches_release = _manifest_targets_release(data, resolved_dir)
         if target_matches_release or not explicit_seed:
             data_ver, data_commit = _validate_release_identity(
                 data, str(src), resolved_dir, allow_missing_commit=(validated_arg_commit is not None)
             )
-            if version and version != data_ver:
-                raise ReleaseError(
-                    "RELEASE_IDENTITY_MISMATCH",
-                    f"Explicit --version {version!r} disagrees with source manifest version {data_ver!r}.",
-                )
-            if validated_arg_commit and data_commit and validated_arg_commit.lower() != data_commit.lower():
-                raise ReleaseError(
-                    "RELEASE_IDENTITY_MISMATCH",
-                    f"Explicit --commit {validated_arg_commit!r} disagrees with source manifest commit {data_commit!r}.",
-                )
-            snap_version = data_ver
-            snap_commit = validated_arg_commit or data_commit
-            assert snap_commit is not None
         else:
             data.pop("agent_verification_records", None)
-            assert version is not None and validated_arg_commit is not None
-            snap_version = version
-            snap_commit = validated_arg_commit
+
+        ver_candidates = [v for v in (ver_py or None, version, data_ver, existing_ver, live_ver) if v]
+        if len(set(ver_candidates)) > 1:
+            raise ReleaseError(
+                "RELEASE_IDENTITY_MISMATCH",
+                f"Conflicting same-target versions for {release}: {sorted(set(ver_candidates))}.",
+            )
+        commit_candidates = [c for c in (validated_arg_commit, data_commit, existing_commit, live_commit) if c]
+        if len({c.lower() for c in commit_candidates}) > 1:
+            raise ReleaseError(
+                "RELEASE_IDENTITY_MISMATCH",
+                f"Conflicting same-target commits for {release}: {commit_candidates}.",
+            )
+
+        snap_version = version or data_ver or existing_ver or live_ver or ver_py or release
+        snap_commit = validated_arg_commit or data_commit or existing_commit or live_commit
+        assert snap_commit is not None
 
         data["stable_release_symlink"] = {
             "link": str(agc_home / "current"),
@@ -1045,6 +1096,7 @@ def activate_release(
     version = version.strip() if isinstance(version, str) and version.strip() else None
     commit = commit.strip() if isinstance(commit, str) and commit.strip() else None
     with _acquire_release_lock(agc_home):
+        _resolve_or_block_pending_transactions(agc_home)
         release_dir, snap_path = _validate_confined_paths(agc_home, release, bin_dir=bin_dir, app_dir=app_dir)
         if not (release_dir / "agc_core").is_dir():
             raise ReleaseError("RELEASE_NOT_FOUND", f"Valid AGC release missing under {release_dir}")
@@ -1127,6 +1179,7 @@ def activate_release(
             _atomic_write_json(snap_path, updated)
             _atomic_write_json(manifest_path, updated)
             verified = _verify_release_state(agc_home, resolved_dir, bin_dir, app_dir, resolved_ver, target_commit)
+            _mark_tx_committed(tx)
         except Exception as exc:
             rec_errs = _restore_tx_state(tx)
             if rec_errs:
@@ -1153,6 +1206,7 @@ def rollback_release(
 ) -> dict[str, Any]:
     """Roll back atomically to ``target_release`` using its manifest snapshot."""
     with _acquire_release_lock(agc_home):
+        _resolve_or_block_pending_transactions(agc_home)
         release_dir, snap_cand = _validate_confined_paths(agc_home, target_release, bin_dir=bin_dir, app_dir=app_dir)
         if not (release_dir / "agc_core").is_dir():
             raise ReleaseError("RELEASE_NOT_FOUND", f"Rollback target release missing: {release_dir}")
@@ -1200,6 +1254,7 @@ def rollback_release(
             _atomic_symlink(resolved_dir, agc_home / "current")
             _atomic_write_json(manifest_path, restored)
             verified = _verify_release_state(agc_home, resolved_dir, bin_dir, app_dir, snap_ver, snap_commit)
+            _mark_tx_committed(tx)
         except Exception as exc:
             rec_errs = _restore_tx_state(tx)
             if rec_errs:
@@ -1218,21 +1273,219 @@ def rollback_release(
         }
 
 
+def _require_abs_path(raw: Any, label: str) -> Path:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ReleaseError("INVALID_RECOVERY_TX", f"Missing {label} in tx_meta.json")
+    p = Path(raw)
+    if not p.is_absolute():
+        raise ReleaseError("INVALID_RECOVERY_TX", f"{label} in tx_meta.json must be absolute: {raw!r}")
+    return p
+
+
+def _load_and_validate_tx_dir(agc_home: Path, chosen_tx_dir: Path) -> tuple[str, dict[str, Any]]:
+    _ensure_not_symlink(agc_home)
+    home_res = agc_home.resolve()
+    _ensure_not_symlink(chosen_tx_dir, "INVALID_RECOVERY_TX")
+    if (
+        not chosen_tx_dir.is_dir()
+        or chosen_tx_dir.parent.resolve() != home_res
+        or not chosen_tx_dir.name.startswith(".release-tx-")
+    ):
+        raise ReleaseError("INVALID_RECOVERY_TX", f"Invalid recovery transaction dir: {chosen_tx_dir}")
+    dir_tx_id = chosen_tx_dir.name.removeprefix(".release-tx-")
+    if not _TX_ID_RE.match(dir_tx_id):
+        raise ReleaseError("INVALID_RECOVERY_TX", f"Invalid transaction id in dir name: {chosen_tx_dir.name!r}")
+
+    meta_path = chosen_tx_dir / "tx_meta.json"
+    if not meta_path.is_file() or meta_path.is_symlink():
+        raise ReleaseError("INVALID_RECOVERY_TX", f"Missing tx_meta.json under {chosen_tx_dir}")
+    meta = _read_json_dict(meta_path)
+    if meta.get("schema_version") != 1:
+        raise ReleaseError("INVALID_RECOVERY_TX", f"Unsupported tx_meta.json schema in {meta_path}")
+    if meta.get("tx_id") != dir_tx_id:
+        raise ReleaseError("INVALID_RECOVERY_TX", f"tx_meta.json tx_id {meta.get('tx_id')!r} != {dir_tx_id!r}")
+    tx_state = meta.get("state")
+    if tx_state not in ("pending", "committed"):
+        raise ReleaseError("INVALID_RECOVERY_TX", f"Invalid transaction state in {meta_path}: {tx_state!r}")
+
+    meta_home = _require_abs_path(meta.get("agc_home"), "agc_home")
+    _ensure_not_symlink(meta_home)
+    if meta_home.resolve() != home_res and not _same_existing_dir(meta_home, agc_home):
+        raise ReleaseError("INVALID_RECOVERY_TX", f"Transaction agc_home {meta_home} != {agc_home}")
+
+    bin_dir = _require_abs_path(meta.get("bin_dir"), "bin_dir")
+    app_dir = _require_abs_path(meta.get("app_dir"), "app_dir")
+    app_bundle = _require_abs_path(meta.get("app_bundle"), "app_bundle")
+    protected_roots, enclose_roots, case_ins = _protected_and_enclose_roots(home_res)
+    for p in (bin_dir, app_dir):
+        _ensure_not_symlink(p)
+        _check_not_protected_target(p, protected_roots, case_insensitive=case_ins, check_encloses=True)
+    if app_bundle != app_dir / "AGC Studio.app":
+        raise ReleaseError("INVALID_RECOVERY_TX", f"Unexpected app_bundle in tx_meta.json: {app_bundle}")
+    _ensure_not_symlink(app_bundle, "UNRECOGNIZED_APP_BUNDLE")
+    _check_not_protected_target(
+        app_bundle, protected_roots, case_insensitive=case_ins, check_encloses=True, enclose_roots=enclose_roots
+    )
+
+    tx_res = chosen_tx_dir.resolve()
+    raw_snap = meta.get("snap_path")
+    snap_path: Path | None = None
+    if raw_snap is not None:
+        snap_path = _require_abs_path(raw_snap, "snap_path")
+        _ensure_not_symlink(snap_path, "PROTECTED_PATH_VIOLATION")
+        if snap_path.resolve().parent != (home_res / "manifests").resolve():
+            raise ReleaseError("INVALID_RECOVERY_TX", f"Invalid snapshot path in tx_meta.json: {snap_path}")
+
+    raw_owned = meta.get("owned_temp_paths", [])
+    if not isinstance(raw_owned, list):
+        raise ReleaseError("INVALID_RECOVERY_TX", "owned_temp_paths in tx_meta.json must be a list.")
+    allowed_prefixes = _allowed_temp_prefixes(dir_tx_id)
+    owned_temps: list[str] = []
+    app_dir_res = app_dir.resolve()
+    for raw_t in raw_owned:
+        tp = _require_abs_path(raw_t, "owned_temp_path")
+        _ensure_not_symlink(tp, "INVALID_RECOVERY_TX")
+        if tp.parent.resolve() != app_dir_res or not any(tp.name.startswith(pref) for pref in allowed_prefixes):
+            raise ReleaseError("INVALID_RECOVERY_TX", f"Invalid temp path in tx_meta.json: {tp}")
+        _check_not_protected_target(
+            tp, protected_roots, case_insensitive=case_ins, check_encloses=True, enclose_roots=enclose_roots
+        )
+        owned_temps.append(str(tp))
+
+    raw_had_bundle = meta.get("had_bundle")
+    if not isinstance(raw_had_bundle, bool):
+        raise ReleaseError("INVALID_RECOVERY_TX", "had_bundle in tx_meta.json must be a boolean.")
+    had_bundle = raw_had_bundle
+    raw_bkp_bundle = meta.get("backup_bundle")
+    backup_bundle: Path | None = None
+    if raw_bkp_bundle is not None:
+        backup_bundle = _require_abs_path(raw_bkp_bundle, "backup_bundle")
+        _ensure_not_symlink(backup_bundle, "INVALID_RECOVERY_TX")
+        if not _is_within(backup_bundle.resolve(), tx_res, case_insensitive=case_ins):
+            raise ReleaseError("INVALID_RECOVERY_TX", f"Backup bundle escaped tx_dir: {backup_bundle}")
+
+    reconstructed_items: dict[str, Any] = {}
+    if tx_state == "pending":
+        if app_bundle.is_symlink() or app_bundle.exists():
+            _validate_app_bundle_paths(
+                app_bundle, protected_roots, case_insensitive=case_ins, enclose_roots=enclose_roots
+            )
+        if had_bundle:
+            if backup_bundle is None or not backup_bundle.is_dir() or backup_bundle.is_symlink():
+                raise ReleaseError("INVALID_RECOVERY_TX", f"Missing backup bundle in tx_meta.json: {backup_bundle}")
+            _validate_app_bundle_paths(
+                backup_bundle, protected_roots, case_insensitive=case_ins, enclose_roots=enclose_roots
+            )
+
+        items = meta.get("items")
+        if not isinstance(items, dict):
+            raise ReleaseError("INVALID_RECOVERY_TX", "tx_meta.json missing items mapping.")
+        expected_targets = {
+            "current": home_res / "current",
+            "manifest": home_res / "INSTALL_MANIFEST.json",
+            "agc": bin_dir.resolve() / "agc",
+            "agc_studio": bin_dir.resolve() / "agc-studio",
+            "command": home_res / "AGC Studio.command",
+        }
+        if snap_path is not None:
+            expected_targets["snapshot"] = snap_path
+        else:
+            if items.get("snapshot") is not None:
+                raise ReleaseError("INVALID_RECOVERY_TX", "Unexpected snapshot item when snap_path is null.")
+
+        files_res = (tx_res / "files").resolve()
+        for k in ("current", "manifest", "agc", "agc_studio", "command", "snapshot"):
+            st = items.get(k)
+            if st is None:
+                if k in expected_targets:
+                    raise ReleaseError("INVALID_RECOVERY_TX", f"Missing item state for {k} in tx_meta.json")
+                reconstructed_items[k] = None
+                continue
+            if not isinstance(st, dict):
+                raise ReleaseError("INVALID_RECOVERY_TX", f"Invalid item state for {k} in tx_meta.json")
+            kind = st.get("kind")
+            if kind not in _VALID_ITEM_KINDS:
+                raise ReleaseError("INVALID_RECOVERY_TX", f"Unsupported item kind for {k}: {kind!r}")
+            item_path = _require_abs_path(st.get("path"), f"items.{k}.path")
+            if item_path != expected_targets[k]:
+                raise ReleaseError("INVALID_RECOVERY_TX", f"Item {k} path mismatch in tx_meta.json")
+            if k != "current" and item_path.is_dir() and not item_path.is_symlink():
+                raise ReleaseError("INVALID_RECOVERY_TX", f"Refusing recovery over unexpected directory at {item_path}")
+            if k == "current":
+                if kind == "file" or (item_path.is_dir() and not item_path.is_symlink()):
+                    raise ReleaseError("INVALID_RECOVERY_TX", f"Invalid current state/destination at {item_path}")
+            bkp_f = st.get("backup_file")
+            sym_t = st.get("symlink_target")
+            mode_val = st.get("mode")
+            if kind == "file":
+                bkp_p = _require_abs_path(bkp_f, f"items.{k}.backup_file")
+                _ensure_not_symlink(bkp_p, "INVALID_RECOVERY_TX")
+                if bkp_p.parent.resolve() != files_res or not bkp_p.is_file():
+                    raise ReleaseError("INVALID_RECOVERY_TX", f"Missing or invalid backup file for {k}: {bkp_p}")
+                if mode_val is not None and (isinstance(mode_val, bool) or not isinstance(mode_val, int) or not (0 <= mode_val <= 0o777)):
+                    raise ReleaseError("INVALID_RECOVERY_TX", f"Invalid file mode for {k}: {mode_val!r}")
+            elif kind == "symlink":
+                if not isinstance(sym_t, str) or not sym_t:
+                    raise ReleaseError("INVALID_RECOVERY_TX", f"Invalid symlink_target for {k}: {sym_t!r}")
+            else:  # absent
+                if bkp_f is not None or sym_t is not None:
+                    raise ReleaseError("INVALID_RECOVERY_TX", f"Absent item {k} must not include backup_file or symlink_target")
+            reconstructed_items[k] = dict(st)
+
+    tx: dict[str, Any] = {
+        "tx_id": dir_tx_id,
+        "state": tx_state,
+        "tx_dir": chosen_tx_dir,
+        "had_bundle": had_bundle,
+        "backup_bundle": backup_bundle,
+        "owned_temp_paths": owned_temps,
+        "snap_path": snap_path,
+        "agc_home": home_res,
+        "bin_dir": bin_dir.resolve(),
+        "app_dir": app_dir_res,
+        "app_bundle": app_bundle,
+        **reconstructed_items,
+    }
+    return str(tx_state), tx
+
+
+def _resolve_or_block_pending_transactions(agc_home: Path) -> None:
+    if not agc_home.exists():
+        return
+    _ensure_not_symlink(agc_home)
+    for cand in sorted(agc_home.iterdir()):
+        if not cand.name.startswith(".release-tx-"):
+            continue
+        if cand.is_symlink() or not cand.is_dir():
+            raise ReleaseError(
+                "PENDING_TRANSACTION_EXISTS",
+                f"Invalid pending release transaction artifact at {cand}; inspect and clean before continuing.",
+            )
+        try:
+            tx_state, tx = _load_and_validate_tx_dir(agc_home, cand)
+        except ReleaseError as exc:
+            raise ReleaseError(
+                "PENDING_TRANSACTION_EXISTS",
+                f"Unresolved transaction journal at {cand} ({exc.reason}: {exc.detail}); run 'agc-release.py recover' first.",
+            ) from exc
+        if tx_state == "committed":
+            _cleanup_tx_state(tx)
+        else:
+            raise ReleaseError(
+                "PENDING_TRANSACTION_EXISTS",
+                f"Pending incomplete transaction journal at {cand}; run 'agc-release.py recover' before mutating releases.",
+            )
+
+
 def recover_tx(agc_home: Path, tx_dir: Path | None = None) -> dict[str, Any]:
     """Recover an incomplete release transaction strictly from persisted disk metadata."""
     with _acquire_release_lock(agc_home):
         _ensure_not_symlink(agc_home)
         home_res = agc_home.resolve()
         if tx_dir is not None:
-            _ensure_not_symlink(tx_dir, "INVALID_RECOVERY_TX")
-            if not tx_dir.is_dir() or tx_dir.parent.resolve() != home_res or not tx_dir.name.startswith(".release-tx-"):
-                raise ReleaseError("INVALID_RECOVERY_TX", f"Invalid recovery transaction dir: {tx_dir}")
             chosen_tx_dir = tx_dir
         else:
-            cands = sorted(
-                p for p in agc_home.iterdir()
-                if p.name.startswith(".release-tx-") and p.is_dir() and not p.is_symlink()
-            )
+            cands = sorted(p for p in agc_home.iterdir() if p.name.startswith(".release-tx-"))
             if not cands:
                 raise ReleaseError("NO_PENDING_TRANSACTION", f"No pending .release-tx-* directory under {agc_home}")
             if len(cands) > 1:
@@ -1242,106 +1495,16 @@ def recover_tx(agc_home: Path, tx_dir: Path | None = None) -> dict[str, Any]:
                 )
             chosen_tx_dir = cands[0]
 
-        meta_path = chosen_tx_dir / "tx_meta.json"
-        if not meta_path.is_file() or meta_path.is_symlink():
-            raise ReleaseError("INVALID_RECOVERY_TX", f"Missing tx_meta.json under {chosen_tx_dir}")
-        meta = _read_json_dict(meta_path)
-        if meta.get("schema_version") != 1:
-            raise ReleaseError("INVALID_RECOVERY_TX", f"Unsupported tx_meta.json schema in {meta_path}")
+        tx_state, tx = _load_and_validate_tx_dir(agc_home, chosen_tx_dir)
+        if tx_state == "committed":
+            _cleanup_tx_state(tx)
+            return {
+                "status": "CLEANED_COMMITTED_TX",
+                "tx_dir": str(chosen_tx_dir),
+                "agc_home": str(home_res),
+                "app_dir": str(tx["app_dir"]),
+            }
 
-        meta_home = Path(str(meta.get("agc_home", "")))
-        if meta_home.resolve() != home_res and not _same_existing_dir(meta_home, agc_home):
-            raise ReleaseError("INVALID_RECOVERY_TX", f"Transaction agc_home {meta_home} != {agc_home}")
-
-        bin_dir = Path(str(meta.get("bin_dir", "")))
-        app_dir = Path(str(meta.get("app_dir", "")))
-        app_bundle = Path(str(meta.get("app_bundle", "")))
-        protected_roots, enclose_roots, case_ins = _protected_and_enclose_roots(agc_home)
-        for p in (bin_dir, app_dir):
-            _ensure_not_symlink(p)
-            _check_not_protected_target(p, protected_roots, case_insensitive=case_ins, check_encloses=True)
-        if app_bundle != app_dir / "AGC Studio.app":
-            raise ReleaseError("INVALID_RECOVERY_TX", f"Unexpected app_bundle in tx_meta.json: {app_bundle}")
-        _ensure_not_symlink(app_bundle, "UNRECOGNIZED_APP_BUNDLE")
-        _check_not_protected_target(
-            app_bundle, protected_roots, case_insensitive=case_ins, check_encloses=True, enclose_roots=enclose_roots
-        )
-
-        tx_res = chosen_tx_dir.resolve()
-        raw_snap = meta.get("snap_path")
-        snap_path: Path | None = None
-        if raw_snap is not None:
-            snap_path = Path(str(raw_snap))
-            _ensure_not_symlink(snap_path, "PROTECTED_PATH_VIOLATION")
-            if snap_path.resolve().parent != (agc_home / "manifests").resolve():
-                raise ReleaseError("INVALID_RECOVERY_TX", f"Invalid snapshot path in tx_meta.json: {snap_path}")
-
-        raw_bkp_bundle = meta.get("backup_bundle")
-        backup_bundle: Path | None = None
-        if raw_bkp_bundle is not None:
-            backup_bundle = Path(str(raw_bkp_bundle))
-            _ensure_not_symlink(backup_bundle, "INVALID_RECOVERY_TX")
-            if not _is_within(backup_bundle.resolve(), tx_res, case_insensitive=case_ins):
-                raise ReleaseError("INVALID_RECOVERY_TX", f"Backup bundle escaped tx_dir: {backup_bundle}")
-
-        items = meta.get("items")
-        if not isinstance(items, dict):
-            raise ReleaseError("INVALID_RECOVERY_TX", "tx_meta.json missing items mapping.")
-        expected_targets = {
-            "current": agc_home / "current",
-            "manifest": agc_home / "INSTALL_MANIFEST.json",
-            "agc": bin_dir / "agc",
-            "agc_studio": bin_dir / "agc-studio",
-            "command": agc_home / "AGC Studio.command",
-        }
-        if snap_path is not None:
-            expected_targets["snapshot"] = snap_path
-
-        reconstructed_items: dict[str, Any] = {}
-        for k in ("current", "manifest", "agc", "agc_studio", "command", "snapshot"):
-            st = items.get(k)
-            if st is None:
-                if k in expected_targets:
-                    raise ReleaseError("INVALID_RECOVERY_TX", f"Missing item state for {k} in tx_meta.json")
-                reconstructed_items[k] = None
-                continue
-            if not isinstance(st, dict) or "kind" not in st:
-                raise ReleaseError("INVALID_RECOVERY_TX", f"Invalid item state for {k} in tx_meta.json")
-            if k in expected_targets and Path(str(st.get("path", ""))) != expected_targets[k]:
-                raise ReleaseError("INVALID_RECOVERY_TX", f"Item {k} path mismatch in tx_meta.json")
-            bkp_f = st.get("backup_file")
-            if bkp_f is not None:
-                bkp_p = Path(str(bkp_f))
-                _ensure_not_symlink(bkp_p, "INVALID_RECOVERY_TX")
-                if not _is_within(bkp_p.resolve(), tx_res, case_insensitive=case_ins):
-                    raise ReleaseError("INVALID_RECOVERY_TX", f"Backup file escaped tx_dir: {bkp_p}")
-            reconstructed_items[k] = dict(st)
-
-        owned_temps: list[str] = []
-        app_dir_res = app_dir.resolve()
-        for raw_t in meta.get("owned_temp_paths", []) or []:
-            tp = Path(str(raw_t))
-            _ensure_not_symlink(tp, "INVALID_RECOVERY_TX")
-            if tp.parent.resolve() != app_dir_res or not tp.name.startswith(".AGC Studio.app."):
-                raise ReleaseError("INVALID_RECOVERY_TX", f"Invalid temp path in tx_meta.json: {tp}")
-            _check_not_protected_target(
-                tp, protected_roots, case_insensitive=case_ins, check_encloses=True, enclose_roots=enclose_roots
-            )
-            owned_temps.append(str(tp))
-
-        tx: dict[str, Any] = {
-            "tx_id": str(meta.get("tx_id") or chosen_tx_dir.name.removeprefix(".release-tx-")),
-            "tx_dir": chosen_tx_dir,
-            "had_bundle": bool(meta.get("had_bundle")),
-            "backup_bundle": backup_bundle,
-            "owned_temp_paths": owned_temps,
-            "snap_path": snap_path,
-            "agc_home": agc_home,
-            "bin_dir": bin_dir,
-            "app_dir": app_dir,
-            "app_bundle": app_bundle,
-            **reconstructed_items,
-        }
         rec_errs = _restore_tx_state(tx)
         if rec_errs:
             raise ReleaseError(
@@ -1352,8 +1515,8 @@ def recover_tx(agc_home: Path, tx_dir: Path | None = None) -> dict[str, Any]:
         return {
             "status": "RECOVERED",
             "tx_dir": str(chosen_tx_dir),
-            "agc_home": str(agc_home),
-            "app_dir": str(app_dir),
+            "agc_home": str(home_res),
+            "app_dir": str(tx["app_dir"]),
         }
 
 

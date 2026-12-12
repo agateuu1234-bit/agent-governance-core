@@ -1138,6 +1138,49 @@ class SkillsManagerTests(unittest.TestCase):
             self.assertTrue(concurrent_inspect.is_dir())
         shutil.rmtree(concurrent_inspect, ignore_errors=True)
 
+        # 4e. R5 Major 6 & Minor 2:
+        #     - Interrupted uninstall(keep_backup=False) leaves only .undo-uninstall-* -> next write lock restores skill instead of deleting!
+        #     - Interrupted update leaves new target_dir and lock-matching .undo-* -> next write lock retains .undo-*!
+        #     - Displaced dangling symlink at skills/<name> is immediately cleaned from .agc-staging on completion.
+        with mock.patch("agc_core.skills_manager._save_lockfile", side_effect=OSError("crash before lockfile")):
+            real_replace = skills_manager.os.replace
+
+            def _skip_restore_replace(src_p, dst_p):
+                if ".undo-uninstall-guard-skill-" in str(src_p):
+                    raise OSError("crash before undo restore")
+                return real_replace(src_p, dst_p)
+
+            with mock.patch("agc_core.skills_manager.os.replace", side_effect=_skip_restore_replace):
+                with self.assertRaises(OSError):
+                    skills_manager.uninstall_skill(self.lib, roots, "guard-skill", keep_backup=False)
+        self.assertFalse((self.lib / "skills" / "guard-skill").exists())
+        self.assertTrue(list((self.lib / ".agc-staging").glob(".undo-uninstall-guard-skill-*")))
+        with skills_manager._library_write_lock(self.lib):
+            pass
+        self.assertTrue((self.lib / "skills" / "guard-skill").is_dir())
+        self.assertEqual(skills_manager.verify_skills(self.lib, roots, None)[0], 0)
+
+        # Interrupted update where live target holds uncommitted new dir and .undo holds lock-matching dir -> retained across lock
+        guard_live = self.lib / "skills" / "guard-skill"
+        staged_uncomm = self.lib / ".agc-staging" / ".undo-guard-skill-deadbe"
+        shutil.copytree(guard_live, staged_uncomm)
+        (guard_live / "SKILL.md").write_text("---\nname: guard-skill\ndescription: Uncommitted.\nversion: 9.9.9\n---\n", encoding="utf-8")
+        with skills_manager._library_write_lock(self.lib):
+            self.assertTrue(staged_uncomm.is_dir())
+        shutil.rmtree(guard_live)
+        os.replace(staged_uncomm, guard_live)
+        self.assertEqual(skills_manager.verify_skills(self.lib, roots, None)[0], 0)
+
+        # Dangling symlink at skills/<name> displaced on install is immediately cleaned (not left under .agc-staging)
+        dangling_src = Path(self.tmp) / "dangling_src"
+        (dangling_src / "dangle-sk").mkdir(parents=True)
+        (dangling_src / "dangle-sk" / "LICENSE").write_text("MIT License\n", encoding="utf-8")
+        (dangling_src / "dangle-sk" / "SKILL.md").write_text("---\nname: dangle-sk\ndescription: Dangle.\nversion: 1.0.0\n---\n", encoding="utf-8")
+        (self.lib / "skills" / "dangle-sk").symlink_to(Path(self.tmp) / "nonexistent-dangle-target")
+        inst_d = skills_manager.install_skill(self.lib, roots, str(dangling_src), "dangle-sk")
+        self.assertEqual(inst_d["status"], "INSTALLED")
+        self.assertEqual(list((self.lib / ".agc-staging").glob(".undo-*")), [])
+
 
 if __name__ == "__main__":
     unittest.main()

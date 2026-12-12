@@ -692,8 +692,180 @@ class InstallPreviewRollbackTests(unittest.TestCase):
             w_home / "AGC Studio.command",
             w_app / "AGC Studio.app" / "Contents" / "MacOS" / "agc-studio-launcher",
         ):
-            out_v = subprocess.run([str(launcher_path), "--version"], capture_output=True, text=True, env=w_env, check=True)
+            out_v = subprocess.run([str(launcher_path), "--version", "--extra-ignored"], capture_output=True, text=True, env=w_env, check=True)
             self.assertIn(__version__, out_v.stdout, launcher_path)
+
+        # R5 Majors 1-3 & Minor 1:
+        # 1) Relative paths passed from cwd A persist as absolute paths -> recover works from a DIFFERENT cwd B
+        #    AND preserves exact root dir mode (0o750) + raw symlink spelling (e.g. "./../Info.plist")
+        r5_root = root / "r5_cases"
+        cwd_a = r5_root / "cwd_a"
+        cwd_b = r5_root / "cwd_b"
+        cwd_a.mkdir(parents=True)
+        cwd_b.mkdir(parents=True)
+        rel_agc_home = Path("rel_home")
+        rel_bin_dir = Path("rel_bin")
+        rel_app_dir = Path("rel_app")
+        r5_home = cwd_a / rel_agc_home
+        r5_bin = cwd_a / rel_bin_dir
+        r5_app = cwd_a / rel_app_dir
+        shutil.copytree(agc_home / "releases" / "v0.3-649cb90", r5_home / "releases" / "v0.3-649cb90")
+        shutil.copytree(agc_home / "releases" / "v0.3.1-testsha", r5_home / "releases" / "v0.3.1-testsha")
+        shutil.copytree(lib_dir, r5_home / "library")
+        r5_common = ["--agc-home", str(rel_agc_home), "--bin-dir", str(rel_bin_dir), "--app-dir", str(rel_app_dir)]
+        subprocess.run(
+            [sys.executable, str(rel_script), *r5_common, "activate", "--release", "v0.3-649cb90", "--commit", "649cb90"],
+            cwd=cwd_a, capture_output=True, text=True, check=True,
+        )
+        r5_bundle = r5_app / "AGC Studio.app"
+        (r5_bundle / "Contents" / "Resources").mkdir(parents=True, exist_ok=True)
+        raw_link = r5_bundle / "Contents" / "Resources" / "raw_link"
+        raw_link.symlink_to("./../Info.plist")
+        os.chmod(r5_bundle, 0o750)
+        os.chmod(r5_bin / "agc", 0o750)
+        pre_r5_manifest = (r5_home / "INSTALL_MANIFEST.json").read_bytes()
+
+        # Interrupted activation before manifest publication (tx remains "state": "pending")
+        real_r5_atomic_bytes = rel_mod._atomic_write_bytes
+
+        def _fault_r5_manifest(p: Path, data: bytes, mode: int | None = None) -> None:
+            if p == (r5_home / "INSTALL_MANIFEST.json") and b"v0.3.1-testsha" in data:
+                raise OSError("injected manifest write fault")
+            real_r5_atomic_bytes(p, data, mode=mode)
+
+        with mock.patch.object(rel_mod, "_atomic_write_bytes", side_effect=_fault_r5_manifest):
+            with mock.patch.object(rel_mod, "_cleanup_tx_state"):  # simulate SIGKILL / incomplete restore leaving pending journal
+                with mock.patch.object(rel_mod, "_restore_tx_state", return_value=["simulated restore interruption"]):
+                    with self.assertRaises(rel_mod.ReleaseError) as pend_ctx:
+                        rel_mod.activate_release(r5_home, r5_bin, r5_app, "v0.3.1-testsha", commit="deadbeef")
+                    self.assertEqual(pend_ctx.exception.reason, "RELEASE_RECOVERY_INCOMPLETE")
+
+        # While pending journal exists, subsequent activate/rollback must fail closed with PENDING_TRANSACTION_EXISTS
+        blocked_act = subprocess.run(
+            [sys.executable, str(rel_script), "--agc-home", str(r5_home), "--bin-dir", str(r5_bin), "--app-dir", str(r5_app),
+             "activate", "--release", "v0.3.1-testsha", "--commit", "deadbeef"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(blocked_act.returncode, 1)
+        self.assertIn("PENDING_TRANSACTION_EXISTS", blocked_act.stderr)
+
+        # Fresh-process recover from DIFFERENT cwd_b using relative journal paths recorded from cwd_a -> recovers & preserves root mode + raw symlink!
+        # Also test cwd_a relative _capture_tx_state journal directly:
+        r5_pending_tx = list(r5_home.glob(".release-tx-*"))[0]
+        rec_diff_cwd = subprocess.run(
+            [sys.executable, str(rel_script), "--agc-home", str(r5_home), "recover", "--tx-dir", str(r5_pending_tx)],
+            cwd=cwd_b, capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(json.loads(rec_diff_cwd.stdout)["status"], "RECOVERED")
+        self.assertEqual((r5_home / "INSTALL_MANIFEST.json").read_bytes(), pre_r5_manifest)
+        self.assertEqual(os.lstat(r5_bundle).st_mode & 0o777, 0o750)
+        self.assertEqual(os.readlink(raw_link), "./../Info.plist")
+
+        # Capture a pending tx using RELATIVE Path objects from cwd_a, then run recover from cwd_b
+        old_cwd = os.getcwd()
+        try:
+            os.chdir(cwd_a)
+            rel_tx = rel_mod._capture_tx_state(rel_agc_home, rel_bin_dir, rel_app_dir)
+            rel_tx_meta = json.loads((rel_tx["tx_dir"] / "tx_meta.json").read_text(encoding="utf-8"))
+            self.assertTrue(Path(rel_tx_meta["bin_dir"]).is_absolute())
+            self.assertTrue(Path(rel_tx_meta["app_dir"]).is_absolute())
+            self.assertEqual(rel_tx_meta["state"], "pending")
+        finally:
+            os.chdir(old_cwd)
+        rec_rel_cwd_b = subprocess.run(
+            [sys.executable, str(rel_script), "--agc-home", str(r5_home), "recover"],
+            cwd=cwd_b, capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(json.loads(rec_rel_cwd_b.stdout)["status"], "RECOVERED")
+
+        # Malformed journals rejected BEFORE any writes, leaving live state & siblings intact:
+        r5_sib = r5_app / ".AGC Studio.app.stage-other"
+        r5_sib.mkdir(parents=True)
+        (r5_sib / "keep.txt").write_text("intact\n", encoding="utf-8")
+        os.chmod(r5_home / "INSTALL_MANIFEST.json", 0o600)
+        valid_base_tx = rel_mod._capture_tx_state(r5_home, r5_bin, r5_app)
+        valid_meta_bytes = (valid_base_tx["tx_dir"] / "tx_meta.json").read_bytes()
+        valid_meta = json.loads(valid_meta_bytes)
+        bad_tx_cases: list[tuple[str, dict]] = []
+        # 1) relative destination
+        m1 = json.loads(valid_meta_bytes)
+        m1["bin_dir"] = "rel_bin"
+        bad_tx_cases.append(("relative_bin_dir", m1))
+        # 2) invalid kind
+        m2 = json.loads(valid_meta_bytes)
+        m2["items"]["agc"] = {"kind": "bogus", "path": str((r5_bin / "agc").resolve())}
+        bad_tx_cases.append(("bad_kind", m2))
+        # 3) temp path not owned by tx_id
+        m3 = json.loads(valid_meta_bytes)
+        m3["owned_temp_paths"] = [str(r5_sib.resolve())]
+        bad_tx_cases.append(("foreign_temp", m3))
+        # 4) absent state pointing at an existing directory (simulated at bin_dir/agc-studio)
+        unexp_studio_dir = r5_bin / "agc-studio"
+        shutil.copy2(unexp_studio_dir, r5_home / "saved_studio_bin")
+        unexp_studio_dir.unlink()
+        unexp_studio_dir.mkdir()
+        m4 = json.loads(valid_meta_bytes)
+        m4["items"]["agc_studio"] = {"kind": "absent", "path": str(unexp_studio_dir.resolve()), "symlink_target": None, "mode": None, "backup_file": None}
+        bad_tx_cases.append(("absent_dir", m4))
+        for label, bad_meta in bad_tx_cases:
+            (valid_base_tx["tx_dir"] / "tx_meta.json").write_text(json.dumps(bad_meta), encoding="utf-8")
+            bad_rec = subprocess.run(
+                [sys.executable, str(rel_script), "--agc-home", str(r5_home), "recover"],
+                cwd=cwd_b, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(bad_rec.returncode, 1, label)
+            self.assertIn("INVALID_RECOVERY_TX", bad_rec.stderr, label)
+            self.assertEqual((r5_sib / "keep.txt").read_text(encoding="utf-8"), "intact\n", label)
+            self.assertEqual((r5_home / "INSTALL_MANIFEST.json").read_bytes(), pre_r5_manifest, label)
+        unexp_studio_dir.rmdir()
+        shutil.move(str(r5_home / "saved_studio_bin"), str(unexp_studio_dir))
+        (valid_base_tx["tx_dir"] / "tx_meta.json").write_bytes(valid_meta_bytes)
+        subprocess.run(
+            [sys.executable, str(rel_script), "--agc-home", str(r5_home), "recover"],
+            cwd=cwd_b, capture_output=True, text=True, check=True,
+        )
+
+        # Interruption AFTER successful verification (journal committed) -> recover cleans journal WITHOUT reverting v0.3.1,
+        # and a committed journal left on disk is cleaned cleanly by subsequent rollback/activate!
+        with mock.patch.object(rel_mod, "_cleanup_tx_state", side_effect=RuntimeError("cleanup crash")):
+            with self.assertRaises(RuntimeError):
+                rel_mod.activate_release(r5_home, r5_bin, r5_app, "v0.3.1-testsha", commit="deadbeef")
+        committed_rec = subprocess.run(
+            [sys.executable, str(rel_script), "--agc-home", str(r5_home), "recover"],
+            cwd=cwd_b, capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(json.loads(committed_rec.stdout)["status"], "CLEANED_COMMITTED_TX")
+        self.assertEqual((r5_home / "current").resolve(), (r5_home / "releases" / "v0.3.1-testsha").resolve())
+        self.assertEqual(list(r5_home.glob(".release-tx-*")), [])
+
+        with mock.patch.object(rel_mod, "_cleanup_tx_state", side_effect=RuntimeError("cleanup crash 2")):
+            with self.assertRaises(RuntimeError):
+                rel_mod.rollback_release(r5_home, r5_bin, r5_app, "v0.3-649cb90")
+        # Next activate sweeps the committed journal automatically and succeeds!
+        post_comm = subprocess.run(
+            [sys.executable, str(rel_script), "--agc-home", str(r5_home), "--bin-dir", str(r5_bin), "--app-dir", str(r5_app),
+             "activate", "--release", "v0.3.1-testsha", "--commit", "deadbeef"],
+            capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(json.loads(post_comm.stdout)["status"], "ACTIVATED")
+        self.assertEqual(list(r5_home.glob(".release-tx-*")), [])
+
+        # R5 Major 2: native exchange unavailable fails closed with ATOMIC_EXCHANGE_UNSUPPORTED
+        with mock.patch.object(rel_mod.sys, "platform", "unknown"):
+            with self.assertRaises(rel_mod.ReleaseError) as swap_unsup:
+                rel_mod._atomic_swap_dirs(r5_bundle, r5_bundle)
+            self.assertEqual(swap_unsup.exception.reason, "ATOMIC_EXCHANGE_UNSUPPORTED")
+
+        # R5 Major 3: conflicting historical reseed via snapshot fails closed with RELEASE_IDENTITY_MISMATCH
+        snap_022_file = agc_home / "manifests" / "v0.2.2-9c97910.json"
+        snap_022_before = snap_022_file.read_bytes()
+        reseed_conflict = subprocess.run(
+            [sys.executable, str(rel_script), *common, "snapshot", "--release", "v0.2.2-9c97910", "--version", "0.2.2", "--commit", "deadbeef"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(reseed_conflict.returncode, 1)
+        self.assertIn("RELEASE_IDENTITY_MISMATCH", reseed_conflict.stderr)
+        self.assertEqual(snap_022_file.read_bytes(), snap_022_before)
 
 
 if __name__ == "__main__":

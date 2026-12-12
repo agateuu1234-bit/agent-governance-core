@@ -234,15 +234,12 @@ def _kill_proc_group(proc: subprocess.Popen[bytes]) -> None:
             pass
 
 
-def _read_git_diff(path: Path) -> str | None:
-    if not path.exists():
-        return None
+def _probe_git_diff_blob_sizes(git_bin: str, path: Path) -> str | None:
     try:
         if path.is_file() and path.stat().st_size > MAX_READ_BYTES:
-            return None
+            return "DOCUMENT_EXCEEDS_PREVIEW_BUDGET"
     except OSError:
-        return None
-    git_bin = "/usr/bin/git" if Path("/usr/bin/git").is_file() else "git"
+        return "GIT_DIFF_SIZE_PROBE_FAILED"
     try:
         ls_res = subprocess.run(
             [git_bin, "-C", str(path.parent), "ls-files", "-s", "--", str(path)],
@@ -251,21 +248,47 @@ def _read_git_diff(path: Path) -> str | None:
             timeout=GIT_TIMEOUT_S,
             check=False,
         )
-        ls_line = (ls_res.stdout or "").strip().splitlines()
-        if ls_res.returncode == 0 and ls_line:
-            parts = ls_line[0].split()
-            if len(parts) >= 2:
-                sz_res = subprocess.run(
-                    [git_bin, "-C", str(path.parent), "cat-file", "-s", parts[1]],
-                    capture_output=True,
-                    text=True,
-                    timeout=GIT_TIMEOUT_S,
-                    check=False,
-                )
-                if sz_res.returncode == 0 and int((sz_res.stdout or "0").strip()) > MAX_READ_BYTES:
-                    return None
-    except (OSError, ValueError, subprocess.SubprocessError):
-        pass
+    except (OSError, subprocess.SubprocessError):
+        return "GIT_DIFF_SIZE_PROBE_FAILED"
+    if ls_res.returncode != 0:
+        return "GIT_DIFF_SIZE_PROBE_FAILED"
+    ls_lines = [line for line in (ls_res.stdout or "").splitlines() if line.strip()]
+    if not ls_lines:
+        return "NOT_TRACKED_IN_INDEX"
+    oids: list[str] = []
+    for line in ls_lines:
+        parts = line.split()
+        if len(parts) < 2:
+            return "GIT_DIFF_SIZE_PROBE_FAILED"
+        if parts[1] not in oids:
+            oids.append(parts[1])
+    for oid in oids:
+        try:
+            sz_res = subprocess.run(
+                [git_bin, "-C", str(path.parent), "cat-file", "-s", oid],
+                capture_output=True,
+                text=True,
+                timeout=GIT_TIMEOUT_S,
+                check=False,
+            )
+            if sz_res.returncode != 0:
+                return "GIT_DIFF_SIZE_PROBE_FAILED"
+            if int((sz_res.stdout or "").strip()) > MAX_READ_BYTES:
+                return "DOCUMENT_EXCEEDS_PREVIEW_BUDGET"
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return "GIT_DIFF_SIZE_PROBE_FAILED"
+    return None
+
+
+def _read_git_diff_with_reason(path: Path) -> tuple[str | None, str | None]:
+    if not path.exists():
+        return None, None
+    git_bin = "/usr/bin/git" if Path("/usr/bin/git").is_file() else "git"
+    probe_reason = _probe_git_diff_blob_sizes(git_bin, path)
+    if probe_reason == "NOT_TRACKED_IN_INDEX":
+        return None, None
+    if probe_reason is not None:
+        return None, probe_reason
     proc: subprocess.Popen[bytes] | None = None
     sel: selectors.BaseSelector | None = None
     try:
@@ -276,7 +299,7 @@ def _read_git_diff(path: Path) -> str | None:
             start_new_session=True,
         )
         if proc.stdout is None:
-            return None
+            return None, "GIT_DIFF_READ_FAILED"
         fd = proc.stdout.fileno()
         os.set_blocking(fd, False)
         sel = selectors.DefaultSelector()
@@ -310,23 +333,23 @@ def _read_git_diff(path: Path) -> str | None:
         if truncated:
             _kill_proc_group(proc)
             text = bytes(buf[:MAX_READ_BYTES]).decode("utf-8", errors="replace")
-            return (text + "\n... [diff preview truncated]") if text.strip() else None
+            return ((text + "\n... [diff preview truncated]") if text.strip() else None), None
         if timed_out:
             _kill_proc_group(proc)
-            return None
+            return None, "GIT_DIFF_TIMEOUT"
         rem = max(0.05, deadline - time.monotonic())
         try:
             proc.wait(timeout=rem)
         except subprocess.TimeoutExpired:
             _kill_proc_group(proc)
-            return None
+            return None, "GIT_DIFF_TIMEOUT"
         if proc.returncode == 0 and buf:
             text = bytes(buf).decode("utf-8", errors="replace")
-            return text if text.strip() else None
+            return (text if text.strip() else None), None
     except (OSError, subprocess.SubprocessError):
         if proc is not None and proc.poll() is None:
             _kill_proc_group(proc)
-        return None
+        return None, "GIT_DIFF_READ_FAILED"
     finally:
         if sel is not None:
             try:
@@ -338,7 +361,12 @@ def _read_git_diff(path: Path) -> str | None:
                 proc.stdout.close()
             except OSError:
                 pass
-    return None
+    return None, None
+
+
+def _read_git_diff(path: Path) -> str | None:
+    diff_text, _ = _read_git_diff_with_reason(path)
+    return diff_text
 
 
 def inspect_manifest_summary(manifest_path: Path | None) -> tuple[dict[str, Any] | None, str | None]:
@@ -837,12 +865,17 @@ def read_whitelisted_gov_file(
     if not target.is_file():
         raise AgcBlockedError("DOC_NOT_FOUND", doc_id=doc_id)
     content, truncated, digest = read_bounded_text_preview_with_hash(target)
+    git_diff_omitted_reason: str | None = None
     if truncated:
         git_meta = _read_git_meta(target, skip_content_status=True)
         git_diff = None
+        git_diff_omitted_reason = "DOCUMENT_EXCEEDS_PREVIEW_BUDGET"
     else:
         git_meta = _read_git_meta(target)
-        git_diff = _read_git_diff(target)
+        if git_meta is not None:
+            git_diff, git_diff_omitted_reason = _read_git_diff_with_reason(target)
+        else:
+            git_diff = None
     out_doc: dict[str, Any] = {
         "status": "OK",
         "id": doc_id,
@@ -856,8 +889,8 @@ def read_whitelisted_gov_file(
         "git": git_meta,
         "git_diff": git_diff,
     }
-    if truncated:
-        out_doc["git_diff_omitted_reason"] = "DOCUMENT_EXCEEDS_PREVIEW_BUDGET"
+    if git_diff_omitted_reason is not None:
+        out_doc["git_diff_omitted_reason"] = git_diff_omitted_reason
     return out_doc
 
 

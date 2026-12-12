@@ -110,15 +110,61 @@ def _remove_entry(path: Path) -> None:
         pass
 
 
+_UNDO_ENTRY_RE = re.compile(r"^\.undo-(?:uninstall-)?([a-z0-9][a-z0-9._-]{0,63})-[0-9a-f]{6}$")
+
+
 def _sweep_write_staging(lib_dir: Path) -> None:
     staging_root = lib_dir / ".agc-staging"
-    if staging_root.is_dir() and not staging_root.is_symlink():
-        try:
-            for child in list(staging_root.iterdir()):
-                if child.name.startswith(("install-", "update-", ".stage-", ".undo-")):
+    if not staging_root.is_dir() or staging_root.is_symlink():
+        return
+    lock: dict[str, dict[str, Any]] | None = None
+    lock_checked = False
+    try:
+        children = list(staging_root.iterdir())
+    except OSError:
+        return
+    for child in children:
+        if child.name.startswith(("install-", "update-", ".stage-")):
+            _remove_entry(child)
+            continue
+        if not child.name.startswith(".undo-"):
+            continue
+        if not lock_checked:
+            lock_checked = True
+            try:
+                lock = load_lockfile(lib_dir)
+            except AgcBlockedError:
+                lock = None
+        if lock is None:
+            continue
+        m = _UNDO_ENTRY_RE.match(child.name)
+        if not m:
+            continue
+        skill_name = m.group(1)
+        target_dir = lib_dir / "skills" / skill_name
+        if skill_name in lock:
+            exp_hash = lock[skill_name].get("package_sha256")
+            if not _entry_present(target_dir):
+                if child.is_dir() and not child.is_symlink() and exp_hash:
+                    try:
+                        undo_hash, _ = compute_package_hash(child, limit_root=staging_root)
+                    except AgcBlockedError:
+                        continue
+                    if undo_hash == exp_hash:
+                        target_dir.parent.mkdir(parents=True, exist_ok=True)
+                        try:
+                            os.replace(child, target_dir)
+                        except OSError:
+                            pass
+            elif target_dir.is_dir() and not target_dir.is_symlink() and exp_hash:
+                try:
+                    live_hash, _ = compute_package_hash(target_dir, limit_root=lib_dir / "skills")
+                except AgcBlockedError:
+                    continue
+                if live_hash == exp_hash:
                     _remove_entry(child)
-        except OSError:
-            pass
+        else:
+            _remove_entry(child)
 
 
 @contextmanager
@@ -152,10 +198,13 @@ def _library_write_lock(lib_dir: Path, timeout_s: float = 5.0) -> Iterator[None]
 
 
 def _rmtree_collect_warnings(path: Path, warnings: list[str]) -> None:
-    if not path.exists():
+    if not _entry_present(path):
         return
     try:
-        shutil.rmtree(path)
+        if path.is_symlink() or not path.is_dir():
+            path.unlink()
+        else:
+            shutil.rmtree(path)
     except OSError as exc:
         warnings.append(f"{path}: {exc}")
 
@@ -1245,8 +1294,8 @@ def rollback_skill(
         for old_dir in prune_paths:
             _rmtree_collect_warnings(old_dir, cleanup_warnings)
         quarantined_unverified_path: str | None = None
-        if undo_dir and undo_dir.exists():
-            if active_verified:
+        if undo_dir and _entry_present(undo_dir):
+            if active_verified or undo_dir.is_symlink():
                 _rmtree_collect_warnings(undo_dir, cleanup_warnings)
             else:
                 q_dir = lib_dir / ".agc-backups" / name / f"unverified-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:6]}"

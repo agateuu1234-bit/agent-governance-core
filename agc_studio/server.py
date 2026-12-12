@@ -306,14 +306,21 @@ class StudioHTTPServer(ThreadingHTTPServer):
             self._commit_closed = True
         self.cancel_event.set()
         deadline = time.monotonic() + max(0.0, commit_grace)
+        timed_out_in_commit = 0
         with self._inflight_cond:
             if self._in_commit > 0:
                 rem = max(0.0, deadline - time.monotonic())
                 finished = self._inflight_cond.wait_for(lambda: self._in_commit == 0, timeout=rem)
                 if not finished and self._in_commit > 0:
-                    if on_commit_wait_timeout is not None:
-                        on_commit_wait_timeout(self._in_commit)
-                    self._inflight_cond.wait_for(lambda: self._in_commit == 0)
+                    timed_out_in_commit = self._in_commit
+        if timed_out_in_commit > 0 and on_commit_wait_timeout is not None:
+            try:
+                on_commit_wait_timeout(timed_out_in_commit)
+            except Exception:
+                pass
+        with self._inflight_cond:
+            if self._in_commit > 0:
+                self._inflight_cond.wait_for(lambda: self._in_commit == 0)
             rem_mut = max(0.0, deadline - time.monotonic())
             if rem_mut > 0:
                 self._inflight_cond.wait_for(lambda: self._inflight_mutations == 0, timeout=rem_mut)
@@ -333,32 +340,11 @@ def run_studio(server: StudioHTTPServer, drain_timeout: float = 30.0, commit_gra
     drained = True
 
     def _emit_commit_wait_timeout(in_commit_count: int) -> None:
-        print(
-            json.dumps({
-                "status": "SHUTDOWN_COMMIT_WAIT_TIMEOUT",
-                "in_commit": in_commit_count,
-                "drain_timeout_seconds": drain_timeout,
-                "commit_grace_seconds": commit_grace,
-                "is_authorization_or_pass": False,
-            }),
-            file=sys.stderr,
-            flush=True,
-        )
-
-    try:
-        server.serve_forever(poll_interval=0.25)
-    finally:
-        drained = server.drain_mutations(
-            timeout=drain_timeout,
-            commit_grace=commit_grace,
-            on_commit_wait_timeout=_emit_commit_wait_timeout,
-        )
-        server.server_close()
-        if not drained:
+        try:
             print(
                 json.dumps({
-                    "status": "SHUTDOWN_DRAIN_TIMEOUT",
-                    "inflight_mutations": server.inflight_mutations,
+                    "status": "SHUTDOWN_COMMIT_WAIT_TIMEOUT",
+                    "in_commit": in_commit_count,
                     "drain_timeout_seconds": drain_timeout,
                     "commit_grace_seconds": commit_grace,
                     "is_authorization_or_pass": False,
@@ -366,6 +352,35 @@ def run_studio(server: StudioHTTPServer, drain_timeout: float = 30.0, commit_gra
                 file=sys.stderr,
                 flush=True,
             )
+        except OSError:
+            pass
+
+    try:
+        server.serve_forever(poll_interval=0.25)
+    finally:
+        try:
+            drained = server.drain_mutations(
+                timeout=drain_timeout,
+                commit_grace=commit_grace,
+                on_commit_wait_timeout=_emit_commit_wait_timeout,
+            )
+        finally:
+            server.server_close()
+        if not drained:
+            try:
+                print(
+                    json.dumps({
+                        "status": "SHUTDOWN_DRAIN_TIMEOUT",
+                        "inflight_mutations": server.inflight_mutations,
+                        "drain_timeout_seconds": drain_timeout,
+                        "commit_grace_seconds": commit_grace,
+                        "is_authorization_or_pass": False,
+                    }),
+                    file=sys.stderr,
+                    flush=True,
+                )
+            except OSError:
+                pass
     return drained
 
 

@@ -519,21 +519,6 @@ def _load_catalog_skills(
     return skills
 
 
-def load_catalog(lib_dir: Path, roots: dict[str, Path]) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
-    """Load trusted catalog workflows and discoverable skills."""
-    lock_skills = load_lockfile(lib_dir)
-    cat_path = _resolve_safe_path(lib_dir, "catalog.json")
-    if not cat_path.is_file():
-        raise AgcBlockedError("MISSING_OR_INVALID_CATALOG", detail="catalog.json not found.")
-    try:
-        cat = json.loads(_read_text_safe(cat_path))
-        if not isinstance(cat, dict) or not isinstance(cat.get("workflows"), list):
-            raise ValueError("catalog.json must be an object with a workflows list.")
-    except (json.JSONDecodeError, ValueError) as exc:
-        raise AgcBlockedError("MISSING_OR_INVALID_CATALOG", detail=str(exc)) from exc
-    return _load_catalog_workflows(cat["workflows"], roots), _load_catalog_skills(cat, roots, lock_skills)
-
-
 def _read_catalog_json(lib_dir: Path) -> dict[str, Any]:
     cat_path = _resolve_safe_path(lib_dir, "catalog.json")
     if not cat_path.is_file():
@@ -542,9 +527,19 @@ def _read_catalog_json(lib_dir: Path) -> dict[str, Any]:
         cat = json.loads(_read_text_safe(cat_path))
         if not isinstance(cat, dict) or not isinstance(cat.get("workflows"), list):
             raise ValueError("catalog.json must be an object with a workflows list.")
+        for list_key in ("skills", "skill_roots"):
+            if cat.get(list_key) is not None and not isinstance(cat.get(list_key), list):
+                raise ValueError(f"catalog.json field '{list_key}' must be a list when present.")
         return cat
     except (json.JSONDecodeError, ValueError) as exc:
         raise AgcBlockedError("MISSING_OR_INVALID_CATALOG", detail=str(exc)) from exc
+
+
+def load_catalog(lib_dir: Path, roots: dict[str, Path]) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Load trusted catalog workflows and discoverable skills."""
+    lock_skills = load_lockfile(lib_dir)
+    cat = _read_catalog_json(lib_dir)
+    return _load_catalog_workflows(cat["workflows"], roots), _load_catalog_skills(cat, roots, lock_skills)
 
 
 def resolve_catalog_workflow_path(lib_dir: Path, roots: dict[str, Path], name: str) -> Path:

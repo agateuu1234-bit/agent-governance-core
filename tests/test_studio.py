@@ -697,6 +697,53 @@ class StudioAcceptanceTests(unittest.TestCase):
         vcode, vpay = verify_skills(self.lib, {"library": self.lib, "ext": self.ext}, None)
         self.assertEqual(vcode, 0, vpay)
 
+        # R5 Major 7: telemetry failure (e.g. BrokenPipeError) must NOT skip mandatory commit wait or server_close()
+        srv_err = create_studio_server(cfg)
+        commit_entered = threading.Event()
+        release_commit = threading.Event()
+        commit_finished = threading.Event()
+
+        def _slow_commit_worker() -> None:
+            self.assertTrue(srv_err.begin_mutation())
+            try:
+                with srv_err.commit_guard():
+                    commit_entered.set()
+                    release_commit.wait(timeout=5.0)
+                commit_finished.set()
+            finally:
+                srv_err.end_mutation()
+
+        class _BrokenStderr:
+            def write(self, _s: str) -> int:
+                raise BrokenPipeError("broken stderr pipe")
+
+            def flush(self) -> None:
+                raise BrokenPipeError("broken stderr pipe")
+
+        worker = threading.Thread(target=_slow_commit_worker, daemon=True)
+        worker.start()
+        self.assertTrue(commit_entered.wait(timeout=2.0))
+
+        def _shut_after_grace() -> None:
+            srv_err.cancel_event.wait(timeout=5.0)
+            time.sleep(0.1)
+            release_commit.set()
+
+        releaser = threading.Thread(target=_shut_after_grace, daemon=True)
+        srv_err_req = threading.Thread(target=lambda: (time.sleep(0.05), srv_err.request_shutdown()), daemon=True)
+        with mock.patch.object(srv_err, "server_close", wraps=srv_err.server_close) as close_spy:
+            with redirect_stderr(_BrokenStderr()):
+                srv_err_req.start()
+                releaser.start()
+                drained_err = run_studio(srv_err, drain_timeout=0.05, commit_grace=0.05)
+        worker.join(timeout=2.0)
+        releaser.join(timeout=2.0)
+        srv_err_req.join(timeout=2.0)
+        self.assertFalse(drained_err)
+        self.assertTrue(commit_finished.is_set())
+        self.assertEqual(srv_err.inflight_mutations, 0)
+        self.assertGreaterEqual(close_spy.call_count, 1)
+
     def test_07_http_origin_cookie_and_token_precedence_boundaries(self) -> None:
         origin = f"http://127.0.0.1:{self.port}"
         payload = {"skill": "nonexistent-skill"}
@@ -1526,13 +1573,23 @@ class StudioAcceptanceTests(unittest.TestCase):
 
         # _read_git_diff retains capped preview on oversized output AND enforces deadline on stalled pipe
         real_popen = subprocess.Popen
-        dummy_target = self.lib / "catalog.json"
+        small_diff_repo = self.tmp / "small_diff_repo"
+        small_diff_repo.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=small_diff_repo, check=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=small_diff_repo, check=True)
+        subprocess.run(["git", "config", "user.name", "Test User"], cwd=small_diff_repo, check=True)
+        dummy_target = small_diff_repo / "tracked.md"
+        dummy_target.write_text("# small\n", encoding="utf-8")
+        subprocess.run(["git", "add", "tracked.md"], cwd=small_diff_repo, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=small_diff_repo, check=True)
 
-        def big_diff_popen(*_a, **_kw):
-            return real_popen(
-                [sys.executable, "-c", "import sys; sys.stdout.write('+' * 300000); sys.stdout.flush()"],
-                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True,
-            )
+        def big_diff_popen(cmd, *args, **kwargs):
+            if isinstance(cmd, (list, tuple)) and "diff" in cmd:
+                return real_popen(
+                    [sys.executable, "-c", "import sys; sys.stdout.write('+' * 300000); sys.stdout.flush()"],
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True,
+                )
+            return real_popen(cmd, *args, **kwargs)
 
         with mock.patch("agc_studio.diagnostics.subprocess.Popen", side_effect=big_diff_popen):
             diff_big = studio_diag._read_git_diff(dummy_target)
@@ -1541,11 +1598,13 @@ class StudioAcceptanceTests(unittest.TestCase):
         self.assertTrue(diff_big.endswith("... [diff preview truncated]"))
         self.assertLessEqual(len(diff_big.encode("utf-8")), MAX_READ_BYTES + 64)
 
-        def stall_diff_popen(*_a, **_kw):
-            return real_popen(
-                [sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"],
-                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True,
-            )
+        def stall_diff_popen(cmd, *args, **kwargs):
+            if isinstance(cmd, (list, tuple)) and "diff" in cmd:
+                return real_popen(
+                    [sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"],
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True,
+                )
+            return real_popen(cmd, *args, **kwargs)
 
         t0 = time.monotonic()
         with mock.patch.object(studio_diag, "GIT_TIMEOUT_S", 0.1), \
@@ -1572,15 +1631,17 @@ class StudioAcceptanceTests(unittest.TestCase):
             "time.sleep(30)"
         )
 
-        def stall_pgid_popen(*_a, **_kw):
-            proc = real_popen(
-                [sys.executable, "-c", leader_code, child_code, str(diff_child_pid_file)],
-                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True,
-            )
-            deadline = time.monotonic() + 2.0
-            while not diff_child_pid_file.is_file() and time.monotonic() < deadline:
-                time.sleep(0.01)
-            return proc
+        def stall_pgid_popen(cmd, *args, **kwargs):
+            if isinstance(cmd, (list, tuple)) and "diff" in cmd:
+                proc = real_popen(
+                    [sys.executable, "-c", leader_code, child_code, str(diff_child_pid_file)],
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True,
+                )
+                deadline = time.monotonic() + 2.0
+                while not diff_child_pid_file.is_file() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                return proc
+            return real_popen(cmd, *args, **kwargs)
 
         t1 = time.monotonic()
         with mock.patch.object(studio_diag, "GIT_TIMEOUT_S", 0.1), \
@@ -1625,6 +1686,77 @@ class StudioAcceptanceTests(unittest.TestCase):
         self.assertEqual(big_gov_doc.get("git_diff_omitted_reason"), "DOCUMENT_EXCEEDS_PREVIEW_BUDGET")
         self.assertEqual((big_gov_doc.get("git") or {}).get("status_omitted_reason"), "DOCUMENT_EXCEEDS_PREVIEW_BUDGET")
         self.assertFalse(any("status" in cmd or "diff" in cmd for cmd in git_subcmds), git_subcmds)
+
+        # R5 Major 4: small worktree file with oversized index stage (unresolved merge conflict) & failed probe fail closed without running git diff
+        conflict_repo = self.tmp / "conflict_repo"
+        conflict_repo.mkdir()
+        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=conflict_repo, check=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=conflict_repo, check=True)
+        subprocess.run(["git", "config", "user.name", "Test User"], cwd=conflict_repo, check=True)
+        conflict_gem = conflict_repo / "GEMINI.md"
+        conflict_gem.write_text("# base\n", encoding="utf-8")
+        subprocess.run(["git", "add", "GEMINI.md"], cwd=conflict_repo, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=conflict_repo, check=True)
+        subprocess.run(["git", "checkout", "-q", "-b", "branch_big"], cwd=conflict_repo, check=True)
+        conflict_gem.write_bytes(b"M" * (600 * 1024))
+        subprocess.run(["git", "commit", "-q", "-am", "big_stage"], cwd=conflict_repo, check=True)
+        subprocess.run(["git", "checkout", "-q", "main"], cwd=conflict_repo, check=True)
+        conflict_gem.write_text("# ours small\n", encoding="utf-8")
+        subprocess.run(["git", "commit", "-q", "-am", "ours_small"], cwd=conflict_repo, check=True)
+        subprocess.run(["git", "merge", "branch_big"], cwd=conflict_repo, capture_output=True, check=False)
+        conflict_gem.write_text("# tiny worktree edit\n", encoding="utf-8")
+        c_home = self.tmp / "conflict_home"
+        (c_home / ".gemini" / "config").mkdir(parents=True)
+        (c_home / ".gemini" / "config" / "GEMINI.md").symlink_to(conflict_gem)
+
+        def _forbid_git_diff_popen(cmd, *args, **kwargs):
+            if isinstance(cmd, (list, tuple)) and "diff" in cmd:
+                raise AssertionError(f"Unexpected git diff Popen: {cmd}")
+            return real_popen(cmd, *args, **kwargs)
+
+        with mock.patch("agc_studio.diagnostics.subprocess.Popen", side_effect=_forbid_git_diff_popen):
+            c_doc = studio_diag.read_whitelisted_gov_file(
+                "gemini_md", self.lib, {"library": self.lib, "ext": self.ext}, home_dir=c_home
+            )
+        self.assertFalse(c_doc["truncated"])
+        self.assertIsNone(c_doc["git_diff"])
+        self.assertEqual(c_doc.get("git_diff_omitted_reason"), "DOCUMENT_EXCEEDS_PREVIEW_BUDGET")
+
+        with mock.patch("agc_studio.diagnostics.subprocess.run", side_effect=subprocess.TimeoutExpired(["git"], 1.0)), \
+             mock.patch("agc_studio.diagnostics.subprocess.Popen", side_effect=AssertionError("Unexpected git diff Popen after failed size probe")):
+            fail_diff, fail_reason = studio_diag._read_git_diff_with_reason(dummy_target)
+        self.assertIsNone(fail_diff)
+        self.assertEqual(fail_reason, "GIT_DIFF_SIZE_PROBE_FAILED")
+
+        # R5 Major 5: malformed catalog container fields ("skills": true / "skill_roots": 123) fail cleanly with HTTP 200 catalog_error + release_consistency
+        bad_field_lib = self.tmp / "bad_field_lib"
+        shutil.copytree(self.lib, bad_field_lib)
+        orig_cat = json.loads((bad_field_lib / "catalog.json").read_text(encoding="utf-8"))
+        for bad_key, bad_val in (("skills", True), ("skill_roots", 123)):
+            bad_cat = dict(orig_cat, **{bad_key: bad_val})
+            (bad_field_lib / "catalog.json").write_text(json.dumps(bad_cat, indent=2) + "\n", encoding="utf-8")
+            srv_bf = create_studio_server(
+                StudioConfig(library_dir=bad_field_lib, source_specs=[f"ext={self.ext}"], manifest_path=big_manifest, home_dir=self.home)
+            )
+            tbf = threading.Thread(target=srv_bf.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            tbf.start()
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", srv_bf.bound_port, timeout=10.0)
+                try:
+                    conn.request("GET", "/api/overview", headers={"X-AGC-Token": srv_bf.session_token})
+                    resp_bf = conn.getresponse()
+                    st_bf = resp_bf.status
+                    pay_bf = json.loads(resp_bf.read().decode("utf-8"))
+                finally:
+                    conn.close()
+                self.assertEqual(st_bf, 200, pay_bf)
+                self.assertEqual((pay_bf.get("catalog_error") or {}).get("reason"), "MISSING_OR_INVALID_CATALOG")
+                self.assertEqual(pay_bf["verify"]["status"], "BLOCKED")
+                self.assertIn("release_consistency", pay_bf)
+            finally:
+                srv_bf.shutdown()
+                tbf.join(timeout=2.0)
+                srv_bf.server_close()
 
         # Overview package_version and release_consistency check on clean fixture
         st_ov, ov = self._api("GET", "/api/overview")
