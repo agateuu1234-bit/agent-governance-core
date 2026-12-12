@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -363,13 +364,45 @@ class ConfigAdapterTests(unittest.TestCase):
             )
         self.assertEqual(ctx_rec_conf.exception.reason, "CONFIRMATION_REQUIRED")
 
-        # 4. currently_verified after --record --confirm (never writes INSTALL_MANIFEST.json)
+        # 4. Default record (static_wiring) produces wiring_verified, never currently_verified.
         manifest_path = self.home / ".local" / "share" / "agc" / "INSTALL_MANIFEST.json"
         manifest_path.parent.mkdir(parents=True, exist_ok=True)
         orig_manifest = json.dumps({"schema": "agc-install-manifest/v1", "verified_agents": []})
         manifest_path.write_text(orig_manifest, encoding="utf-8")
 
-        v_cur = verify_adapter(
+        # Non-executable CLI fails check cleanly.
+        bad_cli = self.tmp / "bin" / "agc-noexec"
+        bad_cli.write_text("#!/bin/sh\necho no\n", encoding="utf-8")
+        bad_cli.chmod(0o644)
+        v_badcli = verify_adapter(
+            "codex",
+            scope="project",
+            project_dir=self.proj,
+            home_dir=self.home,
+            cli_path=bad_cli,
+            skill_path=self.skill_file,
+            which_fn=self._which,
+            version_fn=self._version,
+        )
+        self.assertEqual(v_badcli["status"], "drifted")
+        self.assertFalse(v_badcli["cli_executable"])
+        self.assertIn("CLI_NOT_EXECUTABLE", v_badcli["drift_reasons"])
+        with self.assertRaises(AgcBlockedError) as ctx_badcli:
+            verify_adapter(
+                "codex",
+                scope="project",
+                project_dir=self.proj,
+                home_dir=self.home,
+                cli_path=bad_cli,
+                skill_path=self.skill_file,
+                which_fn=self._which,
+                version_fn=self._version,
+                record=True,
+                confirm=True,
+            )
+        self.assertEqual(ctx_badcli.exception.reason, "VERIFICATION_PREREQUISITES_UNMET")
+
+        v_wire = verify_adapter(
             "codex",
             scope="project",
             project_dir=self.proj,
@@ -382,16 +415,72 @@ class ConfigAdapterTests(unittest.TestCase):
             record=True,
             confirm=True,
         )
-        self.assertEqual(v_cur["status"], "currently_verified")
+        self.assertEqual(v_wire["status"], "wiring_verified")
+        self.assertEqual(v_wire["verification_level"], "static_wiring")
+        self.assertFalse(v_wire["live_execution_verified"])
+        self.assertIsNone(v_wire["evidence_ref"])
         self.assertTrue((self.proj / ".agc" / "agent-verifications.json").is_file())
         self.assertEqual(manifest_path.read_text(encoding="utf-8"), orig_manifest)
 
-        # 5. historically_verified when binary version changes since record
+        # live_execution requires explicit non-empty evidence_ref.
+        with self.assertRaises(AgcBlockedError) as ctx_ev_req:
+            verify_adapter(
+                "codex",
+                scope="project",
+                project_dir=self.proj,
+                home_dir=self.home,
+                cli_path=self.cli_bin,
+                skill_path=self.skill_file,
+                which_fn=self._which,
+                version_fn=self._version,
+                record=True,
+                confirm=True,
+                verification_level="live_execution",
+            )
+        self.assertEqual(ctx_ev_req.exception.reason, "EVIDENCE_REF_REQUIRED")
+
+        # live_execution + evidence_ref produces currently_verified (still non-authoritative).
+        rel_v1 = self.home / ".local" / "share" / "agc" / "releases" / "v0.5-test1"
+        rel_v2 = self.home / ".local" / "share" / "agc" / "releases" / "v0.5-test2"
+        rel_v1.mkdir(parents=True)
+        rel_v2.mkdir(parents=True)
+        cur_link = self.home / ".local" / "share" / "agc" / "current"
+        if cur_link.is_symlink() or cur_link.exists():
+            pass
+        # Use isolated agc_home copy where `current` points to rel_v1.
+        lib_bind = self.tmp / "agc-bind-home" / "library"
+        lib_bind.mkdir(parents=True)
+        (lib_bind.parent / "current").symlink_to(rel_v1)
+
+        v_cur = verify_adapter(
+            "codex",
+            scope="project",
+            project_dir=self.proj,
+            home_dir=self.home,
+            lib_dir=lib_bind,
+            manifest_path=manifest_path,
+            cli_path=self.cli_bin,
+            skill_path=self.skill_file,
+            which_fn=self._which,
+            version_fn=self._version,
+            record=True,
+            confirm=True,
+            verification_level="live_execution",
+            evidence_ref="docs/VERIFICATION_TRACK_D2.md",
+        )
+        self.assertEqual(v_cur["status"], "currently_verified")
+        self.assertEqual(v_cur["verification_level"], "live_execution")
+        self.assertTrue(v_cur["live_execution_verified"])
+        self.assertFalse(v_cur["is_authorization_or_pass"])
+        self.assertEqual(v_cur["evidence_ref"], "docs/VERIFICATION_TRACK_D2.md")
+
+        # 5. historically_verified when binary version, binary path, CLI hash, or release target changes.
         v_hist = verify_adapter(
             "codex",
             scope="project",
             project_dir=self.proj,
             home_dir=self.home,
+            lib_dir=lib_bind,
             cli_path=self.cli_bin,
             skill_path=self.skill_file,
             which_fn=self._which,
@@ -399,6 +488,57 @@ class ConfigAdapterTests(unittest.TestCase):
         )
         self.assertEqual(v_hist["status"], "historically_verified")
         self.assertIn("BINARY_VERSION_CHANGED", v_hist["drift_reasons"])
+        self.assertFalse(v_hist["live_execution_verified"])
+
+        alt_codex = _make_exe(self.tmp / "altbin" / "codex", "0.171.0")
+        v_hist_bin = verify_adapter(
+            "codex",
+            scope="project",
+            project_dir=self.proj,
+            home_dir=self.home,
+            lib_dir=lib_bind,
+            cli_path=self.cli_bin,
+            skill_path=self.skill_file,
+            which_fn=lambda c: str(alt_codex) if c == "codex" else self._which(c),
+            version_fn=self._version,
+        )
+        self.assertEqual(v_hist_bin["status"], "historically_verified")
+        self.assertIn("BINARY_PATH_CHANGED", v_hist_bin["drift_reasons"])
+
+        (lib_bind.parent / "current").unlink()
+        (lib_bind.parent / "current").symlink_to(rel_v2)
+        v_hist_rel = verify_adapter(
+            "codex",
+            scope="project",
+            project_dir=self.proj,
+            home_dir=self.home,
+            lib_dir=lib_bind,
+            cli_path=self.cli_bin,
+            skill_path=self.skill_file,
+            which_fn=self._which,
+            version_fn=self._version,
+        )
+        self.assertEqual(v_hist_rel["status"], "historically_verified")
+        self.assertIn("RELEASE_TARGET_CHANGED", v_hist_rel["drift_reasons"])
+        (lib_bind.parent / "current").unlink()
+        (lib_bind.parent / "current").symlink_to(rel_v1)
+
+        orig_cli_bytes = self.cli_bin.read_bytes()
+        self.cli_bin.write_bytes(orig_cli_bytes + b"\n# changed cli\n")
+        v_hist_cli = verify_adapter(
+            "codex",
+            scope="project",
+            project_dir=self.proj,
+            home_dir=self.home,
+            lib_dir=lib_bind,
+            cli_path=self.cli_bin,
+            skill_path=self.skill_file,
+            which_fn=self._which,
+            version_fn=self._version,
+        )
+        self.assertEqual(v_hist_cli["status"], "historically_verified")
+        self.assertIn("CLI_SHA256_CHANGED", v_hist_cli["drift_reasons"])
+        self.cli_bin.write_bytes(orig_cli_bytes)
 
         # 6. drifted when target file SHA changes post-record (or AGENTS.override.md appears)
         (self.proj / "AGENTS.md").write_text(
@@ -410,6 +550,7 @@ class ConfigAdapterTests(unittest.TestCase):
             scope="project",
             project_dir=self.proj,
             home_dir=self.home,
+            lib_dir=lib_bind,
             cli_path=self.cli_bin,
             skill_path=self.skill_file,
             which_fn=self._which,
@@ -418,7 +559,24 @@ class ConfigAdapterTests(unittest.TestCase):
         self.assertEqual(v_drift["status"], "drifted")
         self.assertIn("ENTRY_SHA256_MISMATCH", v_drift["drift_reasons"])
 
-        # 7. incompatible_or_unknown on malformed managed block
+        # 7. incompatible_or_unknown on malformed managed block or direct FOREIGN_ADAPTER_BLOCK
+        (self.proj / "AGENTS.md").write_text(
+            "<!-- AGC:BEGIN adapter=antigravity scope=project rev=v1 -->\nForeign\n<!-- AGC:END -->\n",
+            encoding="utf-8",
+        )
+        v_for = verify_adapter(
+            "codex",
+            scope="project",
+            project_dir=self.proj,
+            home_dir=self.home,
+            cli_path=self.cli_bin,
+            skill_path=self.skill_file,
+            which_fn=self._which,
+            version_fn=self._version,
+        )
+        self.assertEqual(v_for["status"], "incompatible_or_unknown")
+        self.assertIn("FOREIGN_ADAPTER_BLOCK", v_for["drift_reasons"])
+
         (self.proj / "AGENTS.md").write_text("<!-- AGC:BEGIN adapter=codex -->\nBroken\n", encoding="utf-8")
         v_unk = verify_adapter(
             "codex",
@@ -432,6 +590,151 @@ class ConfigAdapterTests(unittest.TestCase):
         )
         self.assertEqual(v_unk["status"], "incompatible_or_unknown")
         self.assertIn("MALFORMED_MANAGED_BLOCK", v_unk["drift_reasons"])
+
+        # Valid symlinked GEMINI.md verifies read-only as configured (not drifted) while mutating deploy stays blocked.
+        real_gemini = self.tmp / "personal_repo" / "GEMINI.md"
+        real_gemini.parent.mkdir(parents=True)
+        real_gemini.write_text("# Personal\nRead " + str(self.skill_file) + "\n", encoding="utf-8")
+        sym_gemini = self.home / ".gemini" / "config" / "GEMINI.md"
+        sym_gemini.parent.mkdir(parents=True, exist_ok=True)
+        sym_gemini.symlink_to(real_gemini)
+        v_sym = verify_adapter(
+            "antigravity",
+            scope="global",
+            home_dir=self.home,
+            cli_path=self.cli_bin,
+            skill_path=self.skill_file,
+            which_fn=self._which,
+            version_fn=self._version,
+        )
+        self.assertEqual(v_sym["status"], "configured")
+        self.assertTrue(v_sym["agc_wired"])
+        sym_conflicts = [c for c in v_sym["conflicts"] if c.get("code") == "SYMLINK_TARGET"]
+        self.assertTrue(sym_conflicts and sym_conflicts[0]["severity"] == "info" and sym_conflicts[0]["deploy_blocked"])
+        with self.assertRaises(AgcBlockedError) as ctx_sym_dep:
+            deploy_adapter("antigravity", scope="global", home_dir=self.home, confirm=True)
+        self.assertEqual(ctx_sym_dep.exception.reason, "UNSAFE_TARGET_PATH")
+
+    def test_render_adapter_profile_neutral_and_executable_commands(self) -> None:
+        # Without profile/lib context, rendering must stay profile-neutral (no hardcoded work_class/domains).
+        rend_neutral = render_adapter(
+            "codex",
+            scope="project",
+            home_dir=self.home,
+            cli_path=self.cli_bin,
+            skill_path=self.skill_file,
+        )
+        self.assertEqual(rend_neutral["render_mode"], "profile_neutral")
+        self.assertNotIn("work_class", rend_neutral["block"])
+        self.assertNotIn("domains", rend_neutral["block"])
+        self.assertIn("<task-json-per-active-profile>", rend_neutral["block"])
+
+        # Real execution helper using paths WITH spaces for both CLI wrapper and profile JSON.
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(REPO_ROOT)
+
+        def _make_space_wrapper(lib_dir: Path) -> Path:
+            cli_wrap = self.tmp / "space bin" / "agc cli.sh"
+            cli_wrap.parent.mkdir(parents=True, exist_ok=True)
+            cli_wrap.write_text(
+                f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -P -m agc_core --library {shlex.quote(str(lib_dir))} \"$@\"\n",
+                encoding="utf-8",
+            )
+            cli_wrap.chmod(0o755)
+            return cli_wrap
+
+        def _exec_cmd(cmd: str) -> dict:
+            proc = subprocess.run(
+                shlex.split(cmd),
+                cwd=str(REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"cmd failed: {cmd}\nstdout={proc.stdout}\nstderr={proc.stderr}")
+            return json.loads(proc.stdout)
+
+        # 1. legacy_v1 library
+        v1_lib = self.tmp / "v1 space lib"
+        shutil.copytree(REPO_ROOT / "examples" / "library", v1_lib)
+        v1_cli = _make_space_wrapper(v1_lib)
+        r_v1 = render_adapter("codex", scope="project", home_dir=self.home, lib_dir=v1_lib, cli_path=v1_cli, skill_path=self.skill_file)
+        self.assertEqual(r_v1["render_mode"], "legacy_v1")
+        self.assertEqual(_exec_cmd(r_v1["commands"]["discover"])["status"], "DISCOVERED")
+        self.assertEqual(_exec_cmd(r_v1["commands"]["resolve"])["status"], "RESOLVED")
+        snap_v1 = self.tmp / "snap space v1.json"
+        _exec_cmd(r_v1["commands"]["resolve"] + f" --save {shlex.quote(str(snap_v1))}")
+        load_v1 = r_v1["commands"]["load"].replace("<snapshot>", shlex.quote(str(snap_v1)))
+        self.assertEqual(_exec_cmd(load_v1)["status"], "LOADED")
+
+        # 2. v2 custom classification + domain route + profile path with spaces
+        v2_lib = self.tmp / "v2 space lib"
+        shutil.copytree(REPO_ROOT / "examples" / "library", v2_lib)
+        v2_cat = json.loads((v2_lib / "catalog.json").read_text(encoding="utf-8"))
+        v2_cat["schema"] = "agc-catalog/v2"
+        (v2_lib / "catalog.json").write_text(json.dumps(v2_cat, indent=2), encoding="utf-8")
+        v2_prof = self.tmp / "space profiles" / "ops profile.json"
+        v2_prof.parent.mkdir(parents=True, exist_ok=True)
+        v2_prof.write_text(
+            json.dumps({
+                "schema": "agc-profile/v1",
+                "profile_id": "custom-ops",
+                "mode": "workflow",
+                "classification": {"field": "track", "allowed_values": ["research", "ops"]},
+                "routes": [
+                    {"id": "res-route", "when": {"class_in": ["research"], "domain_in": ["development"]}, "workflows": ["development-workflow"]},
+                    {"id": "def-route", "when": {"default": True}, "workflows": ["default-workflow"]},
+                ],
+            }),
+            encoding="utf-8",
+        )
+        v2_cli = _make_space_wrapper(v2_lib)
+        r_v2 = render_adapter(
+            "antigravity",
+            scope="project",
+            home_dir=self.home,
+            lib_dir=v2_lib,
+            cli_path=v2_cli,
+            skill_path=self.skill_file,
+            profile_path=v2_prof,
+        )
+        self.assertEqual(r_v2["render_mode"], "profile_v2")
+        self.assertNotIn("work_class", r_v2["commands"]["resolve"])
+        # Ensure global --profile appears BEFORE subcommands.
+        for key in ("discover", "resolve", "load"):
+            tokens = shlex.split(r_v2["commands"][key])
+            self.assertLess(tokens.index("--profile"), tokens.index(key), msg=f"--profile after {key}: {tokens}")
+        self.assertEqual(_exec_cmd(r_v2["commands"]["discover"])["status"], "DISCOVERED")
+        res_v2 = _exec_cmd(r_v2["commands"]["resolve"])
+        self.assertEqual(res_v2["status"], "RESOLVED")
+        self.assertEqual(res_v2["profile_id"], "custom-ops")
+        snap_v2 = self.tmp / "snap space v2.json"
+        _exec_cmd(r_v2["commands"]["resolve"] + f" --save {shlex.quote(str(snap_v2))}")
+        load_v2 = r_v2["commands"]["load"].replace("<snapshot>", shlex.quote(str(snap_v2)))
+        self.assertEqual(_exec_cmd(load_v2)["status"], "LOADED")
+
+        # 3. skills_only profile (path with spaces, no workflow/classification)
+        so_prof = self.tmp / "space profiles" / "skills only.json"
+        so_prof.write_text(json.dumps({"schema": "agc-profile/v1", "profile_id": "md-skills", "mode": "skills_only"}), encoding="utf-8")
+        r_so = render_adapter(
+            "codex",
+            scope="project",
+            home_dir=self.home,
+            lib_dir=v2_lib,
+            cli_path=v2_cli,
+            skill_path=self.skill_file,
+            profile_path=so_prof,
+        )
+        self.assertEqual(r_so["render_mode"], "skills_only")
+        self.assertEqual(_exec_cmd(r_so["commands"]["discover"])["status"], "DISCOVERED")
+        res_so = _exec_cmd(r_so["commands"]["resolve"])
+        self.assertEqual(res_so["status"], "RESOLVED")
+        self.assertEqual(res_so["governance_mode"], "skills_only")
+        snap_so = self.tmp / "snap space so.json"
+        _exec_cmd(r_so["commands"]["resolve"] + f" --save {shlex.quote(str(snap_so))}")
+        load_so = r_so["commands"]["load"].replace("<snapshot>", shlex.quote(str(snap_so)))
+        self.assertEqual(_exec_cmd(load_so)["status"], "LOADED")
 
     def test_load_state_rechecks_harness_compat_on_handoff(self) -> None:
         lib = self.tmp / "lib"

@@ -17,7 +17,17 @@ Personal governance assets in the user's private governance repository were orig
 
 ---
 
-## 2. Harness-Specific Anchors Observed in External Governance Assets
+## 2. Current Local Integration Baseline & Harness-Specific Anchors
+
+### 2.1 Existing Local Agent Entry Baseline (Read-Only Observation)
+
+| Agent / Harness | Live Entry Path | Current Baseline Status | Important Architectural Boundary |
+|---|---|---|---|
+| **Antigravity (`agy`)** | `~/.gemini/config/GEMINI.md` (symlink -> external personal governance `GEMINI.md`) | **Already wired to AGC** (`direct canonical ~/.local/share/agc/current/skills/agc-integration/SKILL.md`). | Symlink preserves external personal governance SSOT. `config_adapter.py` intentionally rejects symlinks (`SYMLINK_TARGET`) on mutation; future `GEMINI.md` edits must go through external repo PRs without breaking the symlink into a regular file. |
+| **OMP (`omp`)** | `~/.omp/agent/AGENTS.md` | **Already wired to AGC** (`4,823` bytes role-aware normal-agent entry). | Read-only Reviewers suppress context/rules via `--no-context-files --no-rules --no-skills --no-tools --tools read,grep,glob` and never invoke AGC. |
+| **Codex CLI (`codex`)** | `~/.codex/AGENTS.md` | Currently `0` bytes (not wired globally; pending future user review/pilot). | Adding only a minimal AGC pointer block to `~/.codex/AGENTS.md` does **NOT** automatically inherit universal personal rules currently living inside external `GEMINI.md` (`COMMON_RULES` + overlay split is required first). |
+
+### 2.2 Harness-Specific Anchors Observed in External Governance Assets
 
 | External Asset (`$HOME` / external repo) | Observed Antigravity-Specific Anchors | Cross-Harness Impact on Codex CLI |
 |---|---|---|
@@ -62,10 +72,13 @@ Rather than maintaining two parallel copies of personal governance Markdown (whi
 
 Rendered cleanly via `agc adapter preview --agent codex --scope global`:
 
+> [!IMPORTANT]
+> Deploying ONLY this pointer block in isolation does **NOT** make Codex inherit the universal personal engineering, workflow, resource, or review rules currently residing inside `GEMINI.md`. A full global personal migration requires applying the **Common Core + Overlay** split (§4.2–§4.3) after isolated pilot verification.
+
 ```diff
 --- /dev/null
 +++ b/.codex/AGENTS.md
-@@ -0,0 +1,14 @@
+@@ -0,0 +1,16 @@
 +<!-- AGC:BEGIN adapter=codex scope=global rev=v1 -->
 +## Agent Governance Core (AGC)
 +
@@ -73,11 +86,14 @@ Rendered cleanly via `agc adapter preview --agent codex --scope global`:
 +- **Shared Integration Skill (Read-Only SSOT):** `~/.local/share/agc/current/skills/agc-integration/SKILL.md`
 +- **AGC CLI:** `~/.local/bin/agc`
 +
-+For substantive tasks, workflow transitions, or recovery after context loss:
-+1. Read `~/.local/share/agc/current/skills/agc-integration/SKILL.md` first (preserve SSOT; never duplicate governance rules here).
-+2. Run `~/.local/bin/agc discover --harness codex` and `~/.local/bin/agc resolve --task-json ... --harness codex` (or `~/.local/bin/agc load --state <snapshot> --harness codex` on handoff/recovery).
++For substantive tasks, scope/domain shifts, or recovery after context loss:
++1. Read `~/.local/share/agc/current/skills/agc-integration/SKILL.md` first and follow its task-input, on-demand discovery, proportionate `--save`, and recovery rules (preserve SSOT; never duplicate governance rules here).
++2. Invoke `~/.local/bin/agc` with `--harness codex` as directed by the Integration Skill:
++   - Resolve: `~/.local/bin/agc resolve --harness codex --task-json '<task-json-per-active-profile>'`
++   - Discover (on demand): `~/.local/bin/agc discover --harness codex`
++   - Recover / handoff: `~/.local/bin/agc load --state <snapshot> --harness codex`
 +3. Follow the resolved Profile, Workflow, Skills, and required Policy Docs directly from their canonical paths.
-+4. Simple Q&A / trivial single-fact lookups do not require workflow invocation. Advisory AGC outputs are never authorization or Review PASS; native sandbox/permission settings remain unchanged.
++4. Simple Q&A / trivial micro-tasks do not require workflow invocation. Advisory AGC outputs are never authorization or Review PASS; native sandbox/permission settings remain unchanged.
 +<!-- AGC:END -->
 ```
 
@@ -88,7 +104,7 @@ Rendered cleanly via `agc adapter preview --agent codex --scope global`:
 +++ b/GEMINI.md
 @@ -XX,4 +XX,6 @@
  ## 5. Resource & Context Discipline (Antigravity)
- 
+
 -- Default routine internal development subagents ... to Hydrogen High ...
 +- **Antigravity Harness Overlay:** Default routine internal Antigravity subagents ... to Hydrogen High ...
 +- **Other Harnesses (e.g., Codex CLI):** Retain native execution tiers; do not require Antigravity-only model tier aliases, and route cross-harness handoff through `agc load --state <snapshot> --harness <harness>`.
@@ -122,23 +138,26 @@ Rendered cleanly via `agc adapter preview --agent codex --scope global`:
 
 ## 5. Reviewer Model-Family Independence & Candidate Assessment
 
-### 5.1 Cumulative Author Exclusion (Implemented in `agc_core.config_adapter.filter_independent_reviewers`)
+### 5.1 Cumulative Author Exclusion (`agc_core.config_adapter.filter_independent_reviewers`)
 
-- **Core Invariant:** *Active Main Agent != Author Model Family*. An artifact touched substantially by Antigravity (`google`) and then handed to Codex (`openai`) accumulates `author_families = ["google", "openai"]`.
+- **Core Invariant (`Harness != Model Family`):** *Reviewer Model Family != Any Actual Substantial Author Model Family of the Artifact Under Review*. A planning harness is added to `author_families` **only when** it substantively authored or shaped the specific artifact/design being reviewed; conversely, an artifact touched substantially by Antigravity (`google`) and then handed to Codex (`openai`) accumulates `author_families = ["google", "openai"]`.
 - **Budget Continuity:** Switching harnesses (`Antigravity -> Codex -> Antigravity`) keeps the exact same task `Review Budget` counter (`e.g., 0/6 -> 0/6` or `2/6 -> 2/6`); harness switches **never** reset review round limits.
+- **Integration Boundary:** `filter_independent_reviewers` is verified deterministically via unit tests inside `Prj_AGC`; this **does NOT mean** external personal `review-routing` is already integrated with automated `author_families` tracking or that a live multi-model independent review has been exercised in D2.
 
-### 5.2 Non-GPT Reviewer Candidates Confirmed Available Locally
+### 5.2 Non-GPT Reviewer Candidates Confirmed in Authoritative `review-models.yaml` (`1.8.2`)
 
-Inspection of `review-models.yaml` (read-only) and local CLI toolchains confirms multiple non-GPT (`!= openai`) Reviewer candidates:
+Inspection of external `review-models.yaml` (`1.8.2`, read-only) shows the configured `L1`/`L2`/`L3` candidate matrix and actual provider/quota pool bindings:
 
-| Candidate ID | Model Family | Verified Backing Pool / Harness | Notes on Cross-Harness Use |
-|---|---|---|---|
-| `go_glm53` | `zhipu` | `opencode-go/glm-5.3` (`omp 19.1.1`) | Actively verified with strict read-only tools (`--no-context-files --no-rules --no-skills --no-tools --tools read,grep,glob`); independent of both `google` and `openai`. |
-| `go_deepseek_v41_flash` | `deepseek` | OpenCode Go (`omp`) | Fast non-GPT L1/L2 candidate independent of `{google, openai}`. |
-| `kimi_*` (configured entries) | `moonshot` | OpenCode Go (`omp`) | Non-GPT fallback independent of `{google, openai}`. |
-| `agy_opus_55_high` | `anthropic` | `claude-opus-5-5-high` via Antigravity / Claude pool | Eligible against Codex (`openai`) and Antigravity (`google`) artifacts, provided Anthropic models were NOT substantial authors. |
+| Tier | Non-GPT / Non-Google Candidates | Model Family | Authoritative Provider / Quota Pool | Notes on Cross-Harness Use |
+|---|---|---|---|---|
+| `L1` | `go_deepseek_v41_flash` (`deepseek-v4.1-flash`) | `deepseek` | `opencode-go` / `opencode_go` | Independent of `{google, openai}`. (`L1` OpenAI candidate `codex_luna_low` is excluded whenever `"openai"` is an author.) |
+| `L1` | `kimi_k28_low` (`kimi-for-coding`, effort `low`) | `moonshot` | `kimi-code` / `kimi_code` | Uses **`kimi_code`** subscription pool (distinct from `opencode_go`); independent of `{google, openai}`. |
+| `L2` | `go_glm53` (`glm-5.3`, effort `high`) | `zhipu` | `opencode-go` / `opencode_go` | Actively verified on `omp/19.1.1` with `--no-context-files --no-rules --no-skills --no-tools --tools read,grep,glob`; independent of `{google, openai}`. (`L2` `codex_sol_medium` excluded for `"openai"`.) |
+| `L2` | `kimi_k31_pro_high` (`k3.1-pro`, effort `high`) | `moonshot` | `kimi-code` / `kimi_code` | Uses **`kimi_code`** quota pool; independent of `{google, openai}`. |
+| `L3` | `agy_opus_55_high` (`claude-opus-5-5-high`, `agy_review`) | `anthropic` | `antigravity` / `antigravity_ultra` | Eligible against `openai`/`google` artifacts only when Anthropic models were NOT substantial authors and local Antigravity `ro-reviewer` preconditions hold. (`L3` `codex_sol_high` & escalation `codex_astra_max` excluded for `"openai"`.) |
+| `L3` | `kimi_k31_pro_max` (`k3.1-pro`, effort `max`) | `moonshot` | `kimi-code` / `kimi_code` | Uses **`kimi_code`** quota pool; independent of `{google, openai}`. |
 
-All `codex_*` (`openai`) reviewers are deterministically rejected with `AUTHOR_MODEL_FAMILY_CONFLICT` whenever `"openai"` appears in `author_families`.
+All `codex_*` (`openai` family / `openai-codex` provider) reviewers are deterministically rejected with `AUTHOR_MODEL_FAMILY_CONFLICT` whenever `"openai"` appears in `author_families`.
 
 ### 5.3 Native Gemini Reviewer Feasibility Assessment
 

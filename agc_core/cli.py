@@ -166,6 +166,17 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ad_ver.add_argument("--verification-file", type=Path, default=None, help="Override agent-verifications.json path.")
     p_ad_ver.add_argument("--record", action="store_true", help="Record verification attestation in agent-verifications.json.")
     p_ad_ver.add_argument("--confirm", action="store_true", help="Explicit confirmation required when using --record.")
+    p_ad_ver.add_argument(
+        "--verification-level",
+        choices=("static_wiring", "live_execution"),
+        default="static_wiring",
+        help="Verification level when recording attestation (defaults to static_wiring).",
+    )
+    p_ad_ver.add_argument(
+        "--evidence-ref",
+        default=None,
+        help="Execution evidence report/artifact reference required with --verification-level live_execution.",
+    )
 
     p_ad_res = ad_sub.add_parser("restore", help="Restore target instruction file from an atomic adapter backup.")
     p_ad_res.add_argument("--backup-id", required=True, help="Backup identifier from deploy output.")
@@ -213,6 +224,7 @@ def _run_adapter_cmd(
             args.agent,
             scope=args.scope,
             home_dir=args.home_dir,
+            lib_dir=lib_res,
             skill_path=args.skill_path,
             cli_path=args.cli_path,
             profile_id=args.profile_id,
@@ -225,6 +237,7 @@ def _run_adapter_cmd(
             scope=args.scope,
             project_dir=args.project_dir,
             home_dir=args.home_dir,
+            lib_dir=lib_res,
             skill_path=args.skill_path,
             cli_path=args.cli_path,
             profile_id=args.profile_id,
@@ -238,6 +251,7 @@ def _run_adapter_cmd(
             scope=args.scope,
             project_dir=args.project_dir,
             home_dir=args.home_dir,
+            lib_dir=lib_res,
             skill_path=args.skill_path,
             cli_path=args.cli_path,
             profile_id=args.profile_id,
@@ -259,6 +273,8 @@ def _run_adapter_cmd(
             skill_path=args.skill_path,
             record=args.record,
             confirm=args.confirm,
+            verification_level=args.verification_level,
+            evidence_ref=args.evidence_ref,
         )
         st = payload["status"]
         code = 3 if st == "drifted" else (1 if st == "incompatible_or_unknown" else 0)

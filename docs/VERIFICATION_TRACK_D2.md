@@ -6,7 +6,7 @@
   - Live runtime `~/.local/share/agc/releases/v0.4-36fad2e` and `~/.local/bin/agc`: **untouched**.
   - Global native configs (`~/.gemini/config/GEMINI.md`, `~/.codex/AGENTS.md`, `~/.omp/agent/AGENTS.md`, `~/.codex/config.toml`, `~/.gemini/antigravity-cli/settings.json`): **untouched**.
   - External governance repo & `review-models.yaml`: **untouched**.
-  - Incremental cash cost: **`$0.00`** (existing `agy` and `codex` subscriptions only).
+  - Incremental cash cost: **`$0.00`** (uses existing `agy` and `codex` subscriptions; note that `$0.00` incremental cash still consumes existing subscription quota/rate headroom, and this isolated project experiment is neither a production global governance migration nor a live multi-model independent Review invocation).
 
 ---
 
@@ -32,12 +32,12 @@ Staged candidate `agc_core`, `agc_studio`, `skills`, and `examples/integrations/
 
 ### 2.2 Project-Scoped Adapter Diffs (`preview` -> `deploy --confirm` -> `verify --record --confirm`)
 
-1. **Antigravity Project Rule (`.agents/rules/agc-entry.md`, 1,123 bytes <= 24,576 byte limit):**
+1. **Antigravity Project Rule (`.agents/rules/agc-entry.md`, updated closure profile-neutral format <= `24,576` byte limit):**
 
 ```diff
 --- /dev/null
 +++ b/agc-entry.md
-@@ -0,0 +1,13 @@
+@@ -0,0 +1,16 @@
 +<!-- AGC:BEGIN adapter=antigravity scope=project rev=v1 -->
 +## Agent Governance Core (AGC)
 +
@@ -45,20 +45,23 @@ Staged candidate `agc_core`, `agc_studio`, `skills`, and `examples/integrations/
 +- **Shared Integration Skill (Read-Only SSOT):** `/tmp/agc-d2-handoff-home/current/skills/agc-integration/SKILL.md`
 +- **AGC CLI:** `/tmp/agc-d2-handoff-bin/agc`
 +
-+For substantive tasks, workflow transitions, or recovery after context loss:
-+1. Read `/tmp/agc-d2-handoff-home/current/skills/agc-integration/SKILL.md` first (preserve SSOT; never duplicate governance rules here).
-+2. Run `/tmp/agc-d2-handoff-bin/agc discover --harness agy` and `/tmp/agc-d2-handoff-bin/agc resolve --harness agy --task-json '{"task_id":"...","work_class":"...","domains":[...]}' --save <snapshot>` (or `/tmp/agc-d2-handoff-bin/agc load --state <snapshot> --harness agy` on handoff/recovery).
++For substantive tasks, scope/domain shifts, or recovery after context loss:
++1. Read `/tmp/agc-d2-handoff-home/current/skills/agc-integration/SKILL.md` first and follow its task-input, on-demand discovery, proportionate `--save`, and recovery rules (preserve SSOT; never duplicate governance rules here).
++2. Invoke `/tmp/agc-d2-handoff-bin/agc` with `--harness agy` as directed by the Integration Skill:
++   - Resolve: `/tmp/agc-d2-handoff-bin/agc resolve --harness agy --task-json '<task-json-per-active-profile>'`
++   - Discover (on demand): `/tmp/agc-d2-handoff-bin/agc discover --harness agy`
++   - Recover / handoff: `/tmp/agc-d2-handoff-bin/agc load --state <snapshot> --harness agy`
 +3. Follow the resolved Profile, Workflow, Skills, and required Policy Docs directly from their canonical paths.
-+4. Simple Q&A / trivial single-fact lookups do not require workflow invocation. Advisory AGC outputs are never authorization or Review PASS; native sandbox/permission settings remain unchanged.
++4. Simple Q&A / trivial micro-tasks do not require workflow invocation. Advisory AGC outputs are never authorization or Review PASS; native sandbox/permission settings remain unchanged.
 +<!-- AGC:END -->
 ```
 
-2. **Codex Project Instruction Entry (`AGENTS.md`, 1,119 bytes <= 32,768 byte limit):**
+2. **Codex Project Instruction Entry (`AGENTS.md`, updated closure profile-neutral format <= `32,768` byte limit):**
 
 ```diff
 --- /dev/null
 +++ b/AGENTS.md
-@@ -0,0 +1,13 @@
+@@ -0,0 +1,16 @@
 +<!-- AGC:BEGIN adapter=codex scope=project rev=v1 -->
 +## Agent Governance Core (AGC)
 +
@@ -66,15 +69,18 @@ Staged candidate `agc_core`, `agc_studio`, `skills`, and `examples/integrations/
 +- **Shared Integration Skill (Read-Only SSOT):** `/tmp/agc-d2-handoff-home/current/skills/agc-integration/SKILL.md`
 +- **AGC CLI:** `/tmp/agc-d2-handoff-bin/agc`
 +
-+For substantive tasks, workflow transitions, or recovery after context loss:
-+1. Read `/tmp/agc-d2-handoff-home/current/skills/agc-integration/SKILL.md` first (preserve SSOT; never duplicate governance rules here).
-+2. Run `/tmp/agc-d2-handoff-bin/agc discover --harness codex` and `/tmp/agc-d2-handoff-bin/agc resolve --harness codex --task-json '{"task_id":"...","work_class":"...","domains":[...]}' --save <snapshot>` (or `/tmp/agc-d2-handoff-bin/agc load --state <snapshot> --harness codex` on handoff/recovery).
++For substantive tasks, scope/domain shifts, or recovery after context loss:
++1. Read `/tmp/agc-d2-handoff-home/current/skills/agc-integration/SKILL.md` first and follow its task-input, on-demand discovery, proportionate `--save`, and recovery rules (preserve SSOT; never duplicate governance rules here).
++2. Invoke `/tmp/agc-d2-handoff-bin/agc` with `--harness codex` as directed by the Integration Skill:
++   - Resolve: `/tmp/agc-d2-handoff-bin/agc resolve --harness codex --task-json '<task-json-per-active-profile>'`
++   - Discover (on demand): `/tmp/agc-d2-handoff-bin/agc discover --harness codex`
++   - Recover / handoff: `/tmp/agc-d2-handoff-bin/agc load --state <snapshot> --harness codex`
 +3. Follow the resolved Profile, Workflow, Skills, and required Policy Docs directly from their canonical paths.
-+4. Simple Q&A / trivial single-fact lookups do not require workflow invocation. Advisory AGC outputs are never authorization or Review PASS; native sandbox/permission settings remain unchanged.
++4. Simple Q&A / trivial micro-tasks do not require workflow invocation. Advisory AGC outputs are never authorization or Review PASS; native sandbox/permission settings remain unchanged.
 +<!-- AGC:END -->
 ```
 
-- `verify --record --confirm` recorded both attestations strictly in `/tmp/agc-d2-handoff/.agc/agent-verifications.json` (`antigravity:project` `agy 1.5.30`, `codex:project` `codex-cli 0.171.0`), resulting in `currently_verified` without touching `INSTALL_MANIFEST.json`.
+- `verify --record --confirm` (default `static_wiring` level) recorded static wiring attestations strictly in `/tmp/agc-d2-handoff/.agc/agent-verifications.json` (`antigravity:project` `agy 1.5.30`, `codex:project` `codex-cli 0.171.0`), yielding honest **`wiring_verified`** (`live_execution_verified: false`) without touching `INSTALL_MANIFEST.json`. Live execution evidence (§3 below) is tracked separately from static wiring checks and is never auto-promoted without explicit `--verification-level live_execution --evidence-ref ...`.
 
 ---
 

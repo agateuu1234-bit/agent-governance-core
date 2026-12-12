@@ -214,9 +214,13 @@ def _diag_payload_from_verify(
         "agc_wired": res["agc_wired"],
         "cli_path": res["cli_path"],
         "cli_exists": res["cli_exists"],
+        "cli_executable": res["cli_executable"],
         "integration_skill_path": res["integration_skill_path"],
         "integration_skill_exists": res["integration_skill_exists"],
         "central_library_path": str(central_library_path),
+        "verification_level": res["verification_level"],
+        "live_execution_verified": res["live_execution_verified"],
+        "evidence_ref": res["evidence_ref"],
         "drift_reasons": res["drift_reasons"],
         "conflicts": res["conflicts"],
         "verification_evidence": res["verification_evidence"],
@@ -294,9 +298,30 @@ def _build_omp_diag(
     entry_state = inspect_path_state(entry_path)
     agc_wired, wiring_error = check_entry_wiring(entry_path, "omp")
     cli_exists = cli_path.exists()
+    cli_executable = bool(cli_exists and is_executable_fn(str(cli_path)))
+    live_cli_resolved: str | None = None
+    live_cli_sha: str | None = None
+    if cli_executable:
+        try:
+            resolved_cli = cli_path.resolve()
+            live_cli_resolved = str(resolved_cli)
+            live_cli_sha = sha256_file(resolved_cli)
+        except OSError:
+            cli_executable = False
+            live_cli_resolved = None
+            live_cli_sha = None
     skill_exists = skill_path.is_file() and not os.path.islink(skill_path)
-    wired_deps = cli_exists and skill_exists
+    wired_deps = cli_executable and skill_exists
     live_skill_sha = sha256_file(skill_path) if skill_exists else None
+    agc_home_env = (env_map.get("AGC_HOME") or "").strip()
+    agc_home = Path(agc_home_env).expanduser() if agc_home_env else lib_dir.parent
+    current_link = agc_home / "current"
+    live_release_target: str | None = None
+    try:
+        if current_link.exists():
+            live_release_target = str(current_link.resolve())
+    except OSError:
+        live_release_target = None
 
     omp_manifest_verified = bool(
         manifest and isinstance(manifest.get("verified_agents"), list) and "omp" in manifest["verified_agents"]
@@ -320,6 +345,25 @@ def _build_omp_diag(
         historical_verified=omp_manifest_verified,
         live_cli_path=cli_path,
         live_skill_sha256=live_skill_sha,
+        cli_exists=cli_exists,
+        cli_executable=cli_executable,
+        live_binary_path=raw_bin,
+        live_target_path=str(entry_path),
+        live_scope="global",
+        live_cli_sha256=live_cli_sha,
+        live_cli_resolved_path=live_cli_resolved,
+        live_skill_path=skill_path,
+        live_release_target=live_release_target,
+    )
+    out_level = (
+        "live_execution"
+        if status == "currently_verified"
+        else ("static_wiring" if status == "wiring_verified" else ("historical" if status == "historically_verified" else "none"))
+    )
+    out_evidence_ref = (
+        active_rec.get("evidence_ref")
+        if isinstance(active_rec, dict) and status == "currently_verified"
+        else None
     )
     return {
         "id": "omp",
@@ -335,9 +379,13 @@ def _build_omp_diag(
         "agc_wired": agc_wired,
         "cli_path": str(cli_path),
         "cli_exists": cli_exists,
+        "cli_executable": cli_executable,
         "integration_skill_path": str(skill_path),
         "integration_skill_exists": skill_exists,
         "central_library_path": str(lib_dir),
+        "verification_level": out_level,
+        "live_execution_verified": status == "currently_verified",
+        "evidence_ref": out_evidence_ref,
         "drift_reasons": drift_reasons,
         "conflicts": [],
         "verification_evidence": {

@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -29,6 +30,7 @@ HARNESS_TOKENS: dict[str, str] = {"antigravity": "agy", "codex": "codex"}
 ANTIGRAVITY_RULE_MAX_BYTES = 24 * 1024
 CODEX_DEFAULT_DOC_MAX_BYTES = 32 * 1024
 VERIFICATION_SCHEMA = "agc-agent-verifications/v1"
+VERIFICATION_LEVELS: frozenset[str] = frozenset({"static_wiring", "live_execution"})
 BACKUP_META_SCHEMA = "agc-adapter-backup/v1"
 
 _BEGIN_RE = re.compile(r"<!--\s*AGC:BEGIN(?P<attrs>(?:\s+[^>]*)?)\s*-->")
@@ -158,8 +160,11 @@ def _has_symlink_component(path: Path, stop_at: Path | None = None) -> str | Non
 
 
 def _atomic_write_bytes(target: Path, data: bytes) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+    except OSError as exc:
+        raise AgcBlockedError("IO_ERROR", target_path=str(target), detail=str(exc)) from exc
     tmp_path = Path(tmp_name)
     try:
         with os.fdopen(fd, "wb") as handle:
@@ -167,6 +172,12 @@ def _atomic_write_bytes(target: Path, data: bytes) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp_path, target)
+    except OSError as exc:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise AgcBlockedError("IO_ERROR", target_path=str(target), detail=str(exc)) from exc
     except Exception:
         try:
             tmp_path.unlink(missing_ok=True)
@@ -472,12 +483,95 @@ def locate_adapter(
     }
 
 
+def _resolve_render_profile_hint(
+    profile_path: Path | None,
+    lib_dir: Path | None,
+    profile_id: str | None,
+) -> tuple[str | None, str, str | None]:
+    """Read active profile/catalog metadata defensively to pick a profile-neutral task template."""
+    prof_file: Path | None = None
+    if profile_path is not None and profile_path.is_file() and not os.path.islink(profile_path):
+        prof_file = profile_path
+    elif lib_dir is not None:
+        cand = lib_dir / "profile.json"
+        if cand.is_file() and not os.path.islink(cand):
+            prof_file = cand
+
+    if prof_file is not None:
+        try:
+            raw = json.loads(prof_file.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            return profile_id, "profile_neutral", None
+        if isinstance(raw, dict):
+            raw_pid = raw.get("profile_id")
+            eff_pid = profile_id or (raw_pid.strip() if isinstance(raw_pid, str) and raw_pid.strip() else None)
+            if raw.get("mode") == "skills_only":
+                return eff_pid, "skills_only", '{"task_id":"task-slug"}'
+            cls_cfg = raw.get("classification")
+            if isinstance(cls_cfg, dict):
+                cls_field = cls_cfg.get("field")
+                allowed = cls_cfg.get("allowed_values")
+                if allowed is None:
+                    allowed = cls_cfg.get("allowed")
+                if isinstance(cls_field, str) and cls_field.strip() and isinstance(allowed, list):
+                    valid_vals = [v.strip() for v in allowed if isinstance(v, str) and v.strip()]
+                    if valid_vals:
+                        first_val = valid_vals[0]
+                        sample: dict[str, Any] = {"task_id": "task-slug", cls_field.strip(): first_val}
+                        routes = raw.get("routes")
+                        if isinstance(routes, list):
+                            has_non_domain_route = False
+                            first_domain: str | None = None
+                            for r in routes:
+                                if not isinstance(r, dict):
+                                    continue
+                                cond = r.get("when") if isinstance(r.get("when"), dict) else r
+                                if cond.get("default") is True:
+                                    continue
+                                c_in = cond.get("class_in")
+                                matches_cls = True
+                                if isinstance(c_in, list) and c_in:
+                                    matches_cls = first_val in c_in
+                                if not matches_cls:
+                                    continue
+                                d_in = cond.get("domain_in")
+                                if isinstance(d_in, list) and d_in:
+                                    if first_domain is None:
+                                        for d in d_in:
+                                            if isinstance(d, str) and d.strip():
+                                                first_domain = d.strip()
+                                                break
+                                else:
+                                    has_non_domain_route = True
+                            if not has_non_domain_route and first_domain is not None:
+                                sample["domains"] = [first_domain]
+                        return eff_pid, "profile_v2", json.dumps(sample, separators=(",", ":"))
+        return profile_id, "profile_neutral", None
+
+    if lib_dir is not None:
+        cat_file = lib_dir / "catalog.json"
+        if cat_file.is_file() and not os.path.islink(cat_file):
+            try:
+                cat = json.loads(cat_file.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                return profile_id, "profile_neutral", None
+            if isinstance(cat, dict):
+                schema = cat.get("schema")
+                if schema == "agc-catalog/v2" and cat.get("mode") == "skills_only":
+                    return profile_id, "skills_only", '{"task_id":"task-slug"}'
+                if schema == "agc-catalog/v1":
+                    return profile_id, "legacy_v1", '{"task_id":"task-slug","work_class":"development","domains":["development"]}'
+
+    return profile_id, "profile_neutral", None
+
+
 def render_adapter(
     agent: str,
     *,
     scope: str = "project",
     home_dir: Path | None = None,
     env: dict[str, str] | None = None,
+    lib_dir: Path | None = None,
     skill_path: Path | None = None,
     cli_path: Path | None = None,
     profile_id: str | None = None,
@@ -490,7 +584,7 @@ def render_adapter(
     harness = HARNESS_TOKENS[ag]
     home = Path(home_dir) if home_dir is not None else Path.home()
     env_map = dict(env) if env is not None else None
-    def_cli, def_skill = _default_cli_and_skill(home, env_map=env_map)
+    def_cli, def_skill = _default_cli_and_skill(home, lib_dir=lib_dir, env_map=env_map)
     cli_str = str(cli_path or def_cli)
     skill_str = str(skill_path or def_skill)
 
@@ -505,7 +599,17 @@ def render_adapter(
             elif ag == "antigravity" and d in {"codex_agents_override_md", "codex_project_doc_fallback"}:
                 unsupported.append(d)
 
-    prof_flag = f" --profile {profile_path}" if profile_path is not None else ""
+    eff_profile_id, render_mode, example_task_json = _resolve_render_profile_hint(profile_path, lib_dir, profile_id)
+    cli_cmd = shlex.quote(cli_str)
+    prof_prefix = f" --profile {shlex.quote(str(profile_path))}" if profile_path is not None else ""
+    base_cmd = f"{cli_cmd}{prof_prefix}"
+    discover_cmd = f"{base_cmd} discover --harness {harness}"
+    load_cmd = f"{base_cmd} load --state <snapshot> --harness {harness}"
+    if example_task_json is not None:
+        resolve_cmd = f"{base_cmd} resolve --harness {harness} --task-json {shlex.quote(example_task_json)}"
+    else:
+        resolve_cmd = f"{base_cmd} resolve --harness {harness} --task-json '<task-json-per-active-profile>'"
+
     lines = [
         f"<!-- AGC:BEGIN adapter={ag} scope={sc} rev=v1 -->",
         "## Agent Governance Core (AGC)",
@@ -514,17 +618,20 @@ def render_adapter(
         f"- **Shared Integration Skill (Read-Only SSOT):** `{skill_str}`",
         f"- **AGC CLI:** `{cli_str}`",
     ]
-    if profile_id:
-        lines.append(f"- **Governance Profile:** `{profile_id}`")
+    if eff_profile_id:
+        lines.append(f"- **Governance Profile:** `{eff_profile_id}`")
     if profile_path is not None:
         lines.append(f"- **Profile File:** `{profile_path}`")
     lines.extend([
         "",
-        "For substantive tasks, workflow transitions, or recovery after context loss:",
-        f"1. Read `{skill_str}` first (preserve SSOT; never duplicate governance rules here).",
-        f"2. Run `{cli_str} discover --harness {harness}{prof_flag}` and `{cli_str} resolve --harness {harness} --task-json '{{\"task_id\":\"...\",\"work_class\":\"...\",\"domains\":[...]}}' --save <snapshot>{prof_flag}` (or `{cli_str} load --state <snapshot> --harness {harness}{prof_flag}` on handoff/recovery).",
+        "For substantive tasks, scope/domain shifts, or recovery after context loss:",
+        f"1. Read `{skill_str}` first and follow its task-input, on-demand discovery, proportionate `--save`, and recovery rules (preserve SSOT; never duplicate governance rules here).",
+        f"2. Invoke `{base_cmd}` with `--harness {harness}` as directed by the Integration Skill:",
+        f"   - Resolve: `{resolve_cmd}`",
+        f"   - Discover (on demand): `{discover_cmd}`",
+        f"   - Recover / handoff: `{load_cmd}`",
         "3. Follow the resolved Profile, Workflow, Skills, and required Policy Docs directly from their canonical paths.",
-        "4. Simple Q&A / trivial single-fact lookups do not require workflow invocation. Advisory AGC outputs are never authorization or Review PASS; native sandbox/permission settings remain unchanged.",
+        "4. Simple Q&A / trivial micro-tasks do not require workflow invocation. Advisory AGC outputs are never authorization or Review PASS; native sandbox/permission settings remain unchanged.",
         "<!-- AGC:END -->",
     ])
     block = "\n".join(lines)
@@ -534,6 +641,12 @@ def render_adapter(
         "agent": ag,
         "harness_token": harness,
         "scope": sc,
+        "render_mode": render_mode,
+        "commands": {
+            "resolve": resolve_cmd,
+            "discover": discover_cmd,
+            "load": load_cmd,
+        },
         "block": block,
         "block_sha256": _sha256_text(block),
         "byte_size": len(block.encode("utf-8")),
@@ -614,6 +727,7 @@ def preview_adapter(
     project_dir: Path | None = None,
     home_dir: Path | None = None,
     env: dict[str, str] | None = None,
+    lib_dir: Path | None = None,
     skill_path: Path | None = None,
     cli_path: Path | None = None,
     profile_id: str | None = None,
@@ -640,6 +754,7 @@ def preview_adapter(
         scope=sc,
         home_dir=home_dir,
         env=env,
+        lib_dir=lib_dir,
         skill_path=skill_path,
         cli_path=cli_path,
         profile_id=profile_id,
@@ -748,6 +863,7 @@ def deploy_adapter(
     project_dir: Path | None = None,
     home_dir: Path | None = None,
     env: dict[str, str] | None = None,
+    lib_dir: Path | None = None,
     skill_path: Path | None = None,
     cli_path: Path | None = None,
     profile_id: str | None = None,
@@ -772,6 +888,7 @@ def deploy_adapter(
         project_dir=proj,
         home_dir=home,
         env=env_map,
+        lib_dir=lib_dir,
         skill_path=skill_path,
         cli_path=cli_path,
         profile_id=profile_id,
@@ -870,7 +987,10 @@ def restore_adapter(
         action = "restored_original"
     else:
         if target.exists() and not os.path.islink(target):
-            target.unlink()
+            try:
+                target.unlink()
+            except OSError as exc:
+                raise AgcBlockedError("IO_ERROR", target_path=str(target), detail=str(exc)) from exc
         action = "removed_created_entry"
 
     return {
@@ -913,22 +1033,58 @@ def load_verifications_store(path: Path | None) -> dict[str, Any]:
     return raw
 
 
-def _entry_mentions_agc(entry_path: Path) -> bool:
-    if os.path.islink(entry_path) or not entry_path.is_file():
+def _resolve_release_target(home: Path, lib_dir: Path | None, env_map: dict[str, str]) -> str | None:
+    agc_home_env = (env_map.get("AGC_HOME") or "").strip()
+    agc_home = (
+        Path(agc_home_env).expanduser()
+        if agc_home_env
+        else (lib_dir.parent if lib_dir is not None else home / ".local" / "share" / "agc")
+    )
+    current_link = agc_home / "current"
+    try:
+        if current_link.exists():
+            return str(current_link.resolve())
+    except OSError:
+        return None
+    return None
+
+
+def _entry_mentions_agc(entry_path: Path, *, allow_valid_symlink: bool = False) -> bool:
+    if os.path.islink(entry_path):
+        if not allow_valid_symlink or not entry_path.exists():
+            return False
+        try:
+            read_target = entry_path.resolve()
+        except OSError:
+            return False
+    else:
+        read_target = entry_path
+    if not read_target.is_file():
         return False
     try:
-        text = entry_path.read_text(encoding="utf-8", errors="ignore")
+        text = read_target.read_text(encoding="utf-8", errors="ignore")
     except OSError:
         return False
     return ("agc-integration" in text) or ("agc_core" in text) or ("/.local/bin/agc" in text) or ("AGC:BEGIN" in text)
 
 
-def check_entry_wiring(entry_path: Path, expected_agent: str) -> tuple[bool, str | None]:
+def check_entry_wiring(
+    entry_path: Path, expected_agent: str, *, allow_valid_symlink: bool = False
+) -> tuple[bool, str | None]:
     """Return `(agc_wired, wiring_error_reason)` for `entry_path`."""
-    if os.path.islink(entry_path) or not entry_path.is_file():
+    if os.path.islink(entry_path):
+        if not allow_valid_symlink or not entry_path.exists():
+            return False, None
+        try:
+            read_target = entry_path.resolve()
+        except OSError:
+            return False, "IO_ERROR"
+    else:
+        read_target = entry_path
+    if not read_target.is_file():
         return False, None
     try:
-        raw = entry_path.read_text(encoding="utf-8", errors="strict")
+        raw = read_target.read_text(encoding="utf-8", errors="strict")
     except OSError:
         return False, "IO_ERROR"
     except UnicodeDecodeError:
@@ -943,7 +1099,7 @@ def check_entry_wiring(entry_path: Path, expected_agent: str) -> tuple[bool, str
             return False, exc.reason
         if span is not None:
             return True, None
-    return _entry_mentions_agc(entry_path), None
+    return _entry_mentions_agc(read_target, allow_valid_symlink=allow_valid_symlink), None
 
 
 def evaluate_agent_status(
@@ -960,8 +1116,17 @@ def evaluate_agent_status(
     historical_verified: bool,
     live_cli_path: Path,
     live_skill_sha256: str | None,
+    cli_exists: bool = True,
+    cli_executable: bool = True,
+    live_binary_path: str | None = None,
+    live_target_path: str | None = None,
+    live_scope: str | None = None,
+    live_cli_sha256: str | None = None,
+    live_cli_resolved_path: str | None = None,
+    live_skill_path: Path | None = None,
+    live_release_target: str | None = None,
 ) -> tuple[str, list[str]]:
-    """Evaluate honest 7-state Agent Diagnostics status and concrete drift reasons."""
+    """Evaluate honest multi-state Agent Diagnostics status and concrete drift reasons."""
     reasons: list[str] = []
     kind = entry_state.get("kind")
     entry_present = bool(entry_state.get("exists"))
@@ -993,7 +1158,12 @@ def evaluate_agent_status(
 
     # Both `installed` and `agc_wired` are True.
     if not wired_deps_ok:
-        reasons.append("MISSING_CLI_OR_INTEGRATION_SKILL")
+        if cli_exists and not cli_executable:
+            reasons.append("CLI_NOT_EXECUTABLE")
+        if (not cli_exists) or (live_skill_sha256 is None):
+            reasons.append("MISSING_CLI_OR_INTEGRATION_SKILL")
+        if not reasons:
+            reasons.append("MISSING_CLI_OR_INTEGRATION_SKILL")
     for conflict in conflicts:
         code = str(conflict.get("code") or "CONFLICT")
         if conflict.get("severity") == "blocking" or code in {"SIZE_LIMIT_EXCEEDED", "EFFECTIVE_DOC_CAP_WARNING"}:
@@ -1006,16 +1176,51 @@ def evaluate_agent_status(
         if active_record.get("entry_sha256") != live_entry_sha:
             reasons.append("ENTRY_SHA256_MISMATCH")
             return "drifted", reasons
+        if live_target_path is not None and active_record.get("target_path") != live_target_path:
+            reasons.append("TARGET_PATH_CHANGED")
+            return "drifted", reasons
+        if live_scope is not None and active_record.get("scope") != live_scope:
+            reasons.append("SCOPE_MISMATCH")
+            return "drifted", reasons
+
         stale_reasons: list[str] = []
+        for req_k in ("target_path", "binary_path", "cli_sha256", "integration_skill_path"):
+            val = active_record.get(req_k)
+            if not isinstance(val, str) or not val.strip():
+                stale_reasons.append("INCOMPLETE_ATTESTATION_BINDING")
+                break
+        if live_binary_path is not None and active_record.get("binary_path") != live_binary_path:
+            stale_reasons.append("BINARY_PATH_CHANGED")
         if active_record.get("binary_version") != binary_version:
             stale_reasons.append("BINARY_VERSION_CHANGED")
         if active_record.get("cli_path") != str(live_cli_path):
             stale_reasons.append("CLI_PATH_CHANGED")
+        if (
+            live_cli_resolved_path is not None
+            and active_record.get("cli_resolved_path")
+            and active_record.get("cli_resolved_path") != live_cli_resolved_path
+        ):
+            stale_reasons.append("CLI_TARGET_CHANGED")
+        if live_cli_sha256 is not None and active_record.get("cli_sha256") != live_cli_sha256:
+            stale_reasons.append("CLI_SHA256_CHANGED")
+        if live_skill_path is not None and active_record.get("integration_skill_path") != str(live_skill_path):
+            stale_reasons.append("INTEGRATION_SKILL_PATH_CHANGED")
         if active_record.get("integration_skill_sha256") != live_skill_sha256:
             stale_reasons.append("INTEGRATION_SKILL_SHA256_CHANGED")
+        if (
+            live_release_target is not None
+            and active_record.get("release_target") is not None
+            and active_record.get("release_target") != live_release_target
+        ):
+            stale_reasons.append("RELEASE_TARGET_CHANGED")
         if stale_reasons:
             return "historically_verified", stale_reasons
-        return "currently_verified", []
+
+        rec_level = active_record.get("verification_level")
+        rec_ev = active_record.get("evidence_ref")
+        if rec_level == "live_execution" and isinstance(rec_ev, str) and rec_ev.strip():
+            return "currently_verified", []
+        return "wiring_verified", []
 
     if historical_verified:
         return "historically_verified", ["MANIFEST_ONLY_HISTORICAL_ATTESTATION"]
@@ -1037,30 +1242,45 @@ def verify_adapter(
     skill_path: Path | None = None,
     record: bool = False,
     confirm: bool = False,
+    verification_level: str = "static_wiring",
+    evidence_ref: str | None = None,
     which_fn: Callable[[str], str | None] | None = None,
     version_fn: Callable[[str], str | None] | None = None,
     is_executable_fn: Callable[[str], bool] | None = None,
 ) -> dict[str, Any]:
-    """Verify current 7-state wiring status and optionally record explicit attestation."""
+    """Verify current wiring & attestation status without conflating static wiring with live runs."""
     ag = _validate_agent(agent)
     home = Path(home_dir) if home_dir is not None else Path.home()
     env_map = dict(env) if env is not None else dict(os.environ)
     proj = Path(project_dir) if project_dir is not None else None
     sc = _validate_scope(scope, proj)
 
+    vlevel = (verification_level or "").strip().lower()
+    if vlevel not in VERIFICATION_LEVELS:
+        raise AgcBlockedError(
+            "INVALID_VERIFICATION_LEVEL",
+            verification_level=verification_level,
+            allowed=sorted(VERIFICATION_LEVELS),
+        )
     if record and not confirm:
         raise AgcBlockedError(
             "CONFIRMATION_REQUIRED",
             detail="Recording agent verification attestation requires confirm=True (--confirm).",
         )
+    if record and vlevel == "live_execution" and not (isinstance(evidence_ref, str) and evidence_ref.strip()):
+        raise AgcBlockedError(
+            "EVIDENCE_REF_REQUIRED",
+            detail="Live execution attestation requires --evidence-ref pointing to recorded execution evidence.",
+        )
 
+    is_exec = is_executable_fn if is_executable_fn is not None else is_executable_file
     det = detect_adapter(
         ag,
         home_dir=home,
         env=env_map,
         which_fn=which_fn,
         version_fn=version_fn,
-        is_executable_fn=is_executable_fn,
+        is_executable_fn=is_exec,
     )
     loc = locate_adapter(ag, scope=sc, project_dir=proj, home_dir=home, env=env_map)
 
@@ -1068,15 +1288,35 @@ def verify_adapter(
     eff_cli = Path(cli_path) if cli_path is not None else def_cli
     eff_skill = Path(skill_path) if skill_path is not None else def_skill
     cli_exists = eff_cli.exists()
+    cli_executable = bool(cli_exists and is_exec(str(eff_cli)))
+    live_cli_resolved: str | None = None
+    live_cli_sha: str | None = None
+    if cli_executable:
+        try:
+            resolved_cli = eff_cli.resolve()
+            live_cli_resolved = str(resolved_cli)
+            live_cli_sha = sha256_file(resolved_cli)
+        except OSError:
+            cli_executable = False
+            live_cli_resolved = None
+            live_cli_sha = None
     skill_exists = eff_skill.is_file() and not os.path.islink(eff_skill)
-    wired_deps_ok = cli_exists and skill_exists
+    wired_deps_ok = cli_executable and skill_exists
     live_skill_sha = sha256_file(eff_skill) if skill_exists else None
+    live_release_target = _resolve_release_target(home, lib_dir, env_map)
 
     target = Path(loc["target_path"])
     tstate = loc["target_state"]
-    agc_wired, wiring_error = check_entry_wiring(target, ag)
+    agc_wired, wiring_error = check_entry_wiring(target, ag, allow_valid_symlink=True)
 
-    conflicts = list(loc["conflicts"])
+    conflicts: list[dict[str, Any]] = []
+    for raw_c in loc["conflicts"]:
+        c = dict(raw_c)
+        if c.get("code") == "SYMLINK_TARGET" and tstate.get("kind") == "symlink_valid" and agc_wired:
+            c["severity"] = "info"
+            c["deploy_blocked"] = True
+        conflicts.append(c)
+
     size_bytes = int(tstate.get("size_bytes") or 0)
     if tstate.get("exists") and ag == "antigravity" and size_bytes > int(loc["byte_limit"]):
         conflicts.append({
@@ -1123,7 +1363,9 @@ def verify_adapter(
             prereq_issues.append(wiring_error)
         if not agc_wired:
             prereq_issues.append("ENTRY_NOT_AGC_WIRED")
-        if not wired_deps_ok:
+        if cli_exists and not cli_executable:
+            prereq_issues.append("CLI_NOT_EXECUTABLE")
+        if (not cli_exists) or (not skill_exists):
             prereq_issues.append("MISSING_CLI_OR_INTEGRATION_SKILL")
         if any(c.get("severity") == "blocking" for c in conflicts):
             prereq_issues.extend(str(c.get("code")) for c in conflicts if c.get("severity") == "blocking")
@@ -1142,8 +1384,14 @@ def verify_adapter(
             "binary_version": det["version"],
             "entry_sha256": tstate.get("sha256"),
             "cli_path": str(eff_cli),
+            "cli_resolved_path": live_cli_resolved,
+            "cli_sha256": live_cli_sha,
             "integration_skill_path": str(eff_skill),
             "integration_skill_sha256": live_skill_sha,
+            "release_target": live_release_target,
+            "verification_level": vlevel,
+            "evidence_ref": evidence_ref.strip() if isinstance(evidence_ref, str) and evidence_ref.strip() else None,
+            "live_execution_verified": vlevel == "live_execution",
             "recorded_at_utc": _utc_now_iso(),
         }
         records = dict(store.get("records") or {})
@@ -1167,6 +1415,26 @@ def verify_adapter(
         historical_verified=historical_verified,
         live_cli_path=eff_cli,
         live_skill_sha256=live_skill_sha,
+        cli_exists=cli_exists,
+        cli_executable=cli_executable,
+        live_binary_path=det["binary_path"],
+        live_target_path=str(target),
+        live_scope=sc,
+        live_cli_sha256=live_cli_sha,
+        live_cli_resolved_path=live_cli_resolved,
+        live_skill_path=eff_skill,
+        live_release_target=live_release_target,
+    )
+
+    out_level = (
+        "live_execution"
+        if status == "currently_verified"
+        else ("static_wiring" if status == "wiring_verified" else ("historical" if status == "historically_verified" else "none"))
+    )
+    out_evidence_ref = (
+        active_rec.get("evidence_ref")
+        if isinstance(active_rec, dict) and status == "currently_verified"
+        else None
     )
 
     return {
@@ -1184,9 +1452,15 @@ def verify_adapter(
         "target_state": tstate,
         "cli_path": str(eff_cli),
         "cli_exists": cli_exists,
+        "cli_executable": cli_executable,
+        "cli_sha256": live_cli_sha,
+        "release_target": live_release_target,
         "integration_skill_path": str(eff_skill),
         "integration_skill_exists": skill_exists,
         "integration_skill_sha256": live_skill_sha,
+        "verification_level": out_level,
+        "live_execution_verified": status == "currently_verified",
+        "evidence_ref": out_evidence_ref,
         "drift_reasons": drift_reasons,
         "conflicts": conflicts,
         "verification_file": str(ver_path),

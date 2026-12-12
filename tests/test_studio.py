@@ -522,8 +522,35 @@ class StudioAcceptanceTests(unittest.TestCase):
             }),
             encoding="utf-8",
         )
+        # Default --record produces wiring_verified (static only); live_execution + evidence_ref produces currently_verified.
         skill_path = REPO_ROOT / "skills" / "agc-integration" / "SKILL.md"
         fake_cli = self.home / ".local" / "bin" / "agc"
+        v_static = verify_adapter(
+            "codex",
+            scope="global",
+            home_dir=self.home,
+            lib_dir=self.lib,
+            cli_path=fake_cli,
+            skill_path=skill_path,
+            which_fn=self.config.which_fn,
+            version_fn=self.config.version_fn,
+            record=True,
+            confirm=True,
+        )
+        self.assertEqual(v_static["status"], "wiring_verified")
+        self.assertFalse(v_static["live_execution_verified"])
+        diag_static = collect_agent_diagnostics(
+            self.lib,
+            {"library": self.lib},
+            manifest_path=hist_manifest,
+            home_dir=self.home,
+            which_fn=self.config.which_fn,
+            version_fn=self.config.version_fn,
+        )
+        codex_static = next(a for a in diag_static["agents"] if a["id"] == "codex")
+        self.assertEqual(codex_static["status"], "wiring_verified")
+        self.assertFalse(codex_static["live_execution_verified"])
+
         verify_adapter(
             "codex",
             scope="global",
@@ -535,6 +562,8 @@ class StudioAcceptanceTests(unittest.TestCase):
             version_fn=self.config.version_fn,
             record=True,
             confirm=True,
+            verification_level="live_execution",
+            evidence_ref="docs/VERIFICATION_TRACK_D2.md",
         )
         diag_ver = collect_agent_diagnostics(
             self.lib,
@@ -548,6 +577,9 @@ class StudioAcceptanceTests(unittest.TestCase):
         self.assertEqual(ver_statuses["antigravity"], "historically_verified")
         self.assertEqual(ver_statuses["omp"], "historically_verified")
         self.assertEqual(ver_statuses["codex"], "currently_verified")
+        codex_live = next(a for a in diag_ver["agents"] if a["id"] == "codex")
+        self.assertTrue(codex_live["live_execution_verified"])
+        self.assertEqual(codex_live["evidence_ref"], "docs/VERIFICATION_TRACK_D2.md")
 
         # Verify drifted when Codex entry mutates after record, and incompatible_or_unknown when broken symlink.
         (self.home / ".codex" / "AGENTS.md").write_text("# Codex\nUse agc-integration\nDrifted\n", encoding="utf-8")
