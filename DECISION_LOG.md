@@ -162,8 +162,8 @@
 
 ## `D-022` — `WP-D2-01` Targeted Closure, Confirmed Product Requirements Sync (`A–E`) & Controlled `v0.5` Authorization
 - **Date:** 2026-12-12
-- **Status:** `CLOSING_FOR_REVIEW_MERGE_AND_V05_DEPLOY` (`feat/wp-d2-config-adapter`, PR #10; awaiting `D2-PREPR` R3/6 `L2 PASS` before merge & `v0.5` deploy)
-- **Evidence Tier:** `E1`/`E2`/`E3` (`docs/TRACK_D0_ARCHITECTURE_AND_REUSE.md` §10, `docs/PERSONAL_GOVERNANCE_PORTABILITY_D2.md`, `docs/VERIFICATION_TRACK_D2.md`)
+- **Status:** `APPROVED_FOR_MERGE_AND_V05_DEPLOY (D2-PREPR L2 PASS 3/6 @ ead06762)` (`feat/wp-d2-config-adapter`, PR #10)
+- **Evidence Tier:** `E1`/`E2`/`E3` (`docs/TRACK_D0_ARCHITECTURE_AND_REUSE.md` §10, `docs/PERSONAL_GOVERNANCE_PORTABILITY_D2.md`, `docs/VERIFICATION_TRACK_D2.md`, `46/46` unit tests `OK`, `D2-PREPR` R3 `PASS` `0C/0M/0m/5s`)
 - **Decision:**
   1. **Targeted Closure (`1.1`–`1.3`):** Make `render_adapter` profile-neutral (adapting examples for `legacy_v1`, `v2` custom classification, and `skills_only`, moving global `--profile` before subcommands with shell-safe quoting, and delegating task semantics to the shared Integration Skill); separate static wiring verification (`wiring_verified` via `static_wiring`) from attested live execution (`currently_verified` only when `verification_level="live_execution"` + non-empty `evidence_ref` and full target/binary/CLI/release bindings match); and correct `docs/PERSONAL_GOVERNANCE_PORTABILITY_D2.md` on existing Antigravity/OMP wiring, symlinked `GEMINI.md` SSOT protection, incomplete Codex global inheritance without `COMMON_RULES`, `kimi_code` pool attribution, and cumulative artifact-author independence.
   2. **Confirmed Product Requirements Persistence (Requirements Only — Unimplemented):** Record Section A–E requirements (`Governance Onboarding` 3 modes with zero-AI `Preserve` & `Minimal Adaptation`; `Visual Profile Designer`; `Visual Workflow Designer` with edge-based semantics & single-authority invariant; `Isolated Optional Intelligence`; unified `AGC` product boundary) in `docs/TRACK_D0_ARCHITECTURE_AND_REUSE.md` §10 and `ROADMAP.md`. Zero new runtime code is implemented for A–E in D2.
