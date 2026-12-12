@@ -25,7 +25,7 @@
 
 ## Long-Term Product Roadmap (Tracks A–D)
 
-### Track A — `AGC Core` (Current v0.1 Delivery)
+### Track A — `AGC Core` (`v0.1` Merged PR #1; Active in `v0.3`)
 - Passive Python `>= 3.11` stdlib-only CLI (`resolve`, `load`, `discover`) reusable by both CLI callers and future UI layers.
 - Single authoritative shared Integration Skill (`skills/agc-integration/SKILL.md`).
 - Trusted `catalog.json` + central/external `--source-root` references + open-ended metadata-only skill discovery.
@@ -42,8 +42,14 @@
 - **Core invariant:** Agents continue to use AGC passively via CLI without requiring `AGC Studio` to stay running; native permissions and Reviewer flags remain untouched (`docs/AGC_STUDIO.md`).
 - **Deferred Post-MVP:** Visual workflow/policy editing with Git PR flows, global skill search indexing, and Windows native file locking.
 
-### Track D — `Future Integration & Next-Stage Evolution` (`Track D0` Not Started — Pending Independent User Authorization)
-- Additional harnesses (`Claude Code`, `OpenCode`, `Kimi Code`) once empirically verified.
-- Native lifecycle/compaction hooks and more reliable high-token compaction recovery where harnesses provide verifiable hooks.
-- **Expanded Next-Stage Direction (`D-017` / `D-018`, `Track D0` Unstarted):** Agent-neutral, Governance-neutral, Model-neutral architecture; user-supplied Governance Profiles; universal Agent Adapters; unified Rules/MD/Skills/Workflow management; natural-language Workflow flowcharts; actual agent execution trace feedback and governance compliance statistics; optional AI semantic analysis & prompt optimization (all strictly unstarted pending independent user direction and authorization).
-- Optional visual workflow editing and `Orca` / `T3 Code` ecosystem integrations.
+### Track D — `Governance-Neutral Core & Universal Integration`
+- **D0 (`WP-D0-01`, `DONE — ACCEPTED (D0-REVIEW L2 PASS)`):** Read-only baseline & `v0.3`/`v0.3.1` audit, OSS reuse evaluation, Governance-neutral Core/Adapter/Studio/Analytics/AI architecture, and confirmed user decisions (`docs/TRACK_D0_ARCHITECTURE_AND_REUSE.md`).
+- **D1 (`WP-D1-01`, `AUTHORIZED — CANDIDATE PR ONLY`):** Minimal policy externalization (`agc-catalog/v2` + optional `profile.json`), SSOT rule/skill/workflow referencing, `v1` Personal Profile strictness preservation, and 4-profile verification (Full Personal, Simple Dev w/o Review, Research/Content, MD+Skills only w/o Workflows).
+- **D2 (`UNSTARTED — AWAITING SEPARATE AUTHORIZATION`):** Minimal `Config Adapter` (`detect/locate/render/deploy/verify/restore`), managed-block preservation with diff preview & rollback, `Antigravity ↔ Codex` bidirectional project handoff, and `Agent Diagnostics` alignment without modifying native permissions.
+- **D3 (`UNSTARTED — AWAITING SEPARATE AUTHORIZATION`):** Extend verified `Config Adapter` to `OMP` & `Claude Code`, document adapter contributor conventions, and add Studio one-click switch UI for `verified` harnesses only.
+
+### Track E — `Workflow Observability & Optional Intelligence` (`UNSTARTED — AWAITING SEPARATE AUTHORIZATION`)
+> *Confirmed suggested dependency sequence:* `D1 → D2 → E2-MVP → D3 → E1 / AI-min → E3` (advisory sequence, not blanket implementation authorization).
+- **E2-MVP (`UNSTARTED`):** Offline `Trace Adapter` prioritizing Antigravity logs + `T5` governance-miss verification first, followed by Codex cross-harness validation; `Declared`/`Resolved`/`Observed` + `E/M/U/NA/AU` opportunity analytics (excluding `thinking`/`reasoning`).
+- **E1 (`UNSTARTED`):** Minimal `AI Adapter` (`AI-min`, prioritizing user-authorized `codex exec`, then `omp`) + read-only `Workflow Studio` (`Declared`/`Resolved`/`Observed`, `file:line:sha256` provenance, explicit `undefined_branch`, deterministic structural checks, automatic `stale` invalidation).
+- **E3 (`UNSTARTED`):** Optional AI semantic conflict hints, miss root-cause analysis, diff-only Prompt optimization suggestions, and controlled fixed-case A/B regression (plus optional post-E3 visual editing via SSOT diffs & `Orca`/`T3 Code` integrations as warranted).
