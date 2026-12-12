@@ -108,7 +108,10 @@ def main(argv: list[str] | None = None) -> int:
     def _handle_sig(_signum: int, _frame: object) -> None:
         threading.Thread(target=server.shutdown, daemon=True).start()
 
-    for sig in (signal.SIGINT, signal.SIGTERM):
+    signals = [signal.SIGINT, signal.SIGTERM]
+    if hasattr(signal, "SIGHUP"):
+        signals.append(signal.SIGHUP)
+    for sig in signals:
         signal.signal(sig, _handle_sig)
 
     if not args.no_browser:

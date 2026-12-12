@@ -464,7 +464,8 @@
     const root = document.getElementById("view-skills");
     clear(root);
 
-    const sourceRoots = Array.from(new Set(state.skills.map((s) => s.source_root))).sort();
+    const overviewRoots = state.overview && state.overview.source_roots ? Object.keys(state.overview.source_roots) : [];
+    const sourceRoots = Array.from(new Set(overviewRoots.concat(state.skills.map((s) => s.source_root)))).sort();
     const qInput = el("input", { type: "search", placeholder: "Search skills, tags, domains...", value: state.skillFilters.q });
     const ownSel = el("select", null, [
       el("option", { value: "", text: "All ownerships" }),

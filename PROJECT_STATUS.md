@@ -1,10 +1,10 @@
 # Project Status — Agent Governance Core (AGC)
 
 - **Last Updated:** 2026-12-12
-- **Current Phase:** `Track C: AGC Studio GUI MVP` (`WP-TC-01` on `feat/track-c-agc-studio-gui`, branched cleanly from `main` @ `d8c5ee2fd739a39158d819060d46a778e80df08c`)
+- **Current Phase:** `Track C: AGC Studio GUI MVP` (`WP-TC-01` on `feat/track-c-agc-studio-gui`, synced with `main` @ `f50af98a2ac5276e78f955d45dc483e12de163a4`)
 - **Repository:** `agateuu1234-bit/agent-governance-core` (Public, `Apache-2.0`)
 - **Active Branch:** `feat/track-c-agc-studio-gui`
-- **PR / Review State:** Open PRs: `0` (Track C candidate PR pending `TC-PREPR`) | **`WP-03` (Preserved):** `8/8` (`BLOCKED_AT_EXTENDED_CAP_8_OF_8`, `Last independent verdict: CHANGES_REQUIRED`, zero Round 9 / zero budget reset) | **`EXP-MIN-01`:** `PASS` (`1/6`) | **`EXP-MIN-02`:** `PASS` (`1/6`) | **`V01-PLAN`:** `PASS` (`1/6`) | **`V01-PREPR`:** `PASS` (`1/6`, PR #1) | **`TB-PLAN`:** `PASS` (`2/6`) | **`TB-PREPR`:** `PASS` (`4/6`, PR #2) | **`Phase I Semantics` (`PR #3`):** `L2 PASS` (`1/6`) | **`TC-PLAN` (`L2`, `WP-TC-01`):** `PASS` (`2/6`, `opencode-go/glm-5.3`, `0` Critical / `0` Major / `0` Minor) | **`TC-PREPR`:** Pending independent review (`budget: 0/6`)
+- **PR / Review State:** Open PR: `#4` (`feat/track-c-agc-studio-gui` -> `main`) | **`WP-03` (Preserved):** `8/8` (`BLOCKED_AT_EXTENDED_CAP_8_OF_8`, `Last independent verdict: CHANGES_REQUIRED`, zero Round 9 / zero budget reset) | **`EXP-MIN-01`:** `PASS` (`1/6`) | **`EXP-MIN-02`:** `PASS` (`1/6`) | **`V01-PLAN`:** `PASS` (`1/6`) | **`V01-PREPR`:** `PASS` (`1/6`, PR #1) | **`TB-PLAN`:** `PASS` (`2/6`) | **`TB-PREPR`:** `PASS` (`4/6`, PR #2) | **`Phase I Semantics` (`PR #3`):** `L2 PASS` (`1/6`) | **`Minimal Entry Wrapper` (`PR #5`):** `L2 PASS` (`2/6`) | **`Docs Fix` (`PR #6`):** `L2 PASS` (`1/6`) | **`TC-PLAN` (`L2`, `WP-TC-01`):** `PASS` (`2/6`, `opencode-go/glm-5.3`, `0` Critical / `0` Major / `0` Minor) | **`TC-PREPR` (`budget: 2/6 used -> pending Round 3/6`):** R1 `PASS` (`0C/0M/3m`), R2 `PASS` (`0C/0M/0m`), R3 pending on `origin/main`-synced closure fixes
 
 ---
 
@@ -20,8 +20,9 @@
 | **EXP-MIN-02** | Real Governance Integration | `DONE (PASS)` (`research/exp-min-02` @ `99a889d4`) | Hardened `agc_exp.py`, real `workflow-routing`/`engineering-quality`/`review-routing`/`resource-routing` routing, auto-persistence/recovery, read-only `omp` Reviewer & worker, `L2 PASS 1/6` via `opencode-go/glm-5.3` (`F1`–`F6` recorded). |
 | **WP-V01** | **AGC Core v0.1 — Lightweight Governance Resolver** | `DONE (MERGED PR #1 @ 6e83139)` | Grounded in `EXP-MIN-01`/`EXP-MIN-02` (independent of frozen `WP-03`). `V01-PLAN` `PASS` (`1/6`), `V01-PREPR` `PASS` (`1/6`), squash-merged via PR #1, installed locally at locked `v0.1-6e83139` (unchanged during Track B). |
 | **WP-TB-01** | **Track B — Central Skills Lifecycle Management** | `DONE (MERGED PR #2 @ e51fa49)` | `TB-PLAN` `PASS` (`2/6`), `TB-PREPR` `PASS` (`4/6`), squash-merged PR #2 (`e51fa49`), deployed at `v0.2-e51fa49`. |
-| **Phase I Semantics** | **On-Demand Loading & Recovery Precedence** | `DONE (MERGED PR #3 @ d8c5ee2)` | `L2 PASS` (`1/6`); aligned `skills/agc-integration/SKILL.md` with global `GEMINI.md` / `AGENTS.md`, upgraded live locked release to `v0.2.1-d8c5ee2` (unchanged during Track C). |
-| **WP-TC-01** | **Track C — AGC Studio GUI MVP** | `IMPLEMENTED_VERIFIED` (`feat/track-c-agc-studio-gui`) | `W2 — Standard`; `TC-PLAN` `PASS` (`2/6`); `20/20` unit & bidirectional Studio acceptance tests + 7-view headless Chrome visual verification PASS + zero `agc_core/` edits (`$0.00` cash, live configs untouched). Pending `TC-PREPR` & candidate PR. |
+| **Phase I Semantics** | **On-Demand Loading & Recovery Precedence** | `DONE (MERGED PR #3 @ d8c5ee2)` | `L2 PASS` (`1/6`); aligned `skills/agc-integration/SKILL.md` with global `GEMINI.md` / `AGENTS.md`, upgraded live locked release to `v0.2.1-d8c5ee2`. |
+| **Native Entry Wrapper & Docs** | **Default CLI Wrapper & Direct `stable current` Docs** | `DONE (MERGED PR #5 @ 9c97910, PR #6 @ f50af98)` | Added `examples/integrations/agc-wrapper.py` (`v0.2.2-9c97910`), documented `agy 1.5.29` symlink boundary & direct `~/.local/share/agc/current/skills/agc-integration/SKILL.md` path (paired with `Prj_Review` PR #18). |
+| **WP-TC-01** | **Track C — AGC Studio GUI MVP** | `CLOSURE_READY_FOR_R3` (`feat/track-c-agc-studio-gui`, PR #4) | `W2 — Standard`; `TC-PLAN` `PASS` (`2/6`); `TC-PREPR` R1 `PASS` & R2 `PASS`; synced cleanly with `origin/main` (`f50af98`), added strict boolean & sanitized 500 closure fixes, zero `agc_core/` or wrapper edits (`$0.00` cash). Pending `TC-PREPR` R3/6 & PR #4 squash-merge. |
 
 ---
 
@@ -30,7 +31,7 @@
 - `agy`: `1.5.29` (verified in `EXP-MIN-01`/`EXP-MIN-02`), `omp`: `omp/19.1.1`, `codex`: `codex-cli 0.171.0`, `git`: `2.54.0`, `python3`: `3.14.7`.
 - **Runtime dependencies added:** `0` (Python `>= 3.11` stdlib only; HTTP GUI uses `http.server.ThreadingHTTPServer` + static HTML/CSS/JS; `setuptools` metadata includes `agc-studio` script and static package data).
 - **Incremental cash budget:** `$0.00` spent / `$0.00` cap.
-- **Live governance configs (`~/.gemini/config/`, `~/.omp/`, `~/.codex/`, `~/.local/share/agc/v0.2.1-d8c5ee2`):** `0` modifications during Track C.
+- **Live governance configs (`~/.gemini/config/`, `~/.omp/`, `~/.codex/`, `~/.local/share/agc/releases/v0.2.2-9c97910`):** `0` modifications during Track C branch closure.
 
 ---
 
@@ -43,4 +44,4 @@
   - POSIX `fcntl.flock` write locking is verified on macOS/Linux; full Windows locking support is NOT claimed.
   - `Discover` wraps `agc_core.skills_manager.search_skills` on explicit GitHub/Git/local sources (not a global internet index); visual workflow/policy editing is deferred post-MVP.
   - Untested harnesses (`Claude Code`, `OpenCode`, `Kimi Code`) are not claimed as supported; `Codex` is documented strictly as a Phase-2-bounded reference integration.
-- **Current Action:** Complete `TC-PREPR` independent `L2` review on `feat/track-c-agc-studio-gui` and open candidate PR against `main` (**do NOT** merge `main`, tag/release, or upgrade live `v0.2.1-d8c5ee2`).
+- **Current Action:** Complete `TC-PREPR` Round `3/6` incremental `L2` review on PR #4 (`feat/track-c-agc-studio-gui`), squash-merge PR #4 with expected HEAD protection, upgrade local locked AGC release to `v0.3-<short_sha>` with `~/.local/bin/agc-studio` & macOS double-click launcher, and capture live Studio screenshots.

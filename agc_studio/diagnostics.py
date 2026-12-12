@@ -235,7 +235,7 @@ def _build_antigravity_diag(
         "integration_skill_exists": skill_path.exists(),
         "central_library_path": str(lib_dir),
         "verified_capabilities": [
-            "Autonomous discovery & resolution via Shared Integration Skill (EXP-MIN-01 / EXP-MIN-02 / trial)",
+            "Autonomous discovery & resolution via direct stable-current Shared Integration Skill and default CLI wrapper (PR #5 / PR #6 / Prj_Review PR #18)",
             "On-demand mandatory vs. optional skill loading and non-development routing",
             "Advisory snapshot save/load recovery via agc load --state",
         ],

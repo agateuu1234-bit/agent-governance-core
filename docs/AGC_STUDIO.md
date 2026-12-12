@@ -73,14 +73,14 @@ python3 -m agc_studio \
   --print-url
 ```
 
-If `agc` is installed with editable or package entry points (`pyproject.toml` exposes `agc-studio = "agc_studio.__main__:main"`), `agc-studio` starts the same entrypoint. When `--window` is passed on macOS and `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome` is present, Studio launches Chrome in standalone `--app=<url>` window mode; otherwise it falls back cleanly to `webbrowser.open(url)`.
+If `agc` is installed with editable or package entry points (`pyproject.toml` exposes `agc-studio = "agc_studio.__main__:main"`), `agc-studio` starts the same entrypoint. For locked local macOS releases under `~/.local/share/agc/current/`, an isolated `~/.local/bin/agc-studio` wrapper (`python3 -P -m agc_studio`) plus optional double-click launchers (`~/.local/share/agc/AGC Studio.command` and `~/Applications/AGC Studio.app`) provide one-click startup without any background daemon (`SIGHUP`/`SIGINT`/`SIGTERM` stop the server cleanly). When `--window` is passed on macOS and `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome` is present, Studio launches Chrome in standalone `--app=<url>` window mode; otherwise it falls back cleanly to `webbrowser.open(url)`.
 
 ## Surgical Rollback
 
 Because `AGC Studio` stores **zero persistent daemon state**, **zero databases**, and leaves all central library files and native agent configurations untouched at rest:
 
-1. Stop the `python3 -m agc_studio` / `agc-studio` process (`Ctrl+C` or `SIGTERM`).
-2. To revert code or entry points, check out `main` or remove any optional editable install — `<library>/catalog.json`, `<library>/skills-lock.json`, installed skill packages, `.agc/tasks/*.json`, and native `GEMINI.md` / `AGENTS.md` files continue working with `agc` CLI unchanged.
+1. Stop the `python3 -m agc_studio` / `agc-studio` process (`Ctrl+C`, Terminal close/`SIGHUP`, or `SIGTERM`).
+2. To revert code or entry points, check out `main` or remove any optional local wrapper/launchers (`rm -f ~/.local/bin/agc-studio ~/.local/share/agc/"AGC Studio.command" && rm -rf ~/Applications/"AGC Studio.app"`) or editable install — `<library>/catalog.json`, `<library>/skills-lock.json`, installed skill packages, `.agc/tasks/*.json`, and native `GEMINI.md` / `AGENTS.md` files continue working with `agc` CLI unchanged.
 
 ## Deferred Post-MVP Scope
 

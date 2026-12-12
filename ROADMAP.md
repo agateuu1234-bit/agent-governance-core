@@ -17,7 +17,8 @@
 | **Contracted v0.1 Product (`WP-V01`)** | `AGC Core v0.1 — Lightweight Governance Resolver` (`agc_core`, shared `agc-integration`, hardening, discovery, install/rollback) | `main` (`6e83139`) | **`DONE (MERGED PR #1)`** |
 | **Track B (`WP-TB-01`)** | `AGC Central Skills Lifecycle Management` (`skills_manager`, `skills-lock.json`, `computedHash`, license/security/ownership gates, atomic staging & rollback) | `main` (`e51fa49`) | **`DONE (MERGED PR #2)`** |
 | **Native Integration Semantics** | Shared `skills/agc-integration/SKILL.md` on-demand loading & recovery precedence alignment (paired with global `GEMINI.md` / `AGENTS.md`) | `main` (`d8c5ee2`) | **`DONE (MERGED PR #3, v0.2.1)`** |
-| **Track C (`WP-TC-01`)** | `AGC Studio GUI MVP` (`agc_studio/` stdlib localhost desktop UI reusing `agc_core` directly, 7 views, read-only diagnostics) | `feat/track-c-agc-studio-gui` | **`CANDIDATE_READY`** |
+| **Minimal Native Entry & Default CLI** | `examples/integrations/agc-wrapper.py` (`--library` / `--source-root` defaults via `INSTALL_MANIFEST.json`) & direct `stable current` doc semantics | `main` (`f50af98`) | **`DONE (MERGED PR #5 & #6, v0.2.2)`** |
+| **Track C (`WP-TC-01`)** | `AGC Studio GUI MVP` (`agc_studio/` stdlib localhost desktop UI reusing `agc_core` directly, 7 views, read-only diagnostics) | `feat/track-c-agc-studio-gui` (PR #4) | **`CLOSURE_READY`** |
 
 ---
 

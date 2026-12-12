@@ -1,10 +1,13 @@
 # Track C Verification Report — AGC Studio GUI MVP (`WP-TC-01`)
 
 - **Work Package:** `WP-TC-01` (`Track C — AGC Studio GUI MVP`)
-- **Branch:** `feat/track-c-agc-studio-gui` (branched from `main` @ `d8c5ee2fd739a39158d819060d46a778e80df08c`)
+- **Branch:** `feat/track-c-agc-studio-gui` (PR #4, synced cleanly with `main` @ `f50af98a2ac5276e78f955d45dc483e12de163a4`)
 - **Methodology & Gate Status:** `W2 — Standard` (`workflow-routing`), `engineering-quality`, `review-routing`, `resource-routing`
   - `TC-PLAN` (`L2` Plan Review): **`PASS`** (Round `2/6`, `opencode-go/glm-5.3` `high`, `0` Critical / `0` Major / `0` Minor)
-  - `TC-PREPR` (`L2` Pre-PR Review): Pending independent review on committed branch state (`budget: 0/6`)
+  - `TC-PREPR` (`L2` Pre-PR Review, budget `2/6` used -> pending `Round 3/6` without budget reset):
+    - Round `1/6`: **`PASS`** (`0` Critical / `0` Major / `3` Minor — all 3 closed in `46ace32c`)
+    - Round `2/6`: **`PASS`** (`0` Critical / `0` Major / `0` Minor / `2` Suggestions — both closed alongside strict POST boolean validation in closure patch)
+    - Round `3/6`: Pending incremental review on `origin/main`-synced closure commit
 - **Preserved Historical State:** `WP-03` remains `BLOCKED_AT_EXTENDED_CAP_8_OF_8` (`8/8`, `CHANGES_REQUIRED`); Original Phase 4 (`P01`–`P09`) & Phase 5 remain `HOLD`.
 - **Cash Spend:** `$0.00` (Python `>= 3.11` stdlib + existing system tools only)
 
@@ -35,6 +38,7 @@ Additional security & read-only checks verified in `test_01` and `test_04`:
 - Missing `X-AGC-CSRF` and cross-origin `Origin: https://evil.example` rejected with `403 CSRF_TOKEN_INVALID` / `403 FORBIDDEN_ORIGIN`.
 - Path traversal (`../../catalog.json`), out-of-root symlinks, and cross-skill symlinks inside a library skill bundle rejected with `403 PATH_TRAVERSAL_BLOCKED` and `403 UNSAFE_SYMLINK`.
 - Disallowed governance doc id (`/etc/passwd`) rejected with `404 DOC_NOT_FOUND`.
+- Non-boolean values (`"false"`, `1`) on `allow_unlicensed` / `keep_backup` rejected with `400 INVALID_REQUEST_BODY` instead of truthy coercion; unexpected internal errors return sanitized `500 UNEXPECTED_INTERNAL_ERROR` JSON without double-response writes.
 
 ---
 
@@ -60,11 +64,11 @@ Visual inspection after the initial capture caught and fixed three UI layout iss
 
 ## 3. Command Evidence & Live Environment Integrity
 
-Exact verification results run after final edits (see latest run prior to commit):
+Exact verification results run across `tests/test_studio.py`, `tests/test_wrapper.py`, and existing `agc_core` suites (`26/26` tests total; re-run on closure commit):
 
-- `python3 -m compileall -q agc_core agc_studio tests`: **PASS** (exit `0`).
-- `python3 -m unittest discover -s tests -v`: **PASS** (`Ran 20 tests ... OK` — `16` existing `agc_core` tests + `4` `StudioAcceptanceTests` end-to-end suites, zero warnings).
-- `git diff origin/main -- agc_core/`: **PASS** (empty diff — `agc_core/` untouched).
+- `python3 -m compileall -q agc_core agc_studio examples/integrations/agc-wrapper.py tests`: **PASS** (exit `0`).
+- `python3 -m unittest discover -s tests -v`: **PASS** (`Ran 26 tests ... OK` — `16` existing `agc_core` tests + `6` `test_wrapper` tests + `4` `StudioAcceptanceTests` end-to-end suites).
+- `git diff origin/main -- agc_core/ examples/integrations/agc-wrapper.py skills/agc-integration/ docs/INSTALL_AND_ROLLBACK.md tests/test_wrapper.py`: **PASS** (empty diff — core, wrapper, and PR #5/#6 files untouched).
 - `git diff --check`: **PASS** (exit `0`, zero whitespace issues).
 - Privacy grep for personal home paths across tracked/new source & docs: **0 hits**.
-- Live deployed release (`v0.2.1-d8c5ee2`), `~/.local/share/agc/library/{catalog.json,skills-lock.json}`, global `GEMINI.md` / `AGENTS.md`, and `settings.json` remain byte-for-byte unmodified during Track C development.
+- Live deployed release (`v0.2.2-9c97910`), `~/.local/share/agc/library/{catalog.json,skills-lock.json}`, global `GEMINI.md` / `AGENTS.md`, and `settings.json` remain byte-for-byte unmodified prior to PR #4 merge and upgrade.

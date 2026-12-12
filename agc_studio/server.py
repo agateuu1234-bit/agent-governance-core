@@ -291,6 +291,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         return True
 
     def _send_bytes(self, status: int, content_type: str, body: bytes, extra_headers: dict[str, str] | None = None) -> None:
+        self._response_started = True
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
@@ -334,6 +335,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             if not hmac.compare_digest(tok_q, self.server.session_token):
                 self._send_json(401, {"status": "BLOCKED", "reason": "UNAUTHORIZED", "is_authorization_or_pass": False})
                 return
+            self._response_started = True
             self.send_response(302)
             self.send_header("Location", "/")
             self.send_header("Set-Cookie", f"agc_studio_session={self.server.session_token}; HttpOnly; SameSite=Strict; Path=/")
@@ -391,7 +393,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 "library_path": str(lib_dir),
                 "source_roots": {k: str(v) for k, v in roots.items()},
                 "installed_version": manifest.get("installed_version") if manifest else None,
-                "pinned_commit": manifest.get("pinned_merge_commit") if manifest else None,
+                "pinned_commit": (manifest.get("pinned_merge_commit") or manifest.get("pinned_commit")) if manifest else None,
                 "counts": counts,
                 "verify_exit_code": ver_code,
                 "verify": ver_payload,
@@ -476,6 +478,14 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             raise AgcBlockedError(reason, code=2, detail=f"Field '{key}' is required.")
         return val
 
+    def _opt_bool(self, body: dict[str, Any], key: str, default: bool | None = False) -> bool | None:
+        val = body.get(key)
+        if val is None:
+            return default
+        if not isinstance(val, bool):
+            raise AgcBlockedError("INVALID_REQUEST_BODY", code=2, detail=f"Field '{key}' must be a boolean.")
+        return val
+
     def _handle_post_api(self, path: str) -> None:
         cfg = self.server.config
         lib_dir, roots = resolve_runtime_roots(cfg)
@@ -504,20 +514,19 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 self._opt_str(body, "skill"),
                 self._opt_str(body, "ref"),
                 self._opt_str(body, "subpath"),
-                bool(body.get("allow_unlicensed", False)),
+                bool(self._opt_bool(body, "allow_unlicensed", False)),
             )
             self._send_json(200, payload)
             return
 
         if path == "/api/skills/adopt":
             skill = self._req_str(body, "skill")
-            self._send_json(200, adopt_skill(lib_dir, roots, skill, bool(body.get("allow_unlicensed", False))))
+            self._send_json(200, adopt_skill(lib_dir, roots, skill, bool(self._opt_bool(body, "allow_unlicensed", False))))
             return
 
         if path == "/api/skills/update":
             skill = self._req_str(body, "skill")
-            allow_raw = body.get("allow_unlicensed", None)
-            allow_unlic = bool(allow_raw) if isinstance(allow_raw, bool) else None
+            allow_unlic = self._opt_bool(body, "allow_unlicensed", None)
             payload = update_skill(
                 lib_dir, roots, skill, self._opt_str(body, "ref"), self._opt_str(body, "source_override"), allow_unlic
             )
@@ -531,7 +540,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/skills/uninstall":
             skill = self._req_str(body, "skill")
-            self._send_json(200, uninstall_skill(lib_dir, roots, skill, bool(body.get("keep_backup", False))))
+            self._send_json(200, uninstall_skill(lib_dir, roots, skill, bool(self._opt_bool(body, "keep_backup", False))))
             return
 
         if path == "/api/skills/verify":
@@ -542,17 +551,20 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         self._send_json(404, {"status": "BLOCKED", "reason": "UNKNOWN_ENDPOINT", "is_authorization_or_pass": False})
 
     def _send_unexpected_error(self, exc: Exception) -> None:
+        if getattr(self, "_response_started", False):
+            return
         self._send_json(
             500,
             {
                 "status": "BLOCKED",
                 "reason": "UNEXPECTED_INTERNAL_ERROR",
-                "detail": str(exc),
+                "detail": f"Internal server error ({type(exc).__name__})",
                 "is_authorization_or_pass": False,
             },
         )
 
     def do_GET(self) -> None:  # noqa: N802
+        self._response_started = False
         if not self._check_host():
             return
         parsed = urlparse(self.path)
@@ -580,6 +592,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             self._send_unexpected_error(exc)
 
     def do_POST(self) -> None:  # noqa: N802
+        self._response_started = False
         if not self._check_host():
             return
         if not self._is_authenticated(allow_header=True):
