@@ -13,7 +13,7 @@ import webbrowser
 from agc_core.resolver import AgcBlockedError
 from agc_core.version import __version__
 
-from .diagnostics import load_manifest_summary
+from .diagnostics import inspect_manifest_summary
 from .server import ALLOWED_LOOPBACK_HOSTS, StudioConfig, create_studio_server, run_studio
 
 CHROME_APP_BIN = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
@@ -25,24 +25,26 @@ def _default_library_path() -> Path:
 
 def _detect_manifest_and_roots(
     lib_dir: Path, manifest_arg: Path | None, source_roots: list[str]
-) -> tuple[Path | None, list[str]]:
+) -> tuple[Path | None, list[str], str | None]:
     manifest_path = manifest_arg
     if manifest_path is None:
         cand = lib_dir.parent / "INSTALL_MANIFEST.json"
-        if cand.is_file():
-            data = load_manifest_summary(cand)
-            if data and lib_dir.resolve() == (cand.parent / "library").resolve():
-                manifest_path = cand
+        if (cand.exists() or cand.is_symlink()) and lib_dir.resolve() == (cand.parent / "library").resolve():
+            manifest_path = cand
 
     merged_roots = list(source_roots)
-    if not merged_roots and manifest_path is not None:
-        data = load_manifest_summary(manifest_path)
-        raw_roots = data.get("read_only_source_roots") if isinstance(data, dict) else None
-        if isinstance(raw_roots, dict):
-            for alias, path_str in sorted(raw_roots.items()):
-                if isinstance(alias, str) and isinstance(path_str, str) and Path(path_str).is_dir():
-                    merged_roots.append(f"{alias}={path_str}")
-    return manifest_path, merged_roots
+    manifest_warning: str | None = None
+    if manifest_path is not None:
+        data, err = inspect_manifest_summary(manifest_path)
+        if err:
+            manifest_warning = err
+        elif not merged_roots:
+            raw_roots = data.get("read_only_source_roots") if isinstance(data, dict) else None
+            if isinstance(raw_roots, dict):
+                for alias, path_str in sorted(raw_roots.items()):
+                    if isinstance(alias, str) and isinstance(path_str, str) and Path(path_str).is_dir():
+                        merged_roots.append(f"{alias}={path_str}")
+    return manifest_path, merged_roots, manifest_warning
 
 
 def _open_window_or_browser(url: str, window_mode: bool) -> None:
@@ -80,7 +82,9 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"status": "BLOCKED", "reason": "NON_LOOPBACK_HOST_REFUSED", "host": args.host}), file=sys.stderr)
         return 2
 
-    manifest_path, source_roots = _detect_manifest_and_roots(args.library, args.manifest, args.source_root)
+    manifest_path, source_roots, manifest_warning = _detect_manifest_and_roots(args.library, args.manifest, args.source_root)
+    if manifest_warning:
+        print(json.dumps({"status": "WARNING", "reason": "MANIFEST_UNREADABLE", "detail": manifest_warning}), file=sys.stderr, flush=True)
     config = StudioConfig(
         library_dir=args.library,
         source_specs=source_roots,
@@ -103,6 +107,8 @@ def main(argv: list[str] | None = None) -> int:
         "token_required": True,
         "library": str(args.library.resolve()),
     }
+    if manifest_warning:
+        startup_info["manifest_warning"] = manifest_warning
     if args.print_url:
         startup_info["url"] = url
     print(json.dumps(startup_info), flush=True)

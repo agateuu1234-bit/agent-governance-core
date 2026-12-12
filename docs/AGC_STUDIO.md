@@ -10,7 +10,7 @@ Closing AGC Studio **never** interrupts `agc` CLI commands or any AI agent (`Ant
 
 ## Architecture & Direct Reuse of `agc_core`
 
-- **Runtime:** Python `>= 3.11` standard library only (`http.server.ThreadingHTTPServer`, `secrets`, `hmac`, `json`, `pathlib`, `argparse`, `webbrowser`). Zero third-party Python or Node/npm runtime dependencies (`pyproject.toml` `dependencies = []`). *(Optional developer/test-only dependency: `node` on `PATH` is used by `tests/test_studio.py` `test_11` to execute UI JavaScript DOM unit checks.)*
+- **Runtime:** Python `>= 3.11` standard library only (`http.server.ThreadingHTTPServer`, `secrets`, `hmac`, `json`, `pathlib`, `argparse`, `webbrowser`). Zero third-party Python or Node/npm runtime dependencies (`pyproject.toml` `dependencies = []`). *(Test suite prerequisite: `node` on `PATH` is required to run the full automated test suite — specifically UI JavaScript DOM checks in `tests/test_studio.py` `test_11` — and is not a runtime dependency of AGC Studio.)*
 - **UI Assets:** Static HTML/CSS/ES5-compatible vanilla JavaScript served from `agc_studio/static/` using DOM helpers (`textContent` + `createElement`, never `innerHTML`) and inline read-only SVG workflow dependency rendering.
 - **Direct Reuse:** `agc_studio.server` imports and invokes `agc_core.resolver` (`load_catalog`, `load_lockfile`, `parse_source_roots`, `resolve_safe_path`) and `agc_core.skills_manager` (`list_skills`, `search_skills`, `inspect_skill`, `install_skill`, `adopt_skill`, `update_skill`, `rollback_skill`, `uninstall_skill`, `verify_skills`) directly inside the same Python process.
 - **Zero Coupling Reverse Direction:** `agc_core/` contains zero imports or runtime references to `agc_studio`.
@@ -26,11 +26,12 @@ Closing AGC Studio **never** interrupts `agc` CLI commands or any AI agent (`Ant
 ## Security & Trust Boundaries
 
 1. **Loopback-Only Binding (`Fail-Closed`):** `StudioConfig` and CLI `--host` strictly accept only `127.0.0.1` or `localhost`. Any non-loopback address (such as `0.0.0.0` or LAN IPs) is refused with exit code `2` and `NON_LOOPBACK_HOST_REFUSED`.
-2. **Host Header Validation:** Every request checks `Host` against `127.0.0.1:<port>` or `localhost:<port>`, returning `403 FORBIDDEN_HOST` against DNS rebinding attacks.
-3. **Ephemeral Token + `HttpOnly` Cookie + CSRF:**
+2. **Host Header Validation:** Every request checks for a single `Host` header matching `127.0.0.1:<port>` or `localhost:<port>`, returning `403 FORBIDDEN_HOST` (including on duplicate `Host` headers) against DNS rebinding attacks.
+3. **Ephemeral Token + `HttpOnly` Cookie + CSRF + Origin Contract:**
    - Each server process generates a fresh 256-bit `secrets.token_urlsafe(32)` token plus a random `secrets.token_urlsafe(24)` CSRF secret.
    - Visiting `/?token=<session_token>` sets an `HttpOnly; SameSite=Strict` session cookie via `302` redirect to `/`.
-   - All `POST /api/...` mutations require authentication (either the `agc_studio_session` cookie or `X-AGC-Token` header), a matching `X-AGC-CSRF` header validated via `hmac.compare_digest` (`403 CSRF_TOKEN_INVALID`), and — whenever an `Origin` header is present — a matching loopback `Origin` (`http://127.0.0.1:<port>` or `http://localhost:<port>`, else `403 FORBIDDEN_ORIGIN`).
+   - API requests fail closed (`401 UNAUTHORIZED`) on any duplicate `Cookie` or duplicate `X-AGC-Token` header without falling back to the other credential channel.
+   - All `POST /api/...` mutations require valid authentication (either the `agc_studio_session` cookie or `X-AGC-Token` header), a matching single `X-AGC-CSRF` header validated via `hmac.compare_digest` (`403 CSRF_TOKEN_INVALID`), and single/non-duplicate `Origin` validation (`403 FORBIDDEN_ORIGIN` on duplicate `Origin`, whenever `Origin` is present and does not equal `http://<Host>`, or whenever cookie authentication is used with a missing/`null`/mismatched `Origin`; non-browser `X-AGC-Token` + `X-AGC-CSRF` callers may omit `Origin`).
 4. **Content Security Policy:** Responses set strict CSP (`default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'`) and `X-Content-Type-Options: nosniff`.
 5. **Safe Bundle File Inspection:** `/api/skills/<name>/files` and `/api/skills/<name>/file?path=...` resolve files strictly through `agc_core.resolver.resolve_safe_path`, rejecting `..` traversal (`403 PATH_TRAVERSAL_BLOCKED`) and out-of-root symlinks (`403 UNSAFE_SYMLINK`), and cap file previews at 256 KiB.
 6. **Governance & External Protection Preserved:**

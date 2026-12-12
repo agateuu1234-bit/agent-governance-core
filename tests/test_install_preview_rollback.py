@@ -203,8 +203,33 @@ class InstallPreviewRollbackTests(unittest.TestCase):
         # Invoke helper from the v0.3.1 release path (historical 9c97910/649cb90 lack agc-release.py)
         rel_script = r031 / "examples" / "integrations" / "agc-release.py"
 
-        # Seed active v0.3-649cb90 state with historical verification records
+        # Seed active v0.3-649cb90 state with historical bundle plist, launchers, and verification records
+        import plistlib
+
         (agc_home / "current").symlink_to(r030)
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        app_dir.mkdir(parents=True, exist_ok=True)
+        (bin_dir / "agc").write_text("#!/bin/zsh\necho v0.3\n", encoding="utf-8")
+        (bin_dir / "agc").chmod(0o755)
+        (bin_dir / "agc-studio").write_text("#!/bin/zsh\necho v0.3-studio\n", encoding="utf-8")
+        (bin_dir / "agc-studio").chmod(0o755)
+        (agc_home / "AGC Studio.command").write_text("#!/bin/zsh\necho v0.3-cmd\n", encoding="utf-8")
+        (agc_home / "AGC Studio.command").chmod(0o755)
+        hist_bundle = app_dir / "AGC Studio.app" / "Contents"
+        (hist_bundle / "MacOS").mkdir(parents=True)
+        (hist_bundle / "Info.plist").write_bytes(
+            plistlib.dumps(
+                {
+                    "CFBundleExecutable": "agc-studio-launcher",
+                    "CFBundleIdentifier": "io.github.agateuu1234-bit.agc-studio",
+                    "CFBundleName": "AGC Studio",
+                    "CFBundlePackageType": "APPL",
+                }
+            )
+        )
+        (hist_bundle / "MacOS" / "agc-studio-launcher").write_text("#!/bin/zsh\necho launcher\n", encoding="utf-8")
+        (hist_bundle / "MacOS" / "agc-studio-launcher").chmod(0o755)
+
         base_manifest = {
             "installed_version": "0.3.0-studio-gui",
             "pinned_merge_commit": "649cb90",
@@ -212,7 +237,11 @@ class InstallPreviewRollbackTests(unittest.TestCase):
             "read_only_source_roots": {"ext": str(ext_dir)},
             "stable_release_symlink": {"link": str(agc_home / "current"), "target": str(r030)},
             "agent_verification_records": {"antigravity": {"verified_release": "v0.3-649cb90"}},
-            "studio_launchers": {"cli": str(bin_dir / "agc-studio")},
+            "studio_launchers": {
+                "cli": str(bin_dir / "agc-studio"),
+                "command_file": str(agc_home / "AGC Studio.command"),
+                "macos_app": str(app_dir / "AGC Studio.app"),
+            },
         }
         (agc_home / "INSTALL_MANIFEST.json").write_text(json.dumps(base_manifest, indent=2) + "\n", encoding="utf-8")
         v022_bad_src = root / "v022_bad_manifest.json"
@@ -325,17 +354,31 @@ class InstallPreviewRollbackTests(unittest.TestCase):
         self.assertTrue((app_dir / "AGC Studio.app" / "Contents" / "Info.plist").is_file())
         self.assertTrue((bin_dir / "agc-studio").is_file())
 
-        # Incomplete recovery reports RELEASE_RECOVERY_INCOMPLETE and preserves .release-tx-* backup directory
+        # Incomplete recovery from real restore write fault (without mocking _restore_tx_state) raises
+        # RELEASE_RECOVERY_INCOMPLETE and preserves .release-tx-* with tx_meta.json, files/, and bundle copy.
+        real_atomic_bytes = rel_mod._atomic_write_bytes
+        manifest_file = agc_home / "INSTALL_MANIFEST.json"
+
+        def _fault_manifest_restore(p: Path, data: bytes, mode: int | None = None) -> None:
+            if p == manifest_file and b'"0.3.0-studio-gui"' in data:
+                raise OSError("injected manifest restore IO error")
+            real_atomic_bytes(p, data, mode=mode)
+
         with mock.patch.object(rel_mod, "_verify_release_state", side_effect=rel_mod.ReleaseError("RELEASE_VERIFY_FAILED", "fault1")), \
-             mock.patch.object(rel_mod, "_restore_tx_state", return_value=["simulated restore IO failure"]):
+             mock.patch.object(rel_mod, "_atomic_write_bytes", side_effect=_fault_manifest_restore):
             with self.assertRaises(rel_mod.ReleaseError) as ctx_inc:
                 rel_mod.rollback_release(agc_home, bin_dir, app_dir, "v0.2.2-9c97910")
             self.assertEqual(ctx_inc.exception.reason, "RELEASE_RECOVERY_INCOMPLETE")
         tx_leftovers = list(agc_home.glob(".release-tx-*"))
         self.assertTrue(tx_leftovers)
+        tx0 = tx_leftovers[0]
+        self.assertTrue((tx0 / "tx_meta.json").is_file())
+        self.assertTrue((tx0 / "files" / "INSTALL_MANIFEST.json").is_file())
+        self.assertTrue((tx0 / "AGC Studio.app" / "Contents" / "Info.plist").is_file())
         for p in tx_leftovers:
             shutil.rmtree(p)
         # Re-establish clean v0.3-649cb90 launcher/manifest state before normal pre-GUI rollback
+        real_atomic_bytes(manifest_file, prev_030_manifest)
         rel_mod.rollback_release(agc_home, bin_dir, app_dir, "v0.3-649cb90")
 
         # Unexpected directory at bin_dir/agc-studio is refused without deletion on pre-GUI rollback or activate
@@ -367,7 +410,7 @@ class InstallPreviewRollbackTests(unittest.TestCase):
         ver_after_022 = subprocess.run([str(bin_dir / "agc"), "skill", "verify"], capture_output=True, text=True, env=env, check=True)
         self.assertEqual(json.loads(ver_after_022.stdout)["status"], "VERIFIED")
 
-        # Rollback rejects snapshots lacking commit or having mismatched target
+        # Rollback & activate reject snapshots lacking commit, non-hex/conflicting commits, or mismatched target
         snap_030_path = agc_home / "manifests" / "v0.3-649cb90.json"
         orig_030_snap = snap_030_path.read_text(encoding="utf-8")
         bad_snap_nocommit = json.loads(orig_030_snap)
@@ -378,12 +421,30 @@ class InstallPreviewRollbackTests(unittest.TestCase):
         self.assertEqual(rb_nocommit.returncode, 1)
         self.assertIn("RELEASE_COMMIT_REQUIRED", rb_nocommit.stderr)
 
+        bad_snap_nonhex = json.loads(orig_030_snap)
+        bad_snap_nonhex["pinned_merge_commit"] = 1234567
+        bad_snap_nonhex["pinned_commit"] = "not-a-hex-sha"
+        snap_030_path.write_text(json.dumps(bad_snap_nonhex), encoding="utf-8")
+        act_badhex = subprocess.run(
+            [sys.executable, str(rel_script), *common, "activate", "--release", "v0.3-649cb90"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(act_badhex.returncode, 1)
+        self.assertIn("RELEASE_IDENTITY_MISMATCH", act_badhex.stderr)
+
         bad_snap_target = json.loads(orig_030_snap)
         bad_snap_target["stable_release_symlink"] = {"link": str(agc_home / "current"), "target": str(r022)}
         snap_030_path.write_text(json.dumps(bad_snap_target), encoding="utf-8")
         rb_badtarget = subprocess.run([sys.executable, str(rel_script), *common, "rollback", "--to", "v0.3-649cb90"], capture_output=True, text=True, check=False)
         self.assertEqual(rb_badtarget.returncode, 1)
         self.assertIn("RELEASE_IDENTITY_MISMATCH", rb_badtarget.stderr)
+        act_badtarget = subprocess.run(
+            [sys.executable, str(rel_script), *common, "activate", "--release", "v0.3-649cb90", "--commit", "649cb90"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(act_badtarget.returncode, 1)
+        self.assertIn("RELEASE_IDENTITY_MISMATCH", act_badtarget.stderr)
+        self.assertEqual((agc_home / "current").resolve(), r022.resolve())
         snap_030_path.write_text(orig_030_snap, encoding="utf-8")
 
         # Verify rollback to v0.2.2 reconstructed manifest commits cleanly without inheriting v0.3/v0.3.1
@@ -420,6 +481,22 @@ class InstallPreviewRollbackTests(unittest.TestCase):
         self.assertEqual(bad_prot.returncode, 1)
         self.assertIn("PROTECTED_PATH_VIOLATION", bad_prot.stderr)
 
+        # Case-insensitive APFS alias paths into protected directories (LIBRARY, MANIFESTS, RELEASES) fail closed
+        if rel_mod._is_case_insensitive_dir(agc_home):
+            for alias_dir in (agc_home / "LIBRARY", agc_home / "MANIFESTS", agc_home / "RELEASES"):
+                bad_ci = subprocess.run(
+                    [
+                        sys.executable, str(rel_script),
+                        "--agc-home", str(agc_home), "--bin-dir", str(alias_dir), "--app-dir", str(app_dir),
+                        "activate", "--release", "v0.3-649cb90", "--commit", "649cb90",
+                    ],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(bad_ci.returncode, 1)
+                self.assertIn("PROTECTED_PATH_VIOLATION", bad_ci.stderr)
+            self.assertFalse((lib_dir / "agc").exists())
+            self.assertFalse((lib_dir / "agc-studio").exists())
+
         # UNRECOGNIZED_APP_BUNDLE refuses symlinked Contents/MacOS pointing into library & XML-comment-spoofed Info.plist
         sym_bundle = app_dir / "AGC Studio.app"
         sym_bundle.mkdir(parents=True)
@@ -437,7 +514,7 @@ class InstallPreviewRollbackTests(unittest.TestCase):
         foreign_app.mkdir(parents=True)
         (foreign_app / "Info.plist").write_text(
             '<?xml version="1.0" encoding="UTF-8"?>\n'
-            '<!-- com.agc.studio -->\n'
+            '<!-- io.github.agateuu1234-bit.agc-studio -->\n'
             '<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.unrelated.app</string></dict></plist>\n',
             encoding="utf-8",
         )
@@ -450,6 +527,25 @@ class InstallPreviewRollbackTests(unittest.TestCase):
         self.assertTrue((foreign_app / "Info.plist").is_file())
         self.assertEqual((agc_home / "current").resolve(), r022.resolve())
         shutil.rmtree(app_dir / "AGC Studio.app")
+
+        # Activation failure BEFORE Info.plist publication when AGC Studio.app was absent leaves NO partial bundle
+        # and does not block subsequent activation.
+        real_write_text = rel_mod._atomic_write_text
+
+        def _fail_before_plist(path: Path, content: str, mode: int | None = None) -> None:
+            if path.name == "Info.plist" and ".AGC Studio.app.stage-" in str(path):
+                raise OSError("injected plist write fault")
+            real_write_text(path, content, mode=mode)
+
+        with mock.patch.object(rel_mod, "_atomic_write_text", side_effect=_fail_before_plist):
+            with self.assertRaises(OSError):
+                rel_mod.activate_release(agc_home, bin_dir, app_dir, "v0.3-649cb90", commit="649cb90")
+        self.assertFalse((app_dir / "AGC Studio.app").exists())
+        self.assertFalse(any(app_dir.glob(".AGC Studio.app.*")))
+        self.assertEqual((agc_home / "current").resolve(), r022.resolve())
+        act_recover_ok = rel_mod.activate_release(agc_home, bin_dir, app_dir, "v0.3-649cb90", commit="649cb90")
+        self.assertEqual(act_recover_ok["status"], "ACTIVATED")
+        rel_mod.rollback_release(agc_home, bin_dir, app_dir, "v0.2.2-9c97910")
 
         # Publish-failure rollback recovery restores prior current symlink and manifest
         prev_manifest_bytes = (agc_home / "INSTALL_MANIFEST.json").read_bytes()

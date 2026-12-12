@@ -1015,6 +1015,8 @@ def update_skill(
             sk_dir, rel, _ = _select_skill_from_tree(repo_dir, name, None if source_override else cur.get("subpath"))
             meta = _validate_candidate_package(sk_dir, repo_dir, use_unlic, lock, roots, lib_dir, allow_overwrite=True)
             stage_copy = _stage_copy_for_promotion(sk_dir, name, lib_dir / ".agc-staging")
+            if cancel_event is not None and cancel_event.is_set():
+                raise AgcBlockedError("OPERATION_CANCELLED", skill=name, detail="Update cancelled before backup/commit.")
             snap = _snapshot_dir_to_backup(lib_dir, name, cur, verify_expected=True)
             revs, prune_paths = _plan_pruned_backups(lib_dir, name, list(cur.get("previous_revisions", [])) + [snap])
             if cancel_event is not None and cancel_event.is_set():
@@ -1112,9 +1114,13 @@ def rollback_skill(
                 and (not cur.get("skill_md_sha256") or cur_md == cur.get("skill_md_sha256"))
             )
 
+        if cancel_event is not None and cancel_event.is_set():
+            raise AgcBlockedError("OPERATION_CANCELLED", skill=name, detail="Rollback cancelled before backup/commit.")
         pre_snap = _snapshot_dir_to_backup(lib_dir, name, cur, verify_expected=True) if active_verified else None
         stage_copy: Path | None = None
         undo_dir: Path | None = None
+        had_active_dir = target_dir.exists() or target_dir.is_symlink()
+        swapped = False
         try:
             new_revs, prune_paths = _plan_pruned_backups(lib_dir, name, revs + ([pre_snap] if pre_snap else []))
             stage_copy = _stage_copy_for_promotion(bak_src, name, lib_dir / ".agc-staging")
@@ -1147,6 +1153,7 @@ def rollback_skill(
             with ctx_mgr:
                 try:
                     undo_dir = _swap_staged_dir(stage_copy, target_dir, stage_parent=lib_dir / ".agc-staging")
+                    swapped = True
                     stage_copy = None
                     lock[name] = restored
                     _save_lockfile(lib_dir, lock)
@@ -1156,6 +1163,8 @@ def rollback_skill(
                     if undo_dir and undo_dir.exists():
                         shutil.rmtree(target_dir, ignore_errors=True)
                         os.replace(undo_dir, target_dir)
+                    elif swapped and not had_active_dir and target_dir.exists():
+                        shutil.rmtree(target_dir, ignore_errors=True)
                     raise
         except Exception:
             if stage_copy is not None:
@@ -1196,6 +1205,7 @@ def uninstall_skill(
     roots: dict[str, Path],
     skill: str,
     keep_backup: bool = False,
+    cancel_event: threading.Event | None = None,
     commit_context: Callable[[], AbstractContextManager[None]] | None = None,
 ) -> dict[str, Any]:
     """Uninstall a managed central skill atomically while protecting external, unmanaged, and workflow-required skills."""
@@ -1210,6 +1220,9 @@ def uninstall_skill(
         if dependents:
             raise AgcBlockedError("REQUIRED_BY_WORKFLOW", skill=name, workflows=dependents)
 
+        if cancel_event is not None and cancel_event.is_set():
+            raise AgcBlockedError("OPERATION_CANCELLED", skill=name, detail="Uninstall cancelled before backup/commit.")
+
         archived_rev = None
         active_dir = lib_dir / "skills" / name
         if keep_backup and active_dir.is_dir():
@@ -1217,24 +1230,29 @@ def uninstall_skill(
 
         undo_dir: Path | None = None
         ctx_mgr = commit_context() if commit_context is not None else nullcontext()
-        with ctx_mgr:
-            try:
-                if active_dir.exists():
-                    stage_parent = lib_dir / ".agc-staging"
-                    stage_parent.mkdir(parents=True, exist_ok=True)
-                    undo_dir = stage_parent / f".undo-uninstall-{name}-{uuid.uuid4().hex[:6]}"
-                    try:
-                        os.replace(active_dir, undo_dir)
-                    except OSError as exc:
-                        raise AgcBlockedError("UNINSTALL_IO_ERROR", skill=name, detail=str(exc)) from exc
-                lock.pop(name)
-                _save_lockfile(lib_dir, lock)
-            except Exception:
-                if archived_rev:
-                    shutil.rmtree(lib_dir / ".agc-backups" / name / archived_rev["rev_id"], ignore_errors=True)
-                if undo_dir and undo_dir.exists() and not active_dir.exists():
-                    os.replace(undo_dir, active_dir)
-                raise
+        try:
+            with ctx_mgr:
+                try:
+                    if active_dir.exists():
+                        stage_parent = lib_dir / ".agc-staging"
+                        stage_parent.mkdir(parents=True, exist_ok=True)
+                        undo_dir = stage_parent / f".undo-uninstall-{name}-{uuid.uuid4().hex[:6]}"
+                        try:
+                            os.replace(active_dir, undo_dir)
+                        except OSError as exc:
+                            raise AgcBlockedError("UNINSTALL_IO_ERROR", skill=name, detail=str(exc)) from exc
+                    lock.pop(name)
+                    _save_lockfile(lib_dir, lock)
+                except Exception:
+                    if archived_rev:
+                        shutil.rmtree(lib_dir / ".agc-backups" / name / archived_rev["rev_id"], ignore_errors=True)
+                    if undo_dir and undo_dir.exists() and not active_dir.exists():
+                        os.replace(undo_dir, active_dir)
+                    raise
+        except Exception:
+            if archived_rev:
+                shutil.rmtree(lib_dir / ".agc-backups" / name / archived_rev["rev_id"], ignore_errors=True)
+            raise
 
         cleanup_warnings: list[str] = []
         if undo_dir:

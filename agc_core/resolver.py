@@ -20,6 +20,9 @@ WORK_CLASSES = frozenset({"development", "non-development", "mixed"})
 WF_KINDS = frozenset({"domain-workflow", "default-workflow"})
 LOCKFILE_SCHEMA = "agc-skills-lock/v1"
 LOCK_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$")
+MAX_FRONTMATTER_BYTES = 256 * 1024
+_FM_CHUNK_BYTES = 64 * 1024
+_FM_CLOSE_RE = re.compile(rb"\r?\n[ \t]*---[ \t]*\r?\n")
 PACKAGE_EXCLUDED_DIRS = frozenset({".git", "__pycache__", "__pypackages__"})
 PACKAGE_EXCLUDED_FILES = frozenset({"metadata.json"})
 LIST_FM_KEYS = frozenset({
@@ -279,18 +282,44 @@ def _parse_frontmatter_lines(lines: list[str], rel_name: str) -> dict[str, Any]:
     raise AgcBlockedError("INVALID_FRONTMATTER", rel_path=rel_name, detail="Unclosed YAML frontmatter fence.")
 
 
-def _parse_frontmatter(path: Path) -> dict[str, Any]:
-    return _parse_frontmatter_lines(_read_text_safe(path).splitlines(), path.name)
-
-
-def parse_frontmatter_bounded(path: Path, max_bytes: int = 64 * 1024) -> dict[str, Any]:
-    """Parse YAML frontmatter reading at most ``max_bytes`` from disk."""
+def parse_frontmatter_bounded_with_bytes(
+    path: Path, max_bytes: int = MAX_FRONTMATTER_BYTES
+) -> tuple[dict[str, Any], bytes, bool]:
+    """Parse YAML frontmatter stopping once closed (or at ``max_bytes``) and return raw bytes read."""
+    buf = bytearray()
+    eof = False
     try:
         with path.open("rb") as fh:
-            raw = fh.read(max_bytes)
+            while len(buf) < max_bytes:
+                to_read = min(_FM_CHUNK_BYTES, max_bytes - len(buf))
+                chunk = fh.read(to_read)
+                if not chunk:
+                    eof = True
+                    break
+                buf.extend(chunk)
+                if len(chunk) < to_read:
+                    eof = True
+                    break
+                first_nl = buf.find(b"\n")
+                if first_nl != -1:
+                    if buf[:first_nl].strip() != b"---":
+                        break
+                    if _FM_CLOSE_RE.search(buf, first_nl):
+                        break
     except OSError as exc:
         raise AgcBlockedError("IO_ERROR", detail=str(exc)) from exc
-    return _parse_frontmatter_lines(raw.decode("utf-8", errors="replace").splitlines(), path.name)
+    raw = bytes(buf)
+    return _parse_frontmatter_lines(raw.decode("utf-8", errors="replace").splitlines(), path.name), raw, eof
+
+
+def parse_frontmatter_bounded(path: Path, max_bytes: int = MAX_FRONTMATTER_BYTES) -> dict[str, Any]:
+    """Parse YAML frontmatter reading at most ``max_bytes`` from disk."""
+    meta, _, _ = parse_frontmatter_bounded_with_bytes(path, max_bytes=max_bytes)
+    return meta
+
+
+def _parse_frontmatter(path: Path) -> dict[str, Any]:
+    return parse_frontmatter_bounded(path, max_bytes=MAX_FRONTMATTER_BYTES)
 
 
 parse_frontmatter = _parse_frontmatter
@@ -539,18 +568,20 @@ def resolve_catalog_workflow_path(lib_dir: Path, roots: dict[str, Path], name: s
     return matched
 
 
-def resolve_catalog_skill_dir(lib_dir: Path, roots: dict[str, Path], name: str) -> tuple[Path, Path]:
-    """Resolve one catalog skill directory honoring catalog identity, skill_roots, and root confinement without full-file reads."""
+def resolve_catalog_skill_dir_with_prefix(
+    lib_dir: Path, roots: dict[str, Path], name: str
+) -> tuple[Path, Path, tuple[Path, bytes, bool] | None]:
+    """Resolve one catalog skill directory preserving prefetched SKILL.md bytes without full-file hashing."""
     cat = _read_catalog_json(lib_dir)
     seen: set[str] = set()
-    matched: tuple[Path, Path] | None = None
+    matched: tuple[Path, Path, tuple[Path, bytes, bool]] | None = None
 
     for sk in cat.get("skills", []) or []:
         if not isinstance(sk, dict) or not sk.get("name") or not sk.get("rel_path"):
             raise AgcBlockedError("MISSING_OR_INVALID_CATALOG", detail="Invalid skill catalog entry.")
         src = str(sk.get("source_root", "library"))
         target = _load_asset_ref(roots, src, str(sk["rel_path"]))
-        meta = parse_frontmatter_bounded(target)
+        meta, raw, eof = parse_frontmatter_bounded_with_bytes(target)
         if sk.get("kind") in WF_KINDS or meta.get("kind") in WF_KINDS:
             raise AgcBlockedError("UNAPPROVED_WORKFLOW_IN_SKILLS", name=str(sk["name"]))
         sk_name = str(sk["name"]).strip()
@@ -558,7 +589,11 @@ def resolve_catalog_skill_dir(lib_dir: Path, roots: dict[str, Path], name: str) 
             raise AgcBlockedError("DUPLICATE_CATALOG_ASSET", name=sk_name)
         seen.add(sk_name)
         if sk_name == name:
-            matched = (target.parent, target.parent if src == "library" else roots[src].resolve())
+            matched = (
+                target.parent,
+                target.parent if src == "library" else roots[src].resolve(),
+                (target.resolve(), raw, eof),
+            )
 
     for sr in cat.get("skill_roots", []) or []:
         if not isinstance(sr, dict) or not isinstance(sr.get("subdir"), str) or not sr["subdir"].strip():
@@ -578,7 +613,7 @@ def resolve_catalog_skill_dir(lib_dir: Path, roots: dict[str, Path], name: str) 
             if md.parent.name.startswith("."):
                 continue
             target = _resolve_safe_path(root_res, (Path(sr["subdir"]) / md.parent.name / "SKILL.md").as_posix())
-            meta = parse_frontmatter_bounded(target)
+            meta, raw, eof = parse_frontmatter_bounded_with_bytes(target)
             if meta.get("kind") in WF_KINDS:
                 continue
             sk_name = str(meta.get("name") or md.parent.name).strip()
@@ -586,11 +621,21 @@ def resolve_catalog_skill_dir(lib_dir: Path, roots: dict[str, Path], name: str) 
                 raise AgcBlockedError("DUPLICATE_CATALOG_ASSET", name=sk_name)
             seen.add(sk_name)
             if sk_name == name:
-                matched = (target.parent, target.parent if src == "library" else root_res)
+                matched = (
+                    target.parent,
+                    target.parent if src == "library" else root_res,
+                    (target.resolve(), raw, eof),
+                )
 
     if matched is None:
         raise AgcBlockedError("SKILL_NOT_FOUND", code=1, skill=name)
     return matched
+
+
+def resolve_catalog_skill_dir(lib_dir: Path, roots: dict[str, Path], name: str) -> tuple[Path, Path]:
+    """Resolve one catalog skill directory honoring catalog identity, skill_roots, and root confinement."""
+    sk_dir, limit_root, _ = resolve_catalog_skill_dir_with_prefix(lib_dir, roots, name)
+    return sk_dir, limit_root
 
 
 def _asset_ref(item: dict[str, Any]) -> dict[str, str]:

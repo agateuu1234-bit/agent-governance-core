@@ -22,6 +22,7 @@ from agc_core.resolver import (
     load_lockfile,
     parse_source_roots,
     resolve_catalog_skill_dir,
+    resolve_catalog_skill_dir_with_prefix,
     resolve_catalog_workflow_path,
     resolve_safe_path,
 )
@@ -43,8 +44,8 @@ from .diagnostics import (
     collect_agent_diagnostics,
     collect_governance_overview,
     collect_history,
+    inspect_manifest_summary,
     list_safe_bundle_files,
-    load_manifest_summary,
     read_bounded_text_preview_with_hash,
     read_safe_bundle_file,
     read_whitelisted_gov_file,
@@ -486,6 +487,11 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
     def _skill_dir_for_name(self, lib_dir: Path, roots: dict[str, Path], name: str) -> tuple[Path, Path]:
         return resolve_catalog_skill_dir(lib_dir, roots, name)
 
+    def _skill_dir_for_name_with_prefix(
+        self, lib_dir: Path, roots: dict[str, Path], name: str
+    ) -> tuple[Path, Path, tuple[Path, bytes, bool] | None]:
+        return resolve_catalog_skill_dir_with_prefix(lib_dir, roots, name)
+
     def _workflow_target_for_name(self, lib_dir: Path, roots: dict[str, Path], name: str) -> Path:
         return resolve_catalog_workflow_path(lib_dir, roots, name)
 
@@ -494,7 +500,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         lib_dir, roots = resolve_runtime_roots(cfg)
 
         if path == "/api/overview":
-            manifest = load_manifest_summary(cfg.manifest_path)
+            manifest, manifest_error = inspect_manifest_summary(cfg.manifest_path)
             workflows, _ = load_catalog(lib_dir, roots)
             skills = _enriched_skills(lib_dir, roots)
             ver_code, ver_payload = verify_skills(lib_dir, roots, None)
@@ -506,26 +512,34 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 except OSError:
                     active_release = None
             mismatches: list[str] = []
+            if manifest_error:
+                mismatches.append(manifest_error)
+            if cfg.manifest_path is not None or cur_link.is_symlink() or cur_link.exists():
+                if cur_link.is_symlink() and not cur_link.exists():
+                    mismatches.append("Active current symlink is broken/dangling.")
+                elif not cur_link.exists():
+                    if cfg.manifest_path is not None:
+                        mismatches.append("Active current symlink is missing.")
+                elif not cur_link.is_symlink():
+                    mismatches.append("Active current path is not a symlink.")
             if manifest:
                 m_ver = manifest.get("installed_version")
-                if m_ver and str(m_ver) != __version__:
+                if not m_ver:
+                    mismatches.append("Manifest missing installed_version.")
+                elif str(m_ver) != __version__:
                     mismatches.append(f"Package version ({__version__}) != manifest installed_version ({m_ver}).")
                 sym = manifest.get("stable_release_symlink")
-                if isinstance(sym, dict) and sym.get("target"):
-                    if cur_link.is_symlink() and not cur_link.exists():
-                        mismatches.append("Active current symlink is broken/dangling.")
-                    elif not cur_link.exists():
-                        mismatches.append("Active current symlink is missing.")
-                    elif not cur_link.is_symlink():
-                        mismatches.append("Active current path is not a symlink.")
-                    elif active_release:
-                        try:
-                            if str(Path(str(sym["target"])).resolve()) != active_release:
-                                mismatches.append(
-                                    f"Active current symlink ({active_release}) != manifest target ({sym['target']})."
-                                )
-                        except OSError:
-                            mismatches.append("Failed to resolve manifest stable_release_symlink.target.")
+                target_val = sym.get("target") if isinstance(sym, dict) else None
+                if not target_val:
+                    mismatches.append("Manifest missing stable_release_symlink.target.")
+                elif active_release:
+                    try:
+                        if str(Path(str(target_val)).resolve()) != active_release:
+                            mismatches.append(
+                                f"Active current symlink ({active_release}) != manifest target ({target_val})."
+                            )
+                    except OSError:
+                        mismatches.append("Failed to resolve manifest stable_release_symlink.target.")
             counts = {
                 "total": len(skills),
                 "managed": sum(1 for s in skills if s.get("ownership") == "managed"),
@@ -543,6 +557,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 "installed_version": manifest.get("installed_version") if manifest else None,
                 "pinned_commit": (manifest.get("pinned_merge_commit") or manifest.get("pinned_commit")) if manifest else None,
                 "active_release": active_release,
+                "manifest_error": manifest_error,
                 "release_consistency": {"consistent": len(mismatches) == 0, "mismatches": mismatches},
                 "counts": counts,
                 "verify_exit_code": ver_code,
@@ -558,15 +573,15 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
 
         if path.startswith("/api/skills/") and path.endswith("/files"):
             name = unquote(path[len("/api/skills/"):-len("/files")]).strip("/")
-            sk_dir, limit = self._skill_dir_for_name(lib_dir, roots, name)
+            sk_dir, limit, _ = self._skill_dir_for_name_with_prefix(lib_dir, roots, name)
             self._send_json(200, {"status": "OK", "skill": name, "files": list_safe_bundle_files(sk_dir, limit)})
             return
 
         if path.startswith("/api/skills/") and path.endswith("/file"):
             name = unquote(path[len("/api/skills/"):-len("/file")]).strip("/")
             rel = (query.get("path", [""])[0] or "").strip()
-            sk_dir, limit = self._skill_dir_for_name(lib_dir, roots, name)
-            self._send_json(200, read_safe_bundle_file(sk_dir, limit, rel))
+            sk_dir, limit, prefetched = self._skill_dir_for_name_with_prefix(lib_dir, roots, name)
+            self._send_json(200, read_safe_bundle_file(sk_dir, limit, rel, prefetched=prefetched))
             return
 
         if path == "/api/workflows":
@@ -723,6 +738,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     roots,
                     skill,
                     bool(self._opt_bool(body, "keep_backup", False)),
+                    cancel_event=self.server.cancel_event,
                     commit_context=self.server.commit_guard,
                 ),
             )

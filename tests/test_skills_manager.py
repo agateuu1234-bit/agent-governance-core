@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -965,6 +966,8 @@ class SkillsManagerTests(unittest.TestCase):
             )
         self.assertEqual(mode750_ctx.exception.reason, "INSPECTED_PACKAGE_MISMATCH")
 
+        # Restore run_sh back to 0o755 before isolating SKILL.md 0o644 -> 0o600 check
+        run_sh.chmod(0o755)
         (lic_repo / "skills" / "lic-pin" / "SKILL.md").chmod(0o600)
         with self.assertRaises(resolver.AgcBlockedError) as mode600_ctx:
             skills_manager.install_skill(
@@ -978,7 +981,6 @@ class SkillsManagerTests(unittest.TestCase):
             )
         self.assertEqual(mode600_ctx.exception.reason, "INSPECTED_PACKAGE_MISMATCH")
         (lic_repo / "skills" / "lic-pin" / "SKILL.md").chmod(0o644)
-        run_sh.chmod(0o755)
 
         # 3. _save_lockfile failure inside commit_context restores active directory BEFORE leaving guard
         #    for update_skill, rollback_skill, and uninstall_skill.
@@ -1030,6 +1032,50 @@ class SkillsManagerTests(unittest.TestCase):
                 skills_manager.uninstall_skill(self.lib, roots, "guard-skill", commit_context=_guard_ctx)
         self.assertEqual(events, ["enter", "exit:v2"])
         self.assertEqual(skills_manager.verify_skills(self.lib, roots, None)[0], 0)
+
+        # 4a. update_skill with pre-set cancel_event stops BEFORE creating a backup
+        preset_cancel = threading.Event()
+        preset_cancel.set()
+        bkp_before = sorted(p.name for p in (self.lib / ".agc-backups" / "guard-skill").iterdir())
+        with self.assertRaises(resolver.AgcBlockedError) as upd_can_ctx:
+            skills_manager.update_skill(self.lib, roots, "guard-skill", cancel_event=preset_cancel)
+        self.assertEqual(upd_can_ctx.exception.reason, "OPERATION_CANCELLED")
+        bkp_after = sorted(p.name for p in (self.lib / ".agc-backups" / "guard-skill").iterdir())
+        self.assertEqual(bkp_before, bkp_after)
+
+        # 4b. rollback_skill when active dir is missing + _save_lockfile failure restores prior absence inside commit_context
+        shutil.rmtree(self.lib / "skills" / "guard-skill")
+        miss_events: list[str] = []
+
+        @contextmanager
+        def _miss_guard_ctx():
+            miss_events.append("enter")
+            try:
+                yield
+            finally:
+                miss_events.append("exists:" + str((self.lib / "skills" / "guard-skill").exists()))
+
+        with mock.patch("agc_core.skills_manager._save_lockfile", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                skills_manager.rollback_skill(self.lib, roots, "guard-skill", None, commit_context=_miss_guard_ctx)
+        self.assertEqual(miss_events, ["enter", "exists:False"])
+        self.assertFalse((self.lib / "skills" / "guard-skill").exists())
+
+        # Clean rollback then succeeds; uninstall(keep_backup=True) with rejected guard cleans up archived backup
+        rb_ok = skills_manager.rollback_skill(self.lib, roots, "guard-skill", None)
+        self.assertEqual(rb_ok["status"], "ROLLED_BACK")
+        bkp_pre_uninst = sorted(p.name for p in (self.lib / ".agc-backups" / "guard-skill").iterdir())
+
+        @contextmanager
+        def _reject_guard_ctx():
+            raise resolver.AgcBlockedError("OPERATION_CANCELLED", detail="Guard closed")
+            yield
+
+        with self.assertRaises(resolver.AgcBlockedError) as uninst_rej_ctx:
+            skills_manager.uninstall_skill(self.lib, roots, "guard-skill", keep_backup=True, commit_context=_reject_guard_ctx)
+        self.assertEqual(uninst_rej_ctx.exception.reason, "OPERATION_CANCELLED")
+        bkp_post_uninst = sorted(p.name for p in (self.lib / ".agc-backups" / "guard-skill").iterdir())
+        self.assertEqual(bkp_pre_uninst, bkp_post_uninst)
 
 
 if __name__ == "__main__":

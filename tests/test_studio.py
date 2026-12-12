@@ -1214,6 +1214,7 @@ class StudioAcceptanceTests(unittest.TestCase):
 
         watched = {skill_big.resolve(), wf_big.resolve(), gem_big.resolve(), ext_aliased.resolve()}
         reads_seen: list[tuple[Path, int]] = []
+        bytes_by_path: dict[Path, int] = {}
         real_open = Path.open
 
         class _SpyHandle:
@@ -1223,7 +1224,10 @@ class StudioAcceptanceTests(unittest.TestCase):
 
             def read(self, size: int = -1) -> bytes | str:
                 reads_seen.append((self._path, size))
-                return self._inner.read(size)
+                out = self._inner.read(size)
+                n = len(out) if isinstance(out, bytes) else len(out.encode("utf-8"))
+                bytes_by_path[self._path] = bytes_by_path.get(self._path, 0) + n
+                return out
 
             def __getattr__(self, item: str):
                 return getattr(self._inner, item)
@@ -1270,6 +1274,40 @@ class StudioAcceptanceTests(unittest.TestCase):
         self.assertEqual(st_bin, 200, bin_pay)
         self.assertEqual(bin_pay["content"], "[Binary file preview omitted]")
 
+        # R3 Major 4: cumulative bytes read on >512 KiB SKILL.md <= MAX_READ_BYTES+1 & >64 KiB valid frontmatter skill works
+        big_md = self.ext / "big-md-skill" / "SKILL.md"
+        big_md.parent.mkdir(parents=True, exist_ok=True)
+        big_md.write_text(
+            "---\nname: big-md-skill\ndescription: Huge body skill.\n---\n" + ("H" * (600 * 1024)),
+            encoding="utf-8",
+        )
+        long_fm = self.ext / "long-fm-sk" / "SKILL.md"
+        long_fm.parent.mkdir(parents=True, exist_ok=True)
+        long_fm.write_text(
+            "---\nname: long-fm-sk\n"
+            + "".join(f"# pad-{i:04d} " + ("C" * 80) + "\n" for i in range(900))
+            + "description: Long frontmatter skill.\n---\nLong frontmatter body text\n",
+            encoding="utf-8",
+        )
+        watched.update({big_md.resolve(), long_fm.resolve()})
+        reads_seen.clear()
+        bytes_by_path.clear()
+        with mock.patch.object(Path, "open", spy_open):
+            st_bmd, bmd_pay = self._api("GET", "/api/skills/big-md-skill/file?path=SKILL.md")
+        self.assertEqual(st_bmd, 200, bmd_pay)
+        self.assertTrue(bmd_pay["truncated"])
+        self.assertLessEqual(bytes_by_path.get(big_md.resolve(), 0), MAX_READ_BYTES + 1)
+        self.assertGreater(bytes_by_path.get(big_md.resolve(), 0), 0)
+
+        st_all_sk, all_sk_pay = self._api("GET", "/api/skills")
+        self.assertEqual(st_all_sk, 200, all_sk_pay)
+        sk_names = {item["name"] for item in all_sk_pay.get("skills", [])}
+        self.assertIn("long-fm-sk", sk_names)
+        self.assertIn("aliased-ext", sk_names)
+        st_lfm, lfm_pay = self._api("GET", "/api/skills/long-fm-sk/file?path=SKILL.md")
+        self.assertEqual(st_lfm, 200, lfm_pay)
+        self.assertIn("Long frontmatter body text", lfm_pay["content"])
+
         # Bounded single-read /api/governance/doc?id=install_manifest on 600 KiB manifest + broken/non-symlink current
         agc_root = self.tmp / "broken_agc"
         lib_bad = agc_root / "library"
@@ -1301,6 +1339,49 @@ class StudioAcceptanceTests(unittest.TestCase):
             self.assertEqual(len(reads_seen), 1)
             self.assertGreater(reads_seen[0][1], 0)
             self.assertLessEqual(reads_seen[0][1], MAX_READ_BYTES + 1)
+
+            # Oversized unreadable manifest flags consistent=False & manifest_error in /api/overview and warns at startup detection
+            conn = http.client.HTTPConnection("127.0.0.1", srv2.bound_port, timeout=10.0)
+            try:
+                conn.request("GET", "/api/overview", headers={"X-AGC-Token": srv2.session_token})
+                resp_ov_big = conn.getresponse()
+                st_ov_big = resp_ov_big.status
+                pay_ov_big = json.loads(resp_ov_big.read().decode("utf-8"))
+            finally:
+                conn.close()
+            self.assertEqual(st_ov_big, 200, pay_ov_big)
+            self.assertFalse(pay_ov_big["release_consistency"]["consistent"])
+            self.assertTrue(pay_ov_big.get("manifest_error"))
+            self.assertTrue(
+                any("manifest" in m.lower() for m in pay_ov_big["release_consistency"]["mismatches"]),
+                pay_ov_big["release_consistency"]["mismatches"],
+            )
+            import agc_studio.__main__ as studio_main
+            det_manifest, _det_roots, det_warn = studio_main._detect_manifest_and_roots(lib_bad, None, [])
+            self.assertIsNotNone(det_manifest)
+            assert det_manifest is not None
+            self.assertEqual(det_manifest.resolve(), big_manifest.resolve())
+            self.assertIsNotNone(det_warn)
+            assert det_warn is not None
+            self.assertIn("exceeds maximum bounded read size", det_warn)
+
+            # Duplicate Cookie or X-AGC-Token headers must fail closed with 401
+            for dup_hdr in (
+                [("Cookie", f"agc_studio_session={srv2.session_token}"), ("Cookie", "agc_studio_session=other")],
+                [("X-AGC-Token", srv2.session_token), ("X-AGC-Token", srv2.session_token)],
+            ):
+                conn = http.client.HTTPConnection("127.0.0.1", srv2.bound_port, timeout=10.0)
+                try:
+                    conn.putrequest("GET", "/api/overview")
+                    for hk, hv in dup_hdr:
+                        conn.putheader(hk, hv)
+                    conn.endheaders()
+                    resp_dup = conn.getresponse()
+                    st_dup = resp_dup.status
+                    resp_dup.read()
+                finally:
+                    conn.close()
+                self.assertEqual(st_dup, 401, dup_hdr)
 
             # Small manifest flags broken symlink + version mismatch; regular dir current flags non-symlink
             big_manifest.write_text(
@@ -1395,6 +1476,40 @@ class StudioAcceptanceTests(unittest.TestCase):
         elapsed_stall = time.monotonic() - t0
         self.assertIsNone(diff_stall)
         self.assertLess(elapsed_stall, 2.0)
+
+        # Leader exits immediately on SIGTERM while SIG_IGN grandchild remains in process group -> _kill_proc_group escalates to SIGKILL
+        diff_child_pid_file = self.tmp / "diff_child.pid"
+        leader_code = (
+            "import os, signal, subprocess, sys, time; "
+            "child = subprocess.Popen([sys.executable, '-c', "
+            "\"import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)\"]); "
+            "tmp_f = sys.argv[1] + '.tmp'; "
+            "open(tmp_f, 'w').write(str(child.pid)); "
+            "os.replace(tmp_f, sys.argv[1]); "
+            "signal.signal(signal.SIGTERM, lambda *_a: os._exit(0)); "
+            "time.sleep(30)"
+        )
+
+        def stall_pgid_popen(*_a, **_kw):
+            proc = real_popen(
+                [sys.executable, "-c", leader_code, str(diff_child_pid_file)],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True,
+            )
+            deadline = time.monotonic() + 2.0
+            while not diff_child_pid_file.is_file() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            return proc
+
+        t1 = time.monotonic()
+        with mock.patch.object(studio_diag, "GIT_TIMEOUT_S", 0.1), \
+             mock.patch("agc_studio.diagnostics.subprocess.Popen", side_effect=stall_pgid_popen):
+            diff_pgid_stall = studio_diag._read_git_diff(dummy_target)
+        elapsed_pgid = time.monotonic() - t1
+        self.assertIsNone(diff_pgid_stall)
+        self.assertLess(elapsed_pgid, 2.0)
+        child_pid = int(diff_child_pid_file.read_text(encoding="utf-8").strip())
+        with self.assertRaises(ProcessLookupError):
+            os.kill(child_pid, 0)
 
         # Overview package_version and release_consistency check on clean fixture
         st_ov, ov = self._api("GET", "/api/overview")

@@ -95,11 +95,28 @@ def _default_version(binary_path: str) -> str | None:
 
 
 def read_bounded_text_preview_with_hash(
-    path: Path, max_bytes: int = MAX_READ_BYTES
+    path: Path,
+    max_bytes: int = MAX_READ_BYTES,
+    *,
+    prefetched: tuple[Path, bytes, bool] | None = None,
 ) -> tuple[str, bool, str | None]:
     """Read at most max_bytes + 1 bytes and hash complete payloads without extra disk reads."""
-    with path.open("rb") as fh:
-        data = fh.read(max_bytes + 1)
+    if prefetched is not None and prefetched[0] == path.resolve():
+        pre_bytes, pre_eof = prefetched[1], prefetched[2]
+        if pre_eof or len(pre_bytes) > max_bytes:
+            data = pre_bytes[: max_bytes + 1]
+        else:
+            rem = (max_bytes + 1) - len(pre_bytes)
+            if rem > 0:
+                with path.open("rb") as fh:
+                    fh.seek(len(pre_bytes))
+                    tail = fh.read(rem)
+                data = pre_bytes + tail
+            else:
+                data = pre_bytes
+    else:
+        with path.open("rb") as fh:
+            data = fh.read(max_bytes + 1)
     truncated = len(data) > max_bytes
     chunk = data[:max_bytes]
     digest = None if truncated else hashlib.sha256(chunk).hexdigest()
@@ -108,8 +125,13 @@ def read_bounded_text_preview_with_hash(
     return chunk.decode("utf-8", errors="replace"), truncated, digest
 
 
-def _read_text_snippet(path: Path, max_bytes: int = MAX_READ_BYTES) -> tuple[str, bool]:
-    text, truncated, _ = read_bounded_text_preview_with_hash(path, max_bytes=max_bytes)
+def _read_text_snippet(
+    path: Path,
+    max_bytes: int = MAX_READ_BYTES,
+    *,
+    prefetched: tuple[Path, bytes, bool] | None = None,
+) -> tuple[str, bool]:
+    text, truncated, _ = read_bounded_text_preview_with_hash(path, max_bytes=max_bytes, prefetched=prefetched)
     return text, truncated
 
 
@@ -160,30 +182,49 @@ def _read_git_meta(path: Path) -> dict[str, Any] | None:
         return None
 
 
-def _kill_proc_group(proc: subprocess.Popen[bytes]) -> None:
+def _pgid_alive(pgid: int) -> bool:
     try:
-        os.killpg(proc.pid, signal.SIGTERM)
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _kill_proc_group(proc: subprocess.Popen[bytes]) -> None:
+    pgid = proc.pid
+    try:
+        os.killpg(pgid, signal.SIGTERM)
     except (OSError, ProcessLookupError):
         try:
             proc.terminate()
         except OSError:
             pass
+    deadline = time.monotonic() + 0.3
+    while time.monotonic() < deadline:
+        proc.poll()
+        if proc.poll() is not None and not _pgid_alive(pgid):
+            return
+        time.sleep(0.02)
     try:
-        proc.wait(timeout=0.3)
-        return
-    except subprocess.TimeoutExpired:
-        pass
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
+        os.killpg(pgid, signal.SIGKILL)
     except (OSError, ProcessLookupError):
         try:
             proc.kill()
         except OSError:
             pass
-    try:
-        proc.wait(timeout=0.3)
-    except subprocess.TimeoutExpired:
-        pass
+    kill_deadline = time.monotonic() + 0.5
+    while time.monotonic() < kill_deadline:
+        proc.poll()
+        if proc.poll() is not None and not _pgid_alive(pgid):
+            return
+        time.sleep(0.02)
+    if proc.poll() is None:
+        try:
+            proc.wait(timeout=0.1)
+        except subprocess.TimeoutExpired:
+            pass
 
 
 def _read_git_diff(path: Path) -> str | None:
@@ -265,19 +306,33 @@ def _read_git_diff(path: Path) -> str | None:
     return None
 
 
-def load_manifest_summary(manifest_path: Path | None) -> dict[str, Any] | None:
-    """Safely load optional INSTALL_MANIFEST.json for display/diagnostics using a bounded read."""
-    if manifest_path is None or not manifest_path.is_file():
-        return None
+def inspect_manifest_summary(manifest_path: Path | None) -> tuple[dict[str, Any] | None, str | None]:
+    """Load optional INSTALL_MANIFEST.json up to MAX_READ_BYTES, returning (data, error_reason)."""
+    if manifest_path is None:
+        return None, None
     try:
+        if manifest_path.is_symlink() and not manifest_path.exists():
+            return None, f"Manifest symlink is broken/dangling: {manifest_path}"
+        if not manifest_path.exists():
+            return None, f"Configured manifest file is missing: {manifest_path}"
+        if not manifest_path.is_file():
+            return None, f"Configured manifest path is not a regular file: {manifest_path}"
         with manifest_path.open("rb") as fh:
             raw_bytes = fh.read(MAX_READ_BYTES + 1)
         if len(raw_bytes) > MAX_READ_BYTES:
-            return None
+            return None, f"Manifest exceeds maximum bounded read size ({MAX_READ_BYTES} bytes): {manifest_path}"
         raw = json.loads(raw_bytes.decode("utf-8"))
-        return raw if isinstance(raw, dict) else None
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return None
+        if not isinstance(raw, dict):
+            return None, f"Manifest root must be a JSON object: {manifest_path}"
+        return raw, None
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return None, f"Failed reading manifest {manifest_path}: {exc}"
+
+
+def load_manifest_summary(manifest_path: Path | None) -> dict[str, Any] | None:
+    """Safely load optional INSTALL_MANIFEST.json for display/diagnostics using a bounded read."""
+    data, _ = inspect_manifest_summary(manifest_path)
+    return data
 
 
 def _entry_mentions_agc(path: Path) -> bool:
@@ -847,7 +902,13 @@ def list_safe_bundle_files(skill_dir: Path, limit_root: Path) -> list[dict[str, 
     return files_out
 
 
-def read_safe_bundle_file(skill_dir: Path, limit_root: Path, rel_path: str) -> dict[str, Any]:
+def read_safe_bundle_file(
+    skill_dir: Path,
+    limit_root: Path,
+    rel_path: str,
+    *,
+    prefetched: tuple[Path, bytes, bool] | None = None,
+) -> dict[str, Any]:
     """Read one bundled file inside a skill package using agc_core.resolve_safe_path."""
     base = skill_dir.resolve()
     limit = limit_root.resolve()
@@ -859,7 +920,7 @@ def read_safe_bundle_file(skill_dir: Path, limit_root: Path, rel_path: str) -> d
         raise AgcBlockedError("PATH_TRAVERSAL_BLOCKED", rel_path=rel_path)
     if not target.is_file():
         raise AgcBlockedError("DOC_NOT_FOUND", rel_path=rel_path)
-    content, truncated = _read_text_snippet(target)
+    content, truncated = _read_text_snippet(target, prefetched=prefetched)
     return {
         "status": "OK",
         "rel_path": rel_path,
