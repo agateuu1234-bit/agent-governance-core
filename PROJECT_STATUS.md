@@ -1,10 +1,10 @@
 # Project Status — Agent Governance Core (AGC)
 
 - **Last Updated:** 2026-12-12
-- **Current Phase:** `Stable Production v0.3-649cb90` (`WP-TC-01` merged via PR #4 @ `649cb90`; `WP-V031-01` closed on archived backup branch `origin/fix/agc-v031-hardening` as `BLOCKED_AT_EXTENDED_CAP_8_OF_8`; `Track D0` unstarted awaiting authorization)
+- **Current Phase:** `Stable Production v0.3-649cb90` (`WP-TC-01` merged via PR #4 @ `649cb90`; `WP-V031-01` closed on archived backup branch `origin/fix/agc-v031-hardening` as `BLOCKED_AT_EXTENDED_CAP_8_OF_8`; `Track D0` [`WP-D0-01`] `D0-REVIEW` `L2 PASS 1/6` on `docs/track-d0-architecture-research`, stopped awaiting user confirmation)
 - **Repository:** `agateuu1234-bit/agent-governance-core` (Public, `Apache-2.0`)
-- **Active Branch:** `main` (runtime baseline `649cb90ddd9debd8b3830a4da665efc4073e10dd`; live installed production `v0.3-649cb90`, distinct from pure-docs state sync commits on `main`); preserved unmerged backup branch on `origin`: `fix/agc-v031-hardening` (`7f648e09b7e78dd98449674b8c5fe468fe54e2f8` docs tip / `3fc4ae055e593e68fd39f5d0ee1d498a270f82b5` reviewed code HEAD)
-- **PR / Review State:** No open PR authorized for merge | **`WP-03` (Preserved):** `8/8` (`BLOCKED_AT_EXTENDED_CAP_8_OF_8`, `CHANGES_REQUIRED`, zero Round 9) | **`EXP-MIN-01`:** `PASS` (`1/6`) | **`EXP-MIN-02`:** `PASS` (`1/6`) | **`V01-PLAN`:** `PASS` (`1/6`) | **`V01-PREPR`:** `PASS` (`1/6`, PR #1) | **`TB-PLAN`:** `PASS` (`2/6`) | **`TB-PREPR`:** `PASS` (`4/6`, PR #2) | **`Phase I Semantics` (`PR #3`):** `L2 PASS` (`1/6`) | **`Minimal Entry Wrapper` (`PR #5`):** `L2 PASS` (`2/6`) | **`Docs Fix` (`PR #6`):** `L2 PASS` (`1/6`) | **`TC-PLAN` (`L2`, `WP-TC-01`):** `PASS` (`2/6`) | **`TC-PREPR`:** `PASS` (`4/6`, PR #4 merged @ `649cb90`) | **`V031-PLAN` (`L2`):** `PASS` (`2/6`) | **`V031-PREPR` (`L3 Flagship`, `WP-V031-01`):** `8/8` (`BLOCKED_AT_EXTENDED_CAP_8_OF_8`, `CHANGES_REQUIRED`, closed without merge or deployment)
+- **Active Branch:** `docs/track-d0-architecture-research` (branched from `main` @ `a1df6ec`; runtime baseline remains `649cb90ddd9debd8b3830a4da665efc4073e10dd`; live installed production remains `v0.3-649cb90`, distinct from pure-docs state sync commits on `main`); preserved unmerged backup branch on `origin`: `fix/agc-v031-hardening` (`7f648e09b7e78dd98449674b8c5fe468fe54e2f8` docs tip / `3fc4ae055e593e68fd39f5d0ee1d498a270f82b5` reviewed code HEAD)
+- **PR / Review State:** No open PR authorized for merge | **`WP-03` (Preserved):** `8/8` (`BLOCKED_AT_EXTENDED_CAP_8_OF_8`, `CHANGES_REQUIRED`, zero Round 9) | **`EXP-MIN-01`:** `PASS` (`1/6`) | **`EXP-MIN-02`:** `PASS` (`1/6`) | **`V01-PLAN`:** `PASS` (`1/6`) | **`V01-PREPR`:** `PASS` (`1/6`, PR #1) | **`TB-PLAN`:** `PASS` (`2/6`) | **`TB-PREPR`:** `PASS` (`4/6`, PR #2) | **`Phase I Semantics` (`PR #3`):** `L2 PASS` (`1/6`) | **`Minimal Entry Wrapper` (`PR #5`):** `L2 PASS` (`2/6`) | **`Docs Fix` (`PR #6`):** `L2 PASS` (`1/6`) | **`TC-PLAN` (`L2`, `WP-TC-01`):** `PASS` (`2/6`) | **`TC-PREPR`:** `PASS` (`4/6`, PR #4 merged @ `649cb90`) | **`V031-PLAN` (`L2`):** `PASS` (`2/6`) | **`V031-PREPR` (`L3 Flagship`, `WP-V031-01`):** `8/8` (`BLOCKED_AT_EXTENDED_CAP_8_OF_8`, `CHANGES_REQUIRED`, closed without merge or deployment) | **`DOCS-V031-CLOSURE` (`PR #7`):** `L1 PASS` (`1/6`, docs only) | **`D0-REVIEW` (`L2`, `WP-D0-01`):** `PASS` (`1/6`)
 
 ---
 
@@ -24,6 +24,7 @@
 | **Native Entry Wrapper & Docs** | **Default CLI Wrapper & Direct `stable current` Docs** | `DONE (MERGED PR #5 @ 9c97910, PR #6 @ f50af98)` | Added `examples/integrations/agc-wrapper.py` (`v0.2.2-9c97910`), documented `agy 1.5.29` symlink boundary & direct `~/.local/share/agc/current/skills/agc-integration/SKILL.md` path (paired with `Prj_Review` PR #18). |
 | **WP-TC-01** | **Track C — AGC Studio GUI MVP** | `DONE (MERGED PR #4 @ 649cb90)` | `W2 — Standard`; `TC-PLAN` `PASS` (`2/6`); `TC-PREPR` `PASS` (`4/6`); squash-merged via PR #4 into `main` (`649cb90`) and deployed as live production `v0.3-649cb90`. |
 | **WP-V031-01** | **AGC v0.3.1 Hardening Closure** | `BLOCKED_AT_EXTENDED_CAP_8_OF_8 (CLOSED — NOT MERGED)` | `fix/agc-v031-hardening` (reviewed code HEAD `3fc4ae0`); `V031-PLAN` `PASS` (`2/6`); `V031-PREPR` reached `8/8` (`CHANGES_REQUIRED`: `1C/6M/4m`); `41/41` unit tests pass on `3fc4ae0` (not an independent PASS). Closed cleanly without merge/deployment; evidence & reuse inventory archived in `docs/WP_V031_01_CLOSURE_HANDOFF.md` and `.agc/archive/wp-v031-01/`. |
+| **WP-D0-01** | **Track D0 — Product, Architecture & Reuse Design** | `DONE (D0-REVIEW L2 PASS 1/6 — AWAITING USER APPROVAL)` | `docs/track-d0-architecture-research` (docs-only, `0` runtime changes); delivers `docs/TRACK_D0_ARCHITECTURE_AND_REUSE.md` (baseline/hardcoding audit, OSS reuse matrix, Governance-neutral Core, Config/Trace/AI Adapters, Workflow Studio, phased roadmap & 5 open user decisions). Advisory snapshot: `.agc/tasks/track-d0-research-design.json` (gitignored, not authorization/PASS). |
 
 ---
 
@@ -52,4 +53,22 @@
 - **Current Action / Handoff (`WP-V031-01` STOPPED):**
   - **`WP-V031-01` is formally closed.** Installed live production and `pinned_commit` remain locked on `v0.3-649cb90` (`649cb90ddd9debd8b3830a4da665efc4073e10dd`), distinct from subsequent pure-docs state sync commits on `main`, with all protected governance/central-library baselines untouched.
   - Candidate branch `fix/agc-v031-hardening` (`7f648e0` docs tip / `3fc4ae0` reviewed code commit) is backed up on `origin` without a PR or merge; all 8 `V031-PREPR` reports are preserved locally in `.agc/archive/wp-v031-01/` and documented in `docs/WP_V031_01_CLOSURE_HANDOFF.md`.
-  - **Next Stage Pending Authorization:** `Track D0` has not started and awaits independent user authorization (no current authorization exists for Track D/E, development, candidate code review, merge, or deployment). Future product direction (expanding toward Agent-neutral, Governance-neutral, Model-neutral capabilities, user Governance Profiles, universal Agent Adapters, unified Rules/MD/Skills/Workflow management, natural-language workflow flowcharts, agent execution trace feedback, governance compliance statistics, and optional AI semantic analysis/prompt optimization) awaits separate explicit user direction and authorization.
+  - **Next Stage Pending Authorization (`Track D0` Complete — `STOP`):** `WP-D0-01` deliverables are authored in `docs/TRACK_D0_ARCHITECTURE_AND_REUSE.md` (`docs/track-d0-architecture-research`, `$0.00` incremental cash, live `v0.3-649cb90` & protected governance baselines untouched) and passed independent `L2` review (`D0-REVIEW` `PASS` `1/6`). Execution **STOPS** awaiting explicit user confirmation of the 5 open decisions in `docs/TRACK_D0_ARCHITECTURE_AND_REUSE.md` Section 9.4 and separate authorization for `D1` / `Track E` (or docs PR push/merge). No implementation, deployment, or PR merge is authorized.
+
+---
+
+## 4. Active Review Record (`WP-D0-01` / `D0-REVIEW`)
+
+```text
+Review: WP-D0-01 Track D0 Spec & Docs Branch Review (docs/track-d0-architecture-research over main @ a1df6ec)
+Tier: L2 — Deep
+Reviewer requested: omp / opencode-go / glm-5.3 / high (read-only: --no-tools --tools read,grep,glob)
+Runtime observed: omp/19.1.1, provider=opencode-go, model=glm-5.3, stopReason=stop, tools=[glob, grep, read], errors=none (server-side billing/effort internals not independently observable)
+Reason: Cross-module architecture, OSS reuse/licensing evaluation, and durable governance record updates over main
+Outcome: PASS (Critical: 0, Major: 0, Minor: 3, Suggestion: 2)
+Rounds: 1 / 3 / 6
+Failed invocations: 0
+Fallback / escalation: none
+Budget extensions: none
+Unresolved blockers: none (3 non-blocking Minor wording/traceability nits + 2 Suggestions deferred for folding alongside Section 9.4 user decisions: (1) annotate local uncommitted input provenance in docs/TRACK_D0_ARCHITECTURE_AND_REUSE.md:5; (2) unify D0 status wording across PROJECT_STATUS.md/ROADMAP.md; (3) align §2.2 empty-workflows shorthand with §2.3; plus E1/E3 external metadata re-verification note and pre-existing ROADMAP Track A v0.1 heading)
+```

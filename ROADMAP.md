@@ -42,8 +42,14 @@
 - **Core invariant:** Agents continue to use AGC passively via CLI without requiring `AGC Studio` to stay running; native permissions and Reviewer flags remain untouched (`docs/AGC_STUDIO.md`).
 - **Deferred Post-MVP:** Visual workflow/policy editing with Git PR flows, global skill search indexing, and Windows native file locking.
 
-### Track D — `Future Integration & Next-Stage Evolution` (`Track D0` Not Started — Pending Independent User Authorization)
-- Additional harnesses (`Claude Code`, `OpenCode`, `Kimi Code`) once empirically verified.
-- Native lifecycle/compaction hooks and more reliable high-token compaction recovery where harnesses provide verifiable hooks.
-- **Expanded Next-Stage Direction (`D-017` / `D-018`, `Track D0` Unstarted):** Agent-neutral, Governance-neutral, Model-neutral architecture; user-supplied Governance Profiles; universal Agent Adapters; unified Rules/MD/Skills/Workflow management; natural-language Workflow flowcharts; actual agent execution trace feedback and governance compliance statistics; optional AI semantic analysis & prompt optimization (all strictly unstarted pending independent user direction and authorization).
-- Optional visual workflow editing and `Orca` / `T3 Code` ecosystem integrations.
+### Track D — `Governance-Neutral Core & Universal Integration`
+- **D0 (`WP-D0-01`, `IN_PROGRESS — PENDING D0-REVIEW & USER CONFIRMATION`):** Read-only baseline & `v0.3`/`v0.3.1` audit, OSS reuse evaluation, Governance-neutral Core/Adapter/Studio/Analytics/AI architecture, and phased verification plan (`docs/TRACK_D0_ARCHITECTURE_AND_REUSE.md`).
+- **D1 (`PROPOSED — AWAITING USER AUTHORIZATION`):** Policy externalization (`agc-catalog/v2` + `profile.json`), user MD/Rules/Skills/Workflows unified reference/import management, Personal Profile preservation, and 4-profile verification (Full Personal, Simple Dev without Review, Research/Content, MD+Skills only).
+- **D2 (`PROPOSED — AWAITING USER AUTHORIZATION`):** Minimal built-in `Config Adapter` (`detect/locate/render/deploy/verify/restore`), managed-block preservation with diff preview & rollback, and `Antigravity ↔ Codex` bidirectional project handoff without modifying native permissions.
+- **D3 (`PROPOSED — AWAITING USER AUTHORIZATION`):** Extend verified `Config Adapter` to `OMP` & `Claude Code`, document built-in adapter contributor conventions, and add Studio one-click switch UI for `verified` harnesses only.
+
+### Track E — `Workflow Observability & Optional Intelligence` (`PROPOSED — AWAITING USER AUTHORIZATION`)
+> *Dependency-adjusted sequence:* Zero-AI `E2-MVP` is proposed ahead of `E1` because natural-language flowchart extraction requires minimal `AI Adapter` (`AI-min`), whereas offline trace analytics closes the verified `T5` compliance gap with zero AI calls.
+- **E2-MVP (`PROPOSED`):** Offline `Trace Adapter` across local `agy`/`codex`/`omp`/`claude` JSONL logs (`agc-trace/v1`, excluding `thinking`/`reasoning`), `T5` read-gap verification, and opportunity-based analytics (`E/M/U/NA/AU`).
+- **E1 (`PROPOSED`):** Minimal `AI Adapter` (`AI-min`, zero-tool structured extractor) + read-only `Workflow Studio` (`Declared`/`Resolved`/`Observed`, `file:line:sha256` provenance, explicit `undefined_branch`, deterministic structural checks, automatic `stale` invalidation).
+- **E3 (`PROPOSED`):** Optional AI semantic conflict hints, miss root-cause analysis, diff-only Prompt optimization suggestions, and controlled fixed-case A/B regression (plus optional post-E3 visual editing via SSOT diffs & `Orca`/`T3 Code` integrations as warranted).
