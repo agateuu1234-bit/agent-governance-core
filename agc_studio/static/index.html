@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="agc-csrf" content="__AGC_CSRF__">
+  <title>AGC Studio — Central Governance & Skills Manager</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark">AGC</div>
+        <div>
+          <div class="brand-title">AGC Studio</div>
+          <div class="brand-sub">Optional Local Manager</div>
+        </div>
+      </div>
+      <nav class="nav-list" id="nav-list" aria-label="Primary Navigation">
+        <button class="nav-item active" data-view="overview" type="button">Overview</button>
+        <button class="nav-item" data-view="skills" type="button">Skills Library</button>
+        <button class="nav-item" data-view="discover" type="button">Discover &amp; Install</button>
+        <button class="nav-item" data-view="workflows" type="button">Workflows &amp; Graph</button>
+        <button class="nav-item" data-view="governance" type="button">Governance &amp; Settings</button>
+        <button class="nav-item" data-view="agents" type="button">Agents Integration</button>
+        <button class="nav-item" data-view="history" type="button">History &amp; Verify</button>
+      </nav>
+      <div class="sidebar-footer">
+        <div class="pill pill-neutral">One Central Library</div>
+        <p class="muted small">Closing AGC Studio never stops <code>agc</code> CLI or Agents. Zero background daemons.</p>
+      </div>
+    </aside>
+
+    <main class="main-area">
+      <header class="topbar">
+        <div>
+          <h1 id="view-title">Overview</h1>
+          <div class="muted small" id="topbar-subtitle">Loading central governance state...</div>
+        </div>
+        <div class="topbar-actions">
+          <button class="btn btn-secondary" id="btn-refresh" type="button">Refresh</button>
+          <button class="btn btn-primary" id="btn-verify-all" type="button">Verify Integrity</button>
+        </div>
+      </header>
+
+      <div id="alert-region" class="alert-region" role="status" aria-live="polite"></div>
+
+      <section id="view-overview" class="view active"></section>
+      <section id="view-skills" class="view"></section>
+      <section id="view-discover" class="view"></section>
+      <section id="view-workflows" class="view"></section>
+      <section id="view-governance" class="view"></section>
+      <section id="view-agents" class="view"></section>
+      <section id="view-history" class="view"></section>
+    </main>
+  </div>
+
+  <div id="modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2 id="modal-title">Confirm Action</h2>
+        <button id="modal-close" class="btn btn-ghost" type="button">&times;</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+      <div id="modal-actions" class="modal-actions"></div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

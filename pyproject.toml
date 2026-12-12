@@ -13,6 +13,10 @@ dependencies = []
 
 [project.scripts]
 agc = "agc_core.cli:main"
+agc-studio = "agc_studio.__main__:main"
 
 [tool.setuptools.packages.find]
-include = ["agc_core*"]
+include = ["agc_core*", "agc_studio*"]
+
+[tool.setuptools.package-data]
+agc_studio = ["static/*"]
