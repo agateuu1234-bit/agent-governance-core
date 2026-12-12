@@ -12,6 +12,7 @@ from pathlib import Path
 import secrets
 import sys
 import threading
+import time
 from typing import Any, Callable
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -21,7 +22,6 @@ from agc_core.resolver import (
     load_catalog,
     load_lockfile,
     parse_source_roots,
-    resolve_catalog_skill_dir,
     resolve_catalog_skill_dir_with_prefix,
     resolve_catalog_workflow_path,
     resolve_safe_path,
@@ -292,7 +292,12 @@ class StudioHTTPServer(ThreadingHTTPServer):
         if not already:
             threading.Thread(target=self.shutdown, daemon=True).start()
 
-    def drain_mutations(self, timeout: float = 30.0, commit_grace: float = 2.0) -> bool:
+    def drain_mutations(
+        self,
+        timeout: float = 30.0,
+        commit_grace: float = 2.0,
+        on_commit_wait_timeout: Callable[[int], None] | None = None,
+    ) -> bool:
         """Wait for active library mutations; on timeout, block new commits and finish any active commit."""
         with self._inflight_cond:
             self._shutting_down = True
@@ -300,10 +305,18 @@ class StudioHTTPServer(ThreadingHTTPServer):
                 return True
             self._commit_closed = True
         self.cancel_event.set()
+        deadline = time.monotonic() + max(0.0, commit_grace)
         with self._inflight_cond:
-            self._inflight_cond.wait_for(lambda: self._in_commit == 0)
-            if commit_grace > 0:
-                self._inflight_cond.wait_for(lambda: self._inflight_mutations == 0, timeout=commit_grace)
+            if self._in_commit > 0:
+                rem = max(0.0, deadline - time.monotonic())
+                finished = self._inflight_cond.wait_for(lambda: self._in_commit == 0, timeout=rem)
+                if not finished and self._in_commit > 0:
+                    if on_commit_wait_timeout is not None:
+                        on_commit_wait_timeout(self._in_commit)
+                    self._inflight_cond.wait_for(lambda: self._in_commit == 0)
+            rem_mut = max(0.0, deadline - time.monotonic())
+            if rem_mut > 0:
+                self._inflight_cond.wait_for(lambda: self._inflight_mutations == 0, timeout=rem_mut)
         return False
 
 
@@ -318,10 +331,28 @@ def create_studio_server(config: StudioConfig) -> StudioHTTPServer:
 def run_studio(server: StudioHTTPServer, drain_timeout: float = 30.0, commit_grace: float = 2.0) -> bool:
     """Serve requests until interrupted, draining/cancelling active mutations cleanly before exit."""
     drained = True
+
+    def _emit_commit_wait_timeout(in_commit_count: int) -> None:
+        print(
+            json.dumps({
+                "status": "SHUTDOWN_COMMIT_WAIT_TIMEOUT",
+                "in_commit": in_commit_count,
+                "drain_timeout_seconds": drain_timeout,
+                "commit_grace_seconds": commit_grace,
+                "is_authorization_or_pass": False,
+            }),
+            file=sys.stderr,
+            flush=True,
+        )
+
     try:
         server.serve_forever(poll_interval=0.25)
     finally:
-        drained = server.drain_mutations(timeout=drain_timeout, commit_grace=commit_grace)
+        drained = server.drain_mutations(
+            timeout=drain_timeout,
+            commit_grace=commit_grace,
+            on_commit_wait_timeout=_emit_commit_wait_timeout,
+        )
         server.server_close()
         if not drained:
             print(
@@ -349,10 +380,6 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
     def _allowed_hosts(self) -> set[str]:
         p = self.server.bound_port
         return {f"127.0.0.1:{p}", f"localhost:{p}"}
-
-    def _allowed_origins(self) -> set[str]:
-        p = self.server.bound_port
-        return {f"http://127.0.0.1:{p}", f"http://localhost:{p}"}
 
     def _check_host(self) -> bool:
         hosts = self.headers.get_all("Host") or []
@@ -484,9 +511,6 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             return
         self._send_bytes(200, content_type, target.read_bytes(), {"Content-Security-Policy": CSP_HEADER})
 
-    def _skill_dir_for_name(self, lib_dir: Path, roots: dict[str, Path], name: str) -> tuple[Path, Path]:
-        return resolve_catalog_skill_dir(lib_dir, roots, name)
-
     def _skill_dir_for_name_with_prefix(
         self, lib_dir: Path, roots: dict[str, Path], name: str
     ) -> tuple[Path, Path, tuple[Path, bytes, bool] | None]:
@@ -501,28 +525,26 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/overview":
             manifest, manifest_error = inspect_manifest_summary(cfg.manifest_path)
-            workflows, _ = load_catalog(lib_dir, roots)
-            skills = _enriched_skills(lib_dir, roots)
-            ver_code, ver_payload = verify_skills(lib_dir, roots, None)
             cur_link = lib_dir.parent / "current"
             active_release = None
-            if cur_link.is_symlink() and cur_link.exists():
-                try:
-                    active_release = str(cur_link.resolve())
-                except OSError:
-                    active_release = None
             mismatches: list[str] = []
             if manifest_error:
                 mismatches.append(manifest_error)
-            if cfg.manifest_path is not None or cur_link.is_symlink() or cur_link.exists():
-                if cur_link.is_symlink() and not cur_link.exists():
+            if cur_link.is_symlink():
+                if not cur_link.exists():
                     mismatches.append("Active current symlink is broken/dangling.")
-                elif not cur_link.exists():
-                    if cfg.manifest_path is not None:
-                        mismatches.append("Active current symlink is missing.")
-                elif not cur_link.is_symlink():
-                    mismatches.append("Active current path is not a symlink.")
-            if manifest:
+                elif not cur_link.is_dir():
+                    mismatches.append("Active current symlink does not point to a directory.")
+                else:
+                    try:
+                        active_release = str(cur_link.resolve())
+                    except OSError:
+                        active_release = None
+            elif cur_link.exists():
+                mismatches.append("Active current path is not a symlink.")
+            elif cfg.manifest_path is not None:
+                mismatches.append("Active current symlink is missing.")
+            if manifest is not None:
                 m_ver = manifest.get("installed_version")
                 if not m_ver:
                     mismatches.append("Manifest missing installed_version.")
@@ -540,13 +562,37 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                             )
                     except OSError:
                         mismatches.append("Failed to resolve manifest stable_release_symlink.target.")
-            counts = {
-                "total": len(skills),
-                "managed": sum(1 for s in skills if s.get("ownership") == "managed"),
-                "unmanaged_library": sum(1 for s in skills if s.get("ownership") == "unmanaged_library"),
-                "external": sum(1 for s in skills if s.get("ownership") == "external"),
-                "workflows": len(workflows),
-            }
+
+            catalog_error: dict[str, str] | None = None
+            try:
+                workflows, _ = load_catalog(lib_dir, roots)
+                skills = _enriched_skills(lib_dir, roots)
+                ver_code, ver_payload = verify_skills(lib_dir, roots, None)
+                counts = {
+                    "total": len(skills),
+                    "managed": sum(1 for s in skills if s.get("ownership") == "managed"),
+                    "unmanaged_library": sum(1 for s in skills if s.get("ownership") == "unmanaged_library"),
+                    "external": sum(1 for s in skills if s.get("ownership") == "external"),
+                    "workflows": len(workflows),
+                }
+            except AgcBlockedError as exc:
+                err_detail = str(exc.extra.get("detail") or (json.dumps(exc.extra) if exc.extra else exc.reason))
+                catalog_error = {"reason": exc.reason, "detail": err_detail}
+                ver_code = exc.code
+                ver_payload = {
+                    "status": "BLOCKED",
+                    "reason": exc.reason,
+                    "detail": err_detail,
+                    **exc.extra,
+                    "is_authorization_or_pass": False,
+                }
+                counts = {
+                    "total": 0,
+                    "managed": 0,
+                    "unmanaged_library": 0,
+                    "external": 0,
+                    "workflows": 0,
+                }
             self._send_json(200, {
                 "status": "OK",
                 "is_authorization_or_pass": False,
@@ -558,6 +604,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 "pinned_commit": (manifest.get("pinned_merge_commit") or manifest.get("pinned_commit")) if manifest else None,
                 "active_release": active_release,
                 "manifest_error": manifest_error,
+                "catalog_error": catalog_error,
                 "release_consistency": {"consistent": len(mismatches) == 0, "mismatches": mismatches},
                 "counts": counts,
                 "verify_exit_code": ver_code,

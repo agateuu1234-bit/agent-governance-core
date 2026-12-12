@@ -140,7 +140,7 @@ def read_bounded_text_preview(path: Path, max_bytes: int = MAX_READ_BYTES) -> tu
     return _read_text_snippet(path, max_bytes=max_bytes)
 
 
-def _read_git_meta(path: Path) -> dict[str, Any] | None:
+def _read_git_meta(path: Path, *, skip_content_status: bool = False) -> dict[str, Any] | None:
     if not path.exists():
         return None
     target_dir = path if path.is_dir() else path.parent
@@ -170,6 +170,13 @@ def _read_git_meta(path: Path) -> dict[str, Any] | None:
             timeout=GIT_TIMEOUT_S,
             check=False,
         ).stdout.strip()
+        if skip_content_status:
+            return {
+                "branch": branch or None,
+                "commit_short": commit or None,
+                "dirty": None,
+                "status_omitted_reason": "DOCUMENT_EXCEEDS_PREVIEW_BUDGET",
+            }
         status = subprocess.run(
             [git_bin, "-C", str(repo_root), "status", "--porcelain", "--", str(path)],
             capture_output=True,
@@ -230,7 +237,35 @@ def _kill_proc_group(proc: subprocess.Popen[bytes]) -> None:
 def _read_git_diff(path: Path) -> str | None:
     if not path.exists():
         return None
+    try:
+        if path.is_file() and path.stat().st_size > MAX_READ_BYTES:
+            return None
+    except OSError:
+        return None
     git_bin = "/usr/bin/git" if Path("/usr/bin/git").is_file() else "git"
+    try:
+        ls_res = subprocess.run(
+            [git_bin, "-C", str(path.parent), "ls-files", "-s", "--", str(path)],
+            capture_output=True,
+            text=True,
+            timeout=GIT_TIMEOUT_S,
+            check=False,
+        )
+        ls_line = (ls_res.stdout or "").strip().splitlines()
+        if ls_res.returncode == 0 and ls_line:
+            parts = ls_line[0].split()
+            if len(parts) >= 2:
+                sz_res = subprocess.run(
+                    [git_bin, "-C", str(path.parent), "cat-file", "-s", parts[1]],
+                    capture_output=True,
+                    text=True,
+                    timeout=GIT_TIMEOUT_S,
+                    check=False,
+                )
+                if sz_res.returncode == 0 and int((sz_res.stdout or "0").strip()) > MAX_READ_BYTES:
+                    return None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
     proc: subprocess.Popen[bytes] | None = None
     sel: selectors.BaseSelector | None = None
     try:
@@ -802,7 +837,13 @@ def read_whitelisted_gov_file(
     if not target.is_file():
         raise AgcBlockedError("DOC_NOT_FOUND", doc_id=doc_id)
     content, truncated, digest = read_bounded_text_preview_with_hash(target)
-    return {
+    if truncated:
+        git_meta = _read_git_meta(target, skip_content_status=True)
+        git_diff = None
+    else:
+        git_meta = _read_git_meta(target)
+        git_diff = _read_git_diff(target)
+    out_doc: dict[str, Any] = {
         "status": "OK",
         "id": doc_id,
         "label": label,
@@ -812,9 +853,12 @@ def read_whitelisted_gov_file(
         "sha256": digest,
         "truncated": truncated,
         "content": content,
-        "git": _read_git_meta(target),
-        "git_diff": _read_git_diff(target),
+        "git": git_meta,
+        "git_diff": git_diff,
     }
+    if truncated:
+        out_doc["git_diff_omitted_reason"] = "DOCUMENT_EXCEEDS_PREVIEW_BUDGET"
+    return out_doc
 
 
 def collect_history(lib_dir: Path) -> dict[str, Any]:

@@ -1077,6 +1077,67 @@ class SkillsManagerTests(unittest.TestCase):
         bkp_post_uninst = sorted(p.name for p in (self.lib / ".agc-backups" / "guard-skill").iterdir())
         self.assertEqual(bkp_pre_uninst, bkp_post_uninst)
 
+        # 4c. Relative symlink active entry (valid under skills/, dangling in .agc-staging/) + faulted _save_lockfile
+        #     restores the exact relative symlink and unchanged lockfile BEFORE commit_context exits.
+        rel_dummy = self.lib / "rel-dummy-target"
+        rel_dummy.mkdir(parents=True, exist_ok=True)
+        active_skill_dir = self.lib / "skills" / "guard-skill"
+        shutil.rmtree(active_skill_dir)
+        active_skill_dir.symlink_to("../rel-dummy-target")
+        pre_lock_ver = resolver.load_lockfile(self.lib)["guard-skill"]["version"]
+        sym_events: list[tuple[str, bool, str | None, str]] = []
+
+        @contextmanager
+        def _sym_guard_ctx():
+            sym_events.append(("enter", active_skill_dir.is_symlink(), os.readlink(active_skill_dir) if active_skill_dir.is_symlink() else None, pre_lock_ver))
+            try:
+                yield
+            finally:
+                cur_sym = active_skill_dir.is_symlink()
+                cur_tgt = os.readlink(active_skill_dir) if cur_sym else None
+                cur_ver = resolver.load_lockfile(self.lib)["guard-skill"]["version"]
+                sym_events.append(("exit", cur_sym, cur_tgt, cur_ver))
+
+        with mock.patch("agc_core.skills_manager._save_lockfile", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                skills_manager.rollback_skill(self.lib, roots, "guard-skill", None, commit_context=_sym_guard_ctx)
+        self.assertEqual(sym_events[0], ("enter", True, "../rel-dummy-target", pre_lock_ver))
+        self.assertEqual(sym_events[1], ("exit", True, "../rel-dummy-target", pre_lock_ver))
+        active_skill_dir.unlink()
+        skills_manager.rollback_skill(self.lib, roots, "guard-skill", None)
+        self.assertEqual(skills_manager.verify_skills(self.lib, roots, None)[0], 0)
+
+        # 4d. Cancellable local copy aborts mid-tree on cancel_event, and _library_write_lock sweeps abandoned write staging only
+        cancel_src = Path(self.tmp) / "cancel_local_src"
+        csk = cancel_src / "cancel-sk"
+        (csk / "references").mkdir(parents=True)
+        (csk / "LICENSE").write_text("MIT License\n", encoding="utf-8")
+        (csk / "SKILL.md").write_text("---\nname: cancel-sk\ndescription: Cancel local.\nversion: 1.0.0\n---\n# Cancel\n", encoding="utf-8")
+        (csk / "references" / "a.md").write_text("a\n", encoding="utf-8")
+        (csk / "references" / "b.md").write_text("b\n", encoding="utf-8")
+        ev = threading.Event()
+        real_copy2 = shutil.copy2
+
+        def _cancelling_copy2(src_f, dst_f, *, follow_symlinks=True):
+            ev.set()
+            return real_copy2(src_f, dst_f, follow_symlinks=follow_symlinks)
+
+        with mock.patch("agc_core.skills_manager.shutil.copy2", side_effect=_cancelling_copy2):
+            with self.assertRaises(resolver.AgcBlockedError) as c_ctx:
+                skills_manager.install_skill(self.lib, roots, str(cancel_src), "cancel-sk", cancel_event=ev)
+        self.assertEqual(c_ctx.exception.reason, "OPERATION_CANCELLED")
+        self.assertFalse((self.lib / "skills" / "cancel-sk").exists())
+
+        abandoned = self.lib / ".agc-staging" / "install-abandoned"
+        abandoned.mkdir(parents=True, exist_ok=True)
+        (abandoned / "junk.txt").write_text("junk", encoding="utf-8")
+        concurrent_inspect = self.lib / ".agc-staging" / "inspect-active"
+        concurrent_inspect.mkdir(parents=True, exist_ok=True)
+        with skills_manager._library_write_lock(self.lib):
+            self.assertFalse(abandoned.exists())
+            self.assertTrue(concurrent_inspect.is_dir())
+        shutil.rmtree(concurrent_inspect, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

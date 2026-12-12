@@ -177,9 +177,12 @@ python3 "$AGC_RELEASE_HELPER" activate --release <release> --version 0.3.1 --com
 
 # Atomically roll back to a snapshotted release (removes agc-studio launchers if pre-GUI; library/ stays untouched)
 python3 "$AGC_RELEASE_HELPER" rollback --to v0.3-649cb90
+
+# Recover an incomplete transaction strictly from disk backups (.release-tx-*/tx_meta.json)
+python3 "$AGC_RELEASE_HELPER" recover
 ```
 
-`agc-release.py` acquires `<AGC_HOME>/.agc-release.lock`, confines release/manifest paths, verifies `AGC Studio.app` bundle ownership (`CFBundleIdentifier`) before modifying or removing it, backs up replaced launchers and any existing `AGC Studio.app` bundle until disk verification passes, never modifies `<AGC_HOME>/library/`, `catalog.json`, or `skills-lock.json`, and fails closed (`RELEASE_LOCK_BUSY`, `RELEASE_COMMIT_REQUIRED`, `RELEASE_IDENTITY_MISMATCH`, `MISSING_MANIFEST_SNAPSHOT`, `RELEASE_RECOVERY_INCOMPLETE`) if preconditions or recovery fail. Note that `.agc-release.lock` serializes concurrent invocations but does not make separate `current` symlink and `INSTALL_MANIFEST.json` publishes transactional across a hard `SIGKILL` crash; if killed mid-switch, `/api/overview` flags the release consistency mismatch and recovery is performed by re-running `activate` or `rollback` from `<v0.3.1-release>`.
+`agc-release.py` acquires `<AGC_HOME>/.agc-release.lock`, confines release/manifest paths, validates protected roots bidirectionally, verifies `AGC Studio.app` bundle ownership (`CFBundleIdentifier`) before modifying or removing it, swaps existing bundles atomically, backs up replaced launchers and any existing `AGC Studio.app` bundle in `.release-tx-*` (`tx_meta.json`) until full content/mode/symlink verification passes, never modifies `<AGC_HOME>/library/`, `catalog.json`, or `skills-lock.json`, and fails closed (`RELEASE_LOCK_BUSY`, `RELEASE_COMMIT_REQUIRED`, `RELEASE_IDENTITY_MISMATCH`, `MISSING_MANIFEST_SNAPSHOT`, `RELEASE_RECOVERY_INCOMPLETE`) if preconditions or recovery fail. If a hard `SIGKILL` or restore failure leaves `.release-tx-*` on disk, run `python3 "$AGC_RELEASE_HELPER" recover` from a fresh process (or re-run `activate` / `rollback`) using `<v0.3.1-release>`.
 
 2. **Remove CLI wrapper (and revert `GEMINI.md` entry / clean up any legacy symlink if present):**
    ```bash

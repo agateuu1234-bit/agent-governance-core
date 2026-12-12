@@ -343,6 +343,35 @@ class InstallPreviewRollbackTests(unittest.TestCase):
         extra_res_dir.mkdir(parents=True, exist_ok=True)
         extra_file = extra_res_dir / "custom.txt"
         extra_file.write_text("keep-bundle\n", encoding="utf-8")
+        os.chmod(extra_file, 0o640)
+        extra_link = extra_res_dir / "link_info"
+        extra_link.symlink_to("../Info.plist")
+
+        # Unrelated prefix-matching siblings must never be deleted by transaction cleanup or restore
+        sib_stage = app_dir / ".AGC Studio.app.stage-other"
+        sib_stage.mkdir(parents=True)
+        (sib_stage / "keep.txt").write_text("sib-stage\n", encoding="utf-8")
+        sib_old = app_dir / ".AGC Studio.app.old-other"
+        sib_old.mkdir(parents=True)
+        (sib_old / "keep.txt").write_text("sib-old\n", encoding="utf-8")
+
+        # Existing bundle publication failure leaves prior bundle, modes, symlinks, and unrelated siblings intact
+        real_swap = rel_mod._atomic_swap_dirs
+
+        def _fail_publish_swap(src, dst):
+            if ".AGC Studio.app.stage-restore-" not in str(src):
+                raise OSError("swap boom")
+            return real_swap(src, dst)
+
+        with mock.patch.object(rel_mod, "_atomic_swap_dirs", side_effect=_fail_publish_swap):
+            with self.assertRaises(OSError):
+                rel_mod.activate_release(agc_home, bin_dir, app_dir, "v0.3.1-testsha", commit="deadbeef")
+        self.assertEqual(extra_file.read_text(encoding="utf-8"), "keep-bundle\n")
+        self.assertEqual(os.stat(extra_file).st_mode & 0o777, 0o640)
+        self.assertTrue(extra_link.is_symlink() and os.readlink(extra_link) == "../Info.plist")
+        self.assertEqual((sib_stage / "keep.txt").read_text(encoding="utf-8"), "sib-stage\n")
+        self.assertEqual((sib_old / "keep.txt").read_text(encoding="utf-8"), "sib-old\n")
+
         prev_030_manifest = (agc_home / "INSTALL_MANIFEST.json").read_bytes()
         with mock.patch.object(rel_mod, "_verify_release_state", side_effect=rel_mod.ReleaseError("RELEASE_VERIFY_FAILED", "injected gui->pregui fault")):
             with self.assertRaises(rel_mod.ReleaseError) as ctx_gui_fail:
@@ -355,7 +384,8 @@ class InstallPreviewRollbackTests(unittest.TestCase):
         self.assertTrue((bin_dir / "agc-studio").is_file())
 
         # Incomplete recovery from real restore write fault (without mocking _restore_tx_state) raises
-        # RELEASE_RECOVERY_INCOMPLETE and preserves .release-tx-* with tx_meta.json, files/, and bundle copy.
+        # RELEASE_RECOVERY_INCOMPLETE and preserves .release-tx-*; fresh-process `recover` (with no --app-dir)
+        # restores the custom --app-dir bundle with exact file bytes, modes, and symlinks and cleans tx artifacts.
         real_atomic_bytes = rel_mod._atomic_write_bytes
         manifest_file = agc_home / "INSTALL_MANIFEST.json"
 
@@ -375,11 +405,20 @@ class InstallPreviewRollbackTests(unittest.TestCase):
         self.assertTrue((tx0 / "tx_meta.json").is_file())
         self.assertTrue((tx0 / "files" / "INSTALL_MANIFEST.json").is_file())
         self.assertTrue((tx0 / "AGC Studio.app" / "Contents" / "Info.plist").is_file())
-        for p in tx_leftovers:
-            shutil.rmtree(p)
-        # Re-establish clean v0.3-649cb90 launcher/manifest state before normal pre-GUI rollback
-        real_atomic_bytes(manifest_file, prev_030_manifest)
-        rel_mod.rollback_release(agc_home, bin_dir, app_dir, "v0.3-649cb90")
+
+        rec_cmd = subprocess.run(
+            [sys.executable, str(rel_script), "--agc-home", str(agc_home), "recover"],
+            capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(json.loads(rec_cmd.stdout)["status"], "RECOVERED")
+        self.assertEqual(list(agc_home.glob(".release-tx-*")), [])
+        self.assertEqual((agc_home / "current").resolve(), r030.resolve())
+        self.assertEqual((agc_home / "INSTALL_MANIFEST.json").read_bytes(), prev_030_manifest)
+        self.assertEqual(extra_file.read_text(encoding="utf-8"), "keep-bundle\n")
+        self.assertEqual(os.stat(extra_file).st_mode & 0o777, 0o640)
+        self.assertTrue(extra_link.is_symlink() and os.readlink(extra_link) == "../Info.plist")
+        self.assertEqual((sib_stage / "keep.txt").read_text(encoding="utf-8"), "sib-stage\n")
+        self.assertEqual((sib_old / "keep.txt").read_text(encoding="utf-8"), "sib-old\n")
 
         # Unexpected directory at bin_dir/agc-studio is refused without deletion on pre-GUI rollback or activate
         saved_studio_cli = (bin_dir / "agc-studio").read_text(encoding="utf-8")
@@ -397,7 +436,8 @@ class InstallPreviewRollbackTests(unittest.TestCase):
         (bin_dir / "agc-studio").write_text(saved_studio_cli, encoding="utf-8")
         (bin_dir / "agc-studio").chmod(0o755)
 
-        # Roll back to pre-GUI v0.2.2 -> agc-studio & macOS launchers cleanly removed, library kept-skill STILL VERIFIED
+        # Roll back to pre-GUI v0.2.2 -> agc-studio & macOS launchers cleanly removed, library kept-skill STILL VERIFIED,
+        # and unrelated sibling dirs are preserved
         rb_022 = subprocess.run([sys.executable, str(rel_script), *common, "rollback", "--to", "v0.2.2-9c97910"], capture_output=True, text=True, check=True)
         rb_022_pay = json.loads(rb_022.stdout)
         self.assertFalse(rb_022_pay["studio_enabled"])
@@ -405,6 +445,8 @@ class InstallPreviewRollbackTests(unittest.TestCase):
         self.assertFalse((bin_dir / "agc-studio").exists())
         self.assertFalse((agc_home / "AGC Studio.command").exists())
         self.assertFalse((app_dir / "AGC Studio.app").exists())
+        self.assertEqual((sib_stage / "keep.txt").read_text(encoding="utf-8"), "sib-stage\n")
+        self.assertEqual((sib_old / "keep.txt").read_text(encoding="utf-8"), "sib-old\n")
         disc_022 = subprocess.run([str(bin_dir / "agc"), "discover"], capture_output=True, text=True, env=env, check=True)
         self.assertIn("kept-skill", disc_022.stdout)
         ver_after_022 = subprocess.run([str(bin_dir / "agc"), "skill", "verify"], capture_output=True, text=True, env=env, check=True)
@@ -541,7 +583,7 @@ class InstallPreviewRollbackTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 rel_mod.activate_release(agc_home, bin_dir, app_dir, "v0.3-649cb90", commit="649cb90")
         self.assertFalse((app_dir / "AGC Studio.app").exists())
-        self.assertFalse(any(app_dir.glob(".AGC Studio.app.*")))
+        self.assertEqual({p.name for p in app_dir.glob(".AGC Studio.app.*")}, {sib_stage.name, sib_old.name})
         self.assertEqual((agc_home / "current").resolve(), r022.resolve())
         act_recover_ok = rel_mod.activate_release(agc_home, bin_dir, app_dir, "v0.3-649cb90", commit="649cb90")
         self.assertEqual(act_recover_ok["status"], "ACTIVATED")
@@ -570,6 +612,88 @@ class InstallPreviewRollbackTests(unittest.TestCase):
         finally:
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
             os.close(lock_fd)
+
+        # Interrupted activate split-brain (current already points to v0.3.1, live manifest still targets v0.3-649cb90):
+        # retrying activate recovers cleanly without rejecting old manifest against new release.
+        rel_mod.rollback_release(agc_home, bin_dir, app_dir, "v0.3-649cb90")
+        rel_mod._atomic_symlink(agc_home / "releases" / "v0.3.1-testsha", agc_home / "current")
+        retry_act = subprocess.run(
+            [sys.executable, str(rel_script), *common, "activate", "--release", "v0.3.1-testsha", "--commit", "deadbeef"],
+            capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(json.loads(retry_act.stdout)["status"], "ACTIVATED")
+
+        # Same-target conflicting valid 40-char SHAs fail closed; different-target historical seed still works
+        sha_a = "a" * 40
+        sha_b = "b" * 40
+        sha_c = "c" * 40
+        snap_conflict = subprocess.run(
+            [
+                sys.executable, str(rel_script), *common,
+                "snapshot", "--release", "v0.3.1-testsha", "--version", __version__, "--commit", sha_a,
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(snap_conflict.returncode, 1)
+        self.assertIn("RELEASE_IDENTITY_MISMATCH", snap_conflict.stderr)
+
+        live_031 = json.loads(manifest_file.read_text(encoding="utf-8"))
+        snap_031_path = agc_home / "manifests" / "v0.3.1-testsha.json"
+        snap_031_orig = snap_031_path.read_text(encoding="utf-8")
+        live_031_orig = manifest_file.read_text(encoding="utf-8")
+        try:
+            snap_diff = dict(live_031, pinned_merge_commit=sha_b, pinned_commit=sha_b)
+            live_diff = dict(live_031, pinned_merge_commit=sha_a, pinned_commit=sha_a)
+            snap_031_path.write_text(json.dumps(snap_diff, indent=2) + "\n", encoding="utf-8")
+            manifest_file.write_text(json.dumps(live_diff, indent=2) + "\n", encoding="utf-8")
+            act_snap_conflict = subprocess.run(
+                [sys.executable, str(rel_script), *common, "activate", "--release", "v0.3.1-testsha"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(act_snap_conflict.returncode, 1)
+            self.assertIn("RELEASE_IDENTITY_MISMATCH", act_snap_conflict.stderr)
+
+            snap_031_path.write_text(json.dumps(live_diff, indent=2) + "\n", encoding="utf-8")
+            act_arg_conflict = subprocess.run(
+                [sys.executable, str(rel_script), *common, "activate", "--release", "v0.3.1-testsha", "--commit", sha_c],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(act_arg_conflict.returncode, 1)
+            self.assertIn("RELEASE_IDENTITY_MISMATCH", act_arg_conflict.stderr)
+        finally:
+            snap_031_path.write_text(snap_031_orig, encoding="utf-8")
+            manifest_file.write_text(live_031_orig, encoding="utf-8")
+
+        reseed_022 = subprocess.run(
+            [sys.executable, str(rel_script), *common, "snapshot", "--release", "v0.2.2-9c97910", "--version", "0.2.2", "--commit", "9c97910"],
+            capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(json.loads(reseed_022.stdout)["status"], "SNAPSHOTTED")
+
+        # Custom paths with spaces, quotes, and $HOME/$VAR are shell-quoted cleanly across all launchers
+        weird_root = root / "weird 'dir' \"q\" $HOME $AGC_VAR"
+        w_home = weird_root / "agc home"
+        w_bin = weird_root / "bin dir"
+        w_app = weird_root / "app dir"
+        shutil.copytree(agc_home / "releases" / "v0.3.1-testsha", w_home / "releases" / "v0.3.1-testsha")
+        shutil.copytree(lib_dir, w_home / "library")
+        subprocess.run(
+            [
+                sys.executable, str(rel_script),
+                "--agc-home", str(w_home), "--bin-dir", str(w_bin), "--app-dir", str(w_app),
+                "activate", "--release", "v0.3.1-testsha", "--commit", "deadbeef",
+            ],
+            capture_output=True, text=True, check=True,
+        )
+        w_env = dict(os.environ, AGC_HOME=str(w_home), AGC_VAR="BROKEN")
+        for launcher_path in (
+            w_bin / "agc",
+            w_bin / "agc-studio",
+            w_home / "AGC Studio.command",
+            w_app / "AGC Studio.app" / "Contents" / "MacOS" / "agc-studio-launcher",
+        ):
+            out_v = subprocess.run([str(launcher_path), "--version"], capture_output=True, text=True, env=w_env, check=True)
+            self.assertIn(__version__, out_v.stdout, launcher_path)
 
 
 if __name__ == "__main__":

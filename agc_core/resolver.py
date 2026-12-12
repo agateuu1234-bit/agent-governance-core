@@ -575,13 +575,23 @@ def resolve_catalog_skill_dir_with_prefix(
     cat = _read_catalog_json(lib_dir)
     seen: set[str] = set()
     matched: tuple[Path, Path, tuple[Path, bytes, bool]] | None = None
+    prefix_cache: dict[Path, tuple[dict[str, Any], bytes, bool]] = {}
+
+    def _read_fm_cached(target: Path) -> tuple[dict[str, Any], bytes, bool]:
+        resolved = target.resolve()
+        cached = prefix_cache.get(resolved)
+        if cached is not None:
+            return cached
+        res = parse_frontmatter_bounded_with_bytes(target)
+        prefix_cache[resolved] = res
+        return res
 
     for sk in cat.get("skills", []) or []:
         if not isinstance(sk, dict) or not sk.get("name") or not sk.get("rel_path"):
             raise AgcBlockedError("MISSING_OR_INVALID_CATALOG", detail="Invalid skill catalog entry.")
         src = str(sk.get("source_root", "library"))
         target = _load_asset_ref(roots, src, str(sk["rel_path"]))
-        meta, raw, eof = parse_frontmatter_bounded_with_bytes(target)
+        meta, raw, eof = _read_fm_cached(target)
         if sk.get("kind") in WF_KINDS or meta.get("kind") in WF_KINDS:
             raise AgcBlockedError("UNAPPROVED_WORKFLOW_IN_SKILLS", name=str(sk["name"]))
         sk_name = str(sk["name"]).strip()
@@ -613,7 +623,7 @@ def resolve_catalog_skill_dir_with_prefix(
             if md.parent.name.startswith("."):
                 continue
             target = _resolve_safe_path(root_res, (Path(sr["subdir"]) / md.parent.name / "SKILL.md").as_posix())
-            meta, raw, eof = parse_frontmatter_bounded_with_bytes(target)
+            meta, raw, eof = _read_fm_cached(target)
             if meta.get("kind") in WF_KINDS:
                 continue
             sk_name = str(meta.get("name") or md.parent.name).strip()

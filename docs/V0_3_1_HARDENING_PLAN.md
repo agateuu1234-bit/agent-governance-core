@@ -34,7 +34,7 @@ Explicitly out of scope (zero scope creep, zero third-party runtime dependencies
       1. Fetch via `_fetch_source_to_dir(source, stage_root / "repo", ref)`.
       2. If `ref` matches `COMMIT_SHA_RE` and `src_type == "git"`, verify fetched `commit` starts with `ref` (case-insensitive), else raise `AgcBlockedError("INSPECTED_COMMIT_MISMATCH", ...)` (`409`).
       3. Run full `_validate_candidate_package(...)` (governance `kind`, license, static security scan, name collision — NEVER skipped even when pinned).
-      4. If `expected_package_sha256` is set and `meta["package_sha256"] != expected_package_sha256`, fail BEFORE `_promote_dir_atomically` and BEFORE `_save_lockfile` with `AgcBlockedError("INSPECTED_PACKAGE_MISMATCH", ...)` (`409`).
+      4. If `expected_package_sha256` is set and `meta["package_sha256"] != expected_package_sha256`, fail BEFORE `_swap_staged_dir` and BEFORE `_save_lockfile` with `AgcBlockedError("INSPECTED_PACKAGE_MISMATCH", ...)` (`409`).
   - `agc_core/cli.py`: expose optional `--expected-package-sha256` on `skill install`.
   - `agc_studio/server.py`: map `INSPECTED_PACKAGE_MISMATCH` (`409`), `INSPECTED_COMMIT_MISMATCH` (`409`), `INVALID_EXPECTED_HASH` (`400`), `OPERATION_CANCELLED` (`503`); pass `expected_package_sha256` and `cancel_event` in `/api/skills/install`.
   - `agc_studio/static/app.js`:
@@ -90,10 +90,10 @@ Explicitly out of scope (zero scope creep, zero third-party runtime dependencies
 ### 2.7 Shutdown During Active Mutations (`agc_core/skills_manager.py`, `agc_studio/server.py`, `agc_studio/__main__.py`)
 - **Root Cause:** `_run_git` uses blocking `subprocess.run` without timeout or cancellation support, so `drain_mutations(timeout=30.0)` cannot abort a slow network `git clone` cleanly, and `run_studio` discards the `drain_mutations` boolean return without reporting timeout.
 - **Fix:**
-  - Thread `cancel_event: threading.Event | None = None` from `StudioHTTPServer.cancel_event` -> `install_skill` / `update_skill` -> `_fetch_source_to_dir` -> `_run_git`.
-  - Update `_run_git(..., cancel_event=None)` to use `subprocess.Popen` (with `start_new_session=True` on POSIX) polling `cancel_event` every `0.05s` (plus optional timeout); if `cancel_event` triggers while cloning, terminate/kill the `git` process group immediately and raise `AgcBlockedError("OPERATION_CANCELLED")`, letting `install_skill`/`update_skill` `finally:` delete `.agc-staging/*` cleanly before touching `<library>/skills/` or `skills-lock.json`.
-  - Also check `cancel_event.is_set()` right BEFORE `_promote_dir_atomically` (and before `_snapshot_dir_to_backup` in `update_skill`) for local `copytree` sources.
-  - On `drain_mutations` timeout, set `cancel_event` and wait a short `commit_grace` window (default `2.0s`) for any already-entered atomic `os.replace` commit (and cancelled subprocess `finally:` cleanup) to finish cleanly.
+  - Thread `cancel_event: threading.Event | None = None` from `StudioHTTPServer.cancel_event` -> `install_skill` / `update_skill` / `rollback_skill` / `uninstall_skill` -> `_fetch_source_to_dir` / `_stage_copy_for_promotion` / `_snapshot_dir_to_backup` -> `_run_git` and `_copy_tree_cancellable`.
+  - Update `_run_git(..., cancel_event=None)` to use `subprocess.Popen` (with `start_new_session=True` on POSIX) polling `cancel_event` every `0.05s` (plus optional timeout), and wrap local directory copies & backup snapshots in `_copy_tree_cancellable` checking `cancel_event.is_set()` per file; if `cancel_event` triggers before library commit, terminate/kill any active `git` process group immediately and raise `AgcBlockedError("OPERATION_CANCELLED")`, letting `finally:` delete staging/backup artifacts cleanly before touching `<library>/skills/` or `skills-lock.json` (and sweeping any abandoned write-staging dirs under `.agc-staging` on the next `_library_write_lock`).
+  - Also check `cancel_event.is_set()` right BEFORE `_swap_staged_dir` (and before `_snapshot_dir_to_backup` in `update_skill`, `rollback_skill`, and `uninstall_skill`).
+  - On `drain_mutations` timeout, set `_commit_closed = True` and `cancel_event`, wait up to `commit_grace` (default `2.0s`) for any already-entered `commit_guard` atomic commit/restore (`SHUTDOWN_COMMIT_WAIT_TIMEOUT` is emitted to `stderr` if that wait exceeds `commit_grace`, while still waiting for the unrecoverable commit/restore to finish cleanly without leaving a split swap), and then wait up to remaining `commit_grace` for pre-commit cleanup.
   - Have `run_studio` return `bool` (`drained`) and emit structured `{"status": "SHUTDOWN_DRAIN_TIMEOUT", ...}` to `stderr` when not drained; `__main__.py` exits `0` when drained, `1` on drain timeout.
 
 ---

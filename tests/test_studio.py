@@ -1308,6 +1308,34 @@ class StudioAcceptanceTests(unittest.TestCase):
         self.assertEqual(st_lfm, 200, lfm_pay)
         self.assertIn("Long frontmatter body text", lfm_pay["content"])
 
+        # R4 Major 4a: two catalog aliases sharing one >512 KiB SKILL.md read <= MAX_READ_BYTES+1 cumulative disk bytes
+        shared_big = self.ext / "shared-big" / "SKILL.md"
+        shared_big.parent.mkdir(parents=True, exist_ok=True)
+        shared_big.write_text(
+            "---\nname: alias-two\ndescription: Shared huge SKILL.md.\n---\n" + ("S" * (600 * 1024)),
+            encoding="utf-8",
+        )
+        cat_file = self.lib / "catalog.json"
+        orig_cat_text = cat_file.read_text(encoding="utf-8")
+        try:
+            cat_obj = json.loads(orig_cat_text)
+            cat_obj["skills"] = list(cat_obj.get("skills", [])) + [
+                {"name": "alias-one", "source_root": "ext", "rel_path": "shared-big/SKILL.md"}
+            ]
+            cat_file.write_text(json.dumps(cat_obj, indent=2) + "\n", encoding="utf-8")
+            watched.add(shared_big.resolve())
+            reads_seen.clear()
+            bytes_by_path.clear()
+            with mock.patch.object(Path, "open", spy_open):
+                st_al, al_pay = self._api("GET", "/api/skills/alias-two/file?path=SKILL.md")
+            self.assertEqual(st_al, 200, al_pay)
+            self.assertTrue(al_pay["truncated"])
+            self.assertLessEqual(bytes_by_path.get(shared_big.resolve(), 0), MAX_READ_BYTES + 1)
+            self.assertGreater(bytes_by_path.get(shared_big.resolve(), 0), 0)
+        finally:
+            cat_file.write_text(orig_cat_text, encoding="utf-8")
+            shutil.rmtree(shared_big.parent, ignore_errors=True)
+
         # Bounded single-read /api/governance/doc?id=install_manifest on 600 KiB manifest + broken/non-symlink current
         agc_root = self.tmp / "broken_agc"
         lib_bad = agc_root / "library"
@@ -1382,6 +1410,56 @@ class StudioAcceptanceTests(unittest.TestCase):
                 finally:
                     conn.close()
                 self.assertEqual(st_dup, 401, dup_hdr)
+
+            # R4 Major 5a: unreadable manifest whose external root is required by catalog still returns /api/overview 200
+            # with manifest_error, catalog_error, and release_consistency.consistent == False.
+            bad_cat_file = lib_bad / "catalog.json"
+            orig_bad_cat = bad_cat_file.read_text(encoding="utf-8")
+            try:
+                bad_cat_obj = json.loads(orig_bad_cat)
+                bad_cat_obj["skills"] = list(bad_cat_obj.get("skills", [])) + [
+                    {"name": "missing-root-sk", "source_root": "missing_ext", "rel_path": "x/SKILL.md"}
+                ]
+                bad_cat_file.write_text(json.dumps(bad_cat_obj, indent=2) + "\n", encoding="utf-8")
+                conn = http.client.HTTPConnection("127.0.0.1", srv2.bound_port, timeout=10.0)
+                try:
+                    conn.request("GET", "/api/overview", headers={"X-AGC-Token": srv2.session_token})
+                    resp_cat_err = conn.getresponse()
+                    st_cat_err = resp_cat_err.status
+                    pay_cat_err = json.loads(resp_cat_err.read().decode("utf-8"))
+                finally:
+                    conn.close()
+                self.assertEqual(st_cat_err, 200, pay_cat_err)
+                self.assertTrue(pay_cat_err.get("manifest_error"))
+                self.assertEqual((pay_cat_err.get("catalog_error") or {}).get("reason"), "UNKNOWN_SOURCE_ROOT")
+                self.assertFalse(pay_cat_err["release_consistency"]["consistent"])
+                self.assertEqual(pay_cat_err["verify"]["status"], "BLOCKED")
+            finally:
+                bad_cat_file.write_text(orig_bad_cat, encoding="utf-8")
+
+            # R4 Major 5b: empty JSON {} manifest & current symlink -> regular file fail release_consistency
+            big_manifest.write_text("{}\n", encoding="utf-8")
+            reg_target = agc_root / "regular_current_target.txt"
+            reg_target.write_text("not a dir\n", encoding="utf-8")
+            (agc_root / "current").unlink()
+            (agc_root / "current").symlink_to(reg_target)
+            conn = http.client.HTTPConnection("127.0.0.1", srv2.bound_port, timeout=10.0)
+            try:
+                conn.request("GET", "/api/overview", headers={"X-AGC-Token": srv2.session_token})
+                resp_empty_m = conn.getresponse()
+                st_empty_m = resp_empty_m.status
+                pay_empty_m = json.loads(resp_empty_m.read().decode("utf-8"))
+            finally:
+                conn.close()
+            self.assertEqual(st_empty_m, 200, pay_empty_m)
+            self.assertIsNone(pay_empty_m["active_release"])
+            self.assertFalse(pay_empty_m["release_consistency"]["consistent"])
+            empty_mismatches = " ".join(pay_empty_m["release_consistency"]["mismatches"])
+            self.assertIn("missing installed_version", empty_mismatches)
+            self.assertIn("missing stable_release_symlink.target", empty_mismatches)
+            self.assertIn("does not point to a directory", empty_mismatches)
+            (agc_root / "current").unlink()
+            (agc_root / "current").symlink_to(agc_root / "releases" / "missing-rel")
 
             # Small manifest flags broken symlink + version mismatch; regular dir current flags non-symlink
             big_manifest.write_text(
@@ -1477,22 +1555,26 @@ class StudioAcceptanceTests(unittest.TestCase):
         self.assertIsNone(diff_stall)
         self.assertLess(elapsed_stall, 2.0)
 
-        # Leader exits immediately on SIGTERM while SIG_IGN grandchild remains in process group -> _kill_proc_group escalates to SIGKILL
+        # Leader registers SIGTERM exit AFTER spawning child whose PID is published AFTER SIG_IGN is installed
         diff_child_pid_file = self.tmp / "diff_child.pid"
+        child_code = (
+            "import os, signal, sys, time; "
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            "tmp_f = sys.argv[1] + '.tmp'; "
+            "open(tmp_f, 'w').write(str(os.getpid())); "
+            "os.replace(tmp_f, sys.argv[1]); "
+            "time.sleep(30)"
+        )
         leader_code = (
             "import os, signal, subprocess, sys, time; "
-            "child = subprocess.Popen([sys.executable, '-c', "
-            "\"import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)\"]); "
-            "tmp_f = sys.argv[1] + '.tmp'; "
-            "open(tmp_f, 'w').write(str(child.pid)); "
-            "os.replace(tmp_f, sys.argv[1]); "
             "signal.signal(signal.SIGTERM, lambda *_a: os._exit(0)); "
+            "subprocess.Popen([sys.executable, '-c', sys.argv[1], sys.argv[2]]); "
             "time.sleep(30)"
         )
 
         def stall_pgid_popen(*_a, **_kw):
             proc = real_popen(
-                [sys.executable, "-c", leader_code, str(diff_child_pid_file)],
+                [sys.executable, "-c", leader_code, child_code, str(diff_child_pid_file)],
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True,
             )
             deadline = time.monotonic() + 2.0
@@ -1510,6 +1592,39 @@ class StudioAcceptanceTests(unittest.TestCase):
         child_pid = int(diff_child_pid_file.read_text(encoding="utf-8").strip())
         with self.assertRaises(ProcessLookupError):
             os.kill(child_pid, 0)
+
+        # R4 Major 4b: oversized modified Git-tracked governance file skips git status & git diff subprocesses
+        gov_repo = self.tmp / "gov_big_repo"
+        gov_repo.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=gov_repo, check=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=gov_repo, check=True)
+        subprocess.run(["git", "config", "user.name", "Test User"], cwd=gov_repo, check=True)
+        tracked_gem = gov_repo / "GEMINI.md"
+        tracked_gem.write_text("# clean\n", encoding="utf-8")
+        subprocess.run(["git", "add", "GEMINI.md"], cwd=gov_repo, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=gov_repo, check=True)
+        tracked_gem.write_bytes(b"Z" * (600 * 1024))
+        gov_home = self.tmp / "gov_big_home"
+        (gov_home / ".gemini" / "config").mkdir(parents=True)
+        (gov_home / ".gemini" / "config" / "GEMINI.md").symlink_to(tracked_gem)
+
+        git_subcmds: list[list[str]] = []
+        real_sub_run = subprocess.run
+
+        def _spy_git_run(cmd, *args, **kwargs):
+            git_subcmds.append(list(cmd))
+            return real_sub_run(cmd, *args, **kwargs)
+
+        with mock.patch("agc_studio.diagnostics.subprocess.run", side_effect=_spy_git_run), \
+             mock.patch("agc_studio.diagnostics._read_git_diff", side_effect=AssertionError("Unexpected _read_git_diff for oversized git doc")):
+            big_gov_doc = studio_diag.read_whitelisted_gov_file(
+                "gemini_md", self.lib, {"library": self.lib, "ext": self.ext}, home_dir=gov_home
+            )
+        self.assertTrue(big_gov_doc["truncated"])
+        self.assertIsNone(big_gov_doc["git_diff"])
+        self.assertEqual(big_gov_doc.get("git_diff_omitted_reason"), "DOCUMENT_EXCEEDS_PREVIEW_BUDGET")
+        self.assertEqual((big_gov_doc.get("git") or {}).get("status_omitted_reason"), "DOCUMENT_EXCEEDS_PREVIEW_BUDGET")
+        self.assertFalse(any("status" in cmd or "diff" in cmd for cmd in git_subcmds), git_subcmds)
 
         # Overview package_version and release_consistency check on clean fixture
         st_ov, ov = self._api("GET", "/api/overview")
@@ -1905,8 +2020,16 @@ vm.runInContext(fs.readFileSync(process.env.APP_JS_PATH, "utf8"), ctx);
             release_commit.wait(timeout=5.0)
             return real_swap(*args, **kwargs)
 
+        import contextlib
+        import io
+        stderr_g = io.StringIO()
         run_results: list[bool] = []
-        run_t = threading.Thread(target=lambda: run_results.append(run_studio(srv_g, drain_timeout=0.05, commit_grace=0.05)), daemon=True)
+
+        def _run_guarded() -> None:
+            with contextlib.redirect_stderr(stderr_g):
+                run_results.append(run_studio(srv_g, drain_timeout=0.05, commit_grace=0.05))
+
+        run_t = threading.Thread(target=_run_guarded, daemon=True)
         run_t.start()
         try:
             with mock.patch("agc_core.skills_manager._swap_staged_dir", side_effect=delayed_swap):
@@ -1932,9 +2055,10 @@ vm.runInContext(fs.readFileSync(process.env.APP_JS_PATH, "utf8"), ctx);
                 self.assertTrue(entered_commit.wait(timeout=5.0), "Mutation did not reach commit_guard")
                 srv_g.request_shutdown()
                 self.assertTrue(timeout_hit.wait(timeout=5.0), "drain_mutations did not hit timeout")
-                # Wait well past drain_timeout (0.05s) + commit_grace (0.05s); run_t MUST stay alive waiting for _in_commit == 0
+                # Wait well past drain_timeout (0.05s) + commit_grace (0.05s); run_t MUST stay alive AND emit SHUTDOWN_COMMIT_WAIT_TIMEOUT while blocked
                 time.sleep(0.18)
                 self.assertTrue(run_t.is_alive(), "run_studio exited while commit_guard remained active past grace")
+                self.assertIn("SHUTDOWN_COMMIT_WAIT_TIMEOUT", stderr_g.getvalue())
                 release_commit.set()
                 post_t.join(timeout=5.0)
                 run_t.join(timeout=5.0)
@@ -1942,6 +2066,7 @@ vm.runInContext(fs.readFileSync(process.env.APP_JS_PATH, "utf8"), ctx);
             release_commit.set()
             srv_g.server_close()
 
+        self.assertIn("SHUTDOWN_DRAIN_TIMEOUT", stderr_g.getvalue())
         self.assertEqual(run_results, [False])
         self.assertTrue((self.lib / "skills" / "guard-skill" / "SKILL.md").is_file())
         lock_data = agc_resolver.load_lockfile(self.lib)
@@ -2015,6 +2140,90 @@ vm.runInContext(fs.readFileSync(process.env.APP_JS_PATH, "utf8"), ctx);
         self.assertEqual((self.lib / "skills" / "restore-guard" / "references" / "guide.md").read_text(encoding="utf-8"), "v1\n")
         vc3, vp3 = agc_skills.verify_skills(self.lib, {"library": self.lib, "ext": self.ext}, None)
         self.assertEqual(vc3, 0, vp3)
+
+        # (d) Real subprocess shutdown during local copy held past commit_grace exits cleanly, leaves library VERIFIED,
+        #     and subsequent write cleanly sweeps any abandoned write staging.
+        local_slow = self.tmp / "subproc_local_slow"
+        lsk = local_slow / "local-slow"
+        (lsk / "references").mkdir(parents=True)
+        (lsk / "LICENSE").write_text("MIT License\n", encoding="utf-8")
+        (lsk / "SKILL.md").write_text("---\nname: local-slow\ndescription: Local slow.\nversion: 1.0.0\n---\n# LocalSlow\n", encoding="utf-8")
+        for idx in range(5):
+            (lsk / "references" / f"f{idx}.md").write_text(f"data-{idx}\n", encoding="utf-8")
+
+        ready_l = self.tmp / "subproc_l_port.txt"
+        copy_started = self.tmp / "subproc_l_copy.flag"
+        sub_l_script = (
+            "import json, pathlib, shutil, signal, time\n"
+            "from unittest import mock\n"
+            "from agc_studio.server import StudioConfig, create_studio_server, run_studio\n"
+            f"cfg = StudioConfig(library_dir=pathlib.Path({str(self.lib)!r}), source_specs=[{f'ext={self.ext}'!r}], home_dir=pathlib.Path({str(self.home)!r}))\n"
+            "srv = create_studio_server(cfg)\n"
+            f"pathlib.Path({str(ready_l)!r}).write_text(json.dumps({{'port': srv.bound_port, 'token': srv.session_token, 'csrf': srv.csrf_token}}))\n"
+            "def _h(_s, _f): srv.request_shutdown()\n"
+            "signal.signal(signal.SIGTERM, _h)\n"
+            "real_copy2 = shutil.copy2\n"
+            "def slow_copy2(s, d, *, follow_symlinks=True):\n"
+            f"    pathlib.Path({str(copy_started)!r}).write_text('copying')\n"
+            "    time.sleep(0.15)\n"
+            "    return real_copy2(s, d, follow_symlinks=follow_symlinks)\n"
+            "with mock.patch('agc_core.skills_manager.shutil.copy2', side_effect=slow_copy2):\n"
+            "    drained = run_studio(srv, drain_timeout=0.05, commit_grace=0.05)\n"
+            "raise SystemExit(0 if drained else 1)\n"
+        )
+        proc_l = subprocess.Popen(
+            [sys.executable, "-P", "-c", sub_l_script],
+            cwd=str(REPO_ROOT),
+            env=dict(os.environ, PYTHONPATH=str(REPO_ROOT)),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            dl = time.monotonic() + 8.0
+            while time.monotonic() < dl and not ready_l.is_file():
+                time.sleep(0.02)
+            self.assertTrue(ready_l.is_file())
+            info_l = json.loads(ready_l.read_text(encoding="utf-8"))
+
+            def _trig_l() -> None:
+                try:
+                    c = http.client.HTTPConnection("127.0.0.1", info_l["port"], timeout=10.0)
+                    c.request(
+                        "POST",
+                        "/api/skills/install",
+                        body=json.dumps({"source": str(local_slow), "skill": "local-slow"}).encode("utf-8"),
+                        headers={
+                            "Content-Type": "application/json",
+                            "X-AGC-Token": info_l["token"],
+                            "X-AGC-CSRF": info_l["csrf"],
+                        },
+                    )
+                    c.getresponse().read()
+                    c.close()
+                except Exception:
+                    pass
+
+            lt = threading.Thread(target=_trig_l, daemon=True)
+            lt.start()
+            while time.monotonic() < dl and not copy_started.is_file():
+                time.sleep(0.02)
+            self.assertTrue(copy_started.is_file())
+            proc_l.send_signal(signal.SIGTERM)
+            _, err_l = proc_l.communicate(timeout=10.0)
+            lt.join(timeout=2.0)
+            self.assertEqual(proc_l.returncode, 1, err_l)
+            self.assertIn("SHUTDOWN_DRAIN_TIMEOUT", err_l)
+        finally:
+            if proc_l.poll() is None:
+                proc_l.kill()
+                proc_l.wait(timeout=5.0)
+        self.assertFalse((self.lib / "skills" / "local-slow").exists())
+        (self.lib / ".agc-staging" / "install-stale").mkdir(parents=True, exist_ok=True)
+        vc4, vp4 = agc_skills.verify_skills(self.lib, {"library": self.lib, "ext": self.ext}, None)
+        self.assertEqual(vc4, 0, vp4)
+        with agc_skills._library_write_lock(self.lib):
+            self.assertFalse((self.lib / ".agc-staging" / "install-stale").exists())
 
 
 if __name__ == "__main__":
