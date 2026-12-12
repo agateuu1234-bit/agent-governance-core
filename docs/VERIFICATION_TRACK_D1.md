@@ -3,8 +3,8 @@
 - **Branch:** `feat/wp-d1-governance-neutral-core` (from `main` @ `8bbd216`)
 - **Work Package:** `WP-D1-01` — Minimal Governance-Neutral Core (`W2 — Standard`)
 - **Design / Implementation Plan:** [docs/TRACK_D1_IMPLEMENTATION_PLAN.md](docs/TRACK_D1_IMPLEMENTATION_PLAN.md) (`D1-PLAN` `L2`: R1 `REVISE` `1C/4M/5m/3s` -> R2 **`PASS`** `0C/0M/2m/3s`)
-- **Pre-PR Review (`D1-PREPR` `L2`):** `PASS` (`2/6`: R1 `CHANGES_REQUIRED` `0C/1M/3m/3s` -> R2 **`PASS`** `0C/0M/2m/1s`, reviewed code commit `319c90e8ff83d10bbfa1de056e2576b84a6f903b` via `omp/19.1.1` `opencode-go/glm-5.3` `high`, read-only `--tools read,grep,glob`). Non-blocking R2 notes documented in `TRACK_D1_IMPLEMENTATION_PLAN.md`.
-- **Live Production Impact:** Zero modifications to `~/.local/share/agc/current` (`v0.3-649cb90`), `~/.gemini/`, `~/.omp/`, `~/.codex/`, or `Prj_Review`. Zero third-party dependencies added (`$0.00` incremental cash).
+- **Pre-PR Review (`D1-PREPR` `L2`):** `PASS` (`3/6`: R1 `CHANGES_REQUIRED` `0C/1M/3m/3s` -> R2 **`PASS`** `0C/0M/2m/1s` @ `319c90e8` -> R3 targeted closure **`PASS`** `0C/0M/0m/1s` @ `9e4d26cf` via `omp/19.1.1` `opencode-go/glm-5.3` `high`, read-only `--tools read,grep,glob`). R2/R3 non-blocking notes documented.
+- **Target Live Production Impact (on merge + controlled deploy):** Reuses immutable release snapshot (`v0.4-<short_sha>`), preserves `v0.3-649cb90` + rollback path, leaves live `v1` `catalog.json`/`skills-lock.json` and global `~/.gemini/`, `~/.omp/`, `~/.codex/`, `Prj_Review` untouched. Zero third-party dependencies added (`$0.00` incremental cash).
 
 ---
 
@@ -33,7 +33,7 @@
 
 ## 3. Acceptance Profiles & Verification Evidence
 
-All `34` unit/integration tests pass (`Ran 34 tests in 14.949s — OK`, `0` failures, `0` errors) outside Seatbelt loopback sandbox (`tests/test_governance_neutral.py` + all `27` baseline tests across `test_resolver.py`, `test_skills_manager.py`, `test_studio.py`, `test_wrapper.py`, `test_install_preview_rollback.py`):
+All `36` unit/integration tests pass (`Ran 36 tests in 15.147s — OK`, `0` failures, `0` errors) outside Seatbelt loopback sandbox (`tests/test_governance_neutral.py` incl. R3 closure regressions + all `27` baseline tests across `test_resolver.py`, `test_skills_manager.py`, `test_studio.py`, `test_wrapper.py`, `test_install_preview_rollback.py`):
 
 1. **Profile A — Full Personal Development (`test_profile_a_full_personal_dev_and_fail_closed`):**
    - `agc-catalog/v2` + `profile.json` modeling `work_class` (`development`/`non-development`/`mixed`), `development-workflow` + `default-workflow`, 4 required skills (`engineering-quality`, `resource-routing`, `review-routing`, `verification-before-completion`), and required `GEMINI.md` `policy_docs`.
@@ -60,4 +60,9 @@ All `34` unit/integration tests pass (`Ran 34 tests in 14.949s — OK`, `0` fail
   - `skills_manager.uninstall_skill` protects profile-required skills (`REQUIRED_BY_WORKFLOW`, emitting active `routes` separately from `workflows`); `DISALLOWED_GOVERNANCE_KINDS` blocks `"workflow"`, `"governance-profile"`, `"rule-doc"`.
   - Studio `/api/workflows` verified on `CATALOG_PROFILE_SCHEMA_MISMATCH` (`409`) and `MISSING_PROFILE` (`422`) in addition to `/api/overview` `BLOCKED` (`INVALID_PROFILE`).
   - `examples/integrations/agc-wrapper.py` handles `--profile PATH` / `--profile=PATH` cleanly without polluting explicit `--library` calls.
-- **Static checks:** `python3 -m compileall -q agc_core agc_studio examples/integrations/agc-wrapper.py` (exit `0`), `STUDIO_IMPORTS_IN_CORE: []`, `git diff --check main` (exit `0`), `PRIVACY_HITS: 0`.
+- **R3 Closure Regressions (`test_policy_docs_canonical_path_optional_missing_and_snapshot_rebind`, `test_unhashable_profile_mode_and_catalog_kind_fail_closed`):**
+  - Required existing `policy_docs` expose canonical trusted `path` in both `RESOLVED` and `LOADED` (`state.policy_docs` & top-level `policy_docs`); optional missing `policy_docs` (`required: false`) report `exists: false, path: null, sha256: null` without blocking.
+  - Tampered saved snapshot `policy_docs[].path` is safely ignored/rebound via `_resolve_safe_path` (`untrusted_paths_rebound >= 1`); tampered `rel_path` fails closed with `PATH_TRAVERSAL_BLOCKED`.
+  - Unhashable JSON values (`list`, `dict`, `int`) for `profile.mode` and catalog `kind` return structured `INVALID_PROFILE` (CLI exit `1`, Studio HTTP `422` / overview `BLOCKED`) and `MISSING_OR_INVALID_CATALOG` rather than `TypeError` / HTTP `500`.
+  - `skills/agc-integration/SKILL.md` v0.2.0 conditionalizes workflow/review specifics on active catalog/profile, preserves `legacy_v1` Section 6 recovery and Review Budgets, and instructs reading existing canonical `policy_docs` paths on `RESOLVED` and `LOADED`.
+- **Static checks:** `python3 -m compileall -q agc_core agc_studio examples/integrations/agc-wrapper.py tests` (exit `0`), `STUDIO_IMPORTS_IN_CORE: []`, `git diff --check main` (exit `0`), `PRIVACY_HITS: 0`.
