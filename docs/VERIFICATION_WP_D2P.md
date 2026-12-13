@@ -99,5 +99,5 @@ All pilot workspaces operated strictly under `/tmp/agc-d2p-pilot/` using `git ar
 - **Three Distinct Gates (Never Substituted or Reset):**
   1. `D2P-PLAN` (`L2`, author family `google`): `PASS` (`1 / 3 / 6`, `opencode-go/glm-5.3`, `0C/0M/6m/4s`).
   2. `PILOT-PREPR` (`L1`, inside isolated `workspace-adapted` for `9da0093`): `PASS` (`1 / 3 / 6`, `0` failed formal invocations, `1` preflight failure, `kimi-code/kimi-for-coding`, excluding `[google, openai]`).
-  3. `D2P-PREPR` (`L2`, full `feat/wp-d2p-personal-governance-pilot` diff `main..HEAD`): recorded in `PROJECT_STATUS.md` and candidate PR upon completion.
+  3. `D2P-PREPR` (`L2`, full `feat/wp-d2p-personal-governance-pilot` diff `main..4330c35fc5e2c206383bbe388ae06e5bc3f7a384`, author family `google` excluded): `PASS` (`1 / 3 / 6`, `opencode-go/glm-5.3`, `0C/0M/3m/1s`, raw stdout SHA-256 `562f47f7261050f954045f29825fbb48927b481ae556b52b4684e993e8ac8c50`; followed only by status-sync closure commit before PR #11 squash merge).
 - **Core Regression & Privacy:** `agc_core/` and `agc_studio/` have `0` diffs vs. `main`; `46/46` repo unit tests pass; public repo deliverables contain zero home paths, emails, tokens, or private policy prose.

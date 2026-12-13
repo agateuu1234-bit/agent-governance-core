@@ -171,7 +171,7 @@
 
 ## `D-023` — `WP-D2-P` Isolated Personal Governance Cross-Agent Pilot & Migration Proposal (Not Applied)
 - **Date:** 2026-12-13
-- **Status:** `CANDIDATE_PR_READY (D2P-PLAN L2 PASS 1/3/6; PILOT-PREPR L1 PASS 1/3/6; D2P-PREPR PENDING; NOT MERGED / PRODUCTION MIGRATION NOT APPLIED)` (`feat/wp-d2p-personal-governance-pilot`)
+- **Status:** `APPROVED_FOR_MERGE (PR #11; D2P-PLAN L2 PASS 1/3/6; PILOT-PREPR L1 PASS 1/3/6; D2P-PREPR L2 PASS 1/3/6 @ 4330c35fc5e2c206383bbe388ae06e5bc3f7a384; PRODUCTION MIGRATION NOT APPLIED; USER ACCEPTED 17/18 + BENIGN CODEX TUI CONFIG.TOML EXCEPTION)` (`feat/wp-d2p-personal-governance-pilot`)
 - **Evidence Tier:** `E1`/`E2`/`E3` (`docs/WP_D2P_PILOT_PLAN.md`, `docs/VERIFICATION_WP_D2P.md`, `docs/PERSONAL_GOVERNANCE_MIGRATION_PROPOSAL_D2P.md`, `46/46` unit tests `OK`, `17/18` protected production baseline hashes byte-identical + benign interactive Codex TUI project-trust/NUX delta on `$HOME/.codex/config.toml`)
 - **Decision:**
   1. **Recommend `Minimal Adaptation` (`COMMON_RULES.md` + Thin Overlays + Deterministic Assembler) Over `Preserve`:** Empirical Codex runs (`T1a`–`T2b`) showed `Preserve` leaves universal rules unloaded when simple Q&A short-circuits `agc` and leaks hardcoded global skill paths (`T1b`), whereas `Minimal Adaptation` keeps one editable SSOT (`COMMON_RULES.md`), deterministic entry generation (`GEMINI.md` `6,074` B `<= 24 KiB`, `AGENTS.base.md` `6,440` B, deployed `AGENTS.md` `7,856` B `<= 32 KiB`), and `0` forced software stages on non-development `resource-routing` (`$0` cash).
