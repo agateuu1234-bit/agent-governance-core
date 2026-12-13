@@ -1,10 +1,10 @@
 # Project Status — Agent Governance Core (AGC)
 
-- **Last Updated:** 2026-12-12
-- **Current Phase:** `WP-D2-01 Closure Ready for Merge & Controlled v0.5 Deployment` (`WP-TC-01` merged via PR #4 @ `649cb90`; `WP-V031-01` closed on archived backup branch `origin/fix/agc-v031-hardening` as `BLOCKED_AT_EXTENDED_CAP_8_OF_8`; `Track D0` [`WP-D0-01`] squash-merged via PR #8 @ `8bbd216`; `WP-D1-01` squash-merged via PR #9 @ `36fad2e` and deployed locally as `v0.4-36fad2e`; `WP-D2-01` closure commit `ead06762` achieved `D2-PREPR L2 PASS 3/6`, `46/46` unit tests `OK`, PR #10 authorized for squash-merge and controlled local `v0.5` deployment)
+- **Last Updated:** 2026-12-13
+- **Current Phase:** `WP-D2-P Approved for Merge (PR #11; D2P-PREPR L2 PASS 1/3/6 @ 4330c35fc5e2c206383bbe388ae06e5bc3f7a384; Production Runtime Kept at v0.5-f66e70d; Next: Bounded WP-D2-R)` (`WP-TC-01` merged via PR #4 @ `649cb90`; `WP-V031-01` closed on archived backup branch `origin/fix/agc-v031-hardening` as `BLOCKED_AT_EXTENDED_CAP_8_OF_8`; `Track D0` [`WP-D0-01`] squash-merged via PR #8 @ `8bbd216`; `WP-D1-01` squash-merged via PR #9 @ `36fad2e` and deployed locally as `v0.4-36fad2e`; `WP-D2-01` squash-merged via PR #10 @ `f66e70d` and deployed locally as `v0.5-f66e70d`)
 - **Repository:** `agateuu1234-bit/agent-governance-core` (Public, `Apache-2.0`)
-- **Active Branch:** `feat/wp-d2-config-adapter` (branched from `main` @ `36fad2ed586cea15d6ec27fee443b226a0d3f6c6`); preserved unmerged backup branch on `origin`: `fix/agc-v031-hardening` (`7f648e09b7e78dd98449674b8c5fe468fe54e2f8` docs tip / `3fc4ae055e593e68fd39f5d0ee1d498a270f82b5` reviewed code HEAD)
-- **PR / Review State:** `WP-D2-01` PR #10 authorized for expected-HEAD squash merge & controlled `v0.5` deploy (`D2-PLAN` `L2 PASS 3/6` + `D2-PREPR` `L2 PASS 3/6` @ `ead06762`) | **`WP-03` (Preserved):** `8/8` (`BLOCKED_AT_EXTENDED_CAP_8_OF_8`, `CHANGES_REQUIRED`, zero Round 9) | **`EXP-MIN-01`:** `PASS` (`1/6`) | **`EXP-MIN-02`:** `PASS` (`1/6`) | **`V01-PLAN`:** `PASS` (`1/6`) | **`V01-PREPR`:** `PASS` (`1/6`, PR #1) | **`TB-PLAN`:** `PASS` (`2/6`) | **`TB-PREPR`:** `PASS` (`4/6`, PR #2) | **`Phase I Semantics` (`PR #3`):** `L2 PASS` (`1/6`) | **`Minimal Entry Wrapper` (`PR #5`):** `L2 PASS` (`2/6`) | **`Docs Fix` (`PR #6`):** `L2 PASS` (`1/6`) | **`TC-PLAN` (`L2`, `WP-TC-01`):** `PASS` (`2/6`) | **`TC-PREPR`:** `PASS` (`4/6`, PR #4 merged @ `649cb90`) | **`V031-PLAN` (`L2`):** `PASS` (`2/6`) | **`V031-PREPR` (`L3 Flagship`, `WP-V031-01`):** `8/8` (`BLOCKED_AT_EXTENDED_CAP_8_OF_8`, `CHANGES_REQUIRED`, closed without merge or deployment) | **`DOCS-V031-CLOSURE` (`PR #7`):** `L1 PASS` (`1/6`, docs only) | **`D0-REVIEW` (`L2`, `WP-D0-01`, PR #8):** `PASS` (`2/6`, R1 `1/6` + R2 `2/6`) | **`D1-PLAN` (`L2`, `WP-D1-01`):** `PASS` (`2/6`) | **`D1-PREPR` (`L2`, `WP-D1-01`, PR #9):** `PASS` (`3/6`, merged @ `36fad2e`, deployed `v0.4-36fad2e`) | **`D2-PLAN` (`L2`, `WP-D2-01`):** `PASS` (`3/6`) | **`D2-PREPR` (`L2`, `WP-D2-01`):** `PASS` (`3/6`, R1 `0C/1M/6m/3s` -> R2 `PASS` `0C/0M/0m/2s` @ `432e3389` -> R3 targeted closure `PASS` `0C/0M/0m/5s` @ `ead06762`)
+- **Active Branch:** `feat/wp-d2p-personal-governance-pilot` (branched from `main` @ `f66e70db575df04bb4425fde5919f2e07cb42e13`); preserved unmerged backup branch on `origin`: `fix/agc-v031-hardening` (`7f648e09b7e78dd98449674b8c5fe468fe54e2f8` docs tip / `3fc4ae055e593e68fd39f5d0ee1d498a270f82b5` reviewed code HEAD)
+- **PR / Review State:** **`WP-D2-P` (PR #11):** `APPROVED_FOR_MERGE` (`D2P-PLAN` `L2 PASS 1/3/6`, isolated `PILOT-PREPR` `L1 PASS 1/3/6`, `D2P-PREPR` `L2 PASS 1/3/6` @ `4330c35fc5e2c206383bbe388ae06e5bc3f7a384`, `opencode-go/glm-5.3`, `0C/0M/3m/1s`) | **`WP-D2-01` (PR #10):** `DONE` (`D2-PREPR L2 PASS 3/6` @ `ead06762`, merged @ `f66e70d`) | **`WP-03` (Preserved):** `8/8` (`BLOCKED_AT_EXTENDED_CAP_8_OF_8`, `CHANGES_REQUIRED`, zero Round 9) | **`EXP-MIN-01`:** `PASS` (`1/6`) | **`EXP-MIN-02`:** `PASS` (`1/6`) | **`V01-PLAN`:** `PASS` (`1/6`) | **`V01-PREPR`:** `PASS` (`1/6`, PR #1) | **`TB-PLAN`:** `PASS` (`2/6`) | **`TB-PREPR`:** `PASS` (`4/6`, PR #2) | **`Phase I Semantics` (`PR #3`):** `L2 PASS` (`1/6`) | **`Minimal Entry Wrapper` (`PR #5`):** `L2 PASS` (`2/6`) | **`Docs Fix` (`PR #6`):** `L2 PASS` (`1/6`) | **`TC-PLAN` (`L2`, `WP-TC-01`):** `PASS` (`2/6`) | **`TC-PREPR`:** `PASS` (`4/6`, PR #4 merged @ `649cb90`) | **`V031-PLAN` (`L2`):** `PASS` (`2/6`) | **`V031-PREPR` (`L3 Flagship`, `WP-V031-01`):** `8/8` (`BLOCKED_AT_EXTENDED_CAP_8_OF_8`, `CHANGES_REQUIRED`, closed without merge or deployment) | **`DOCS-V031-CLOSURE` (`PR #7`):** `L1 PASS` (`1/6`, docs only) | **`D0-REVIEW` (`L2`, `WP-D0-01`, PR #8):** `PASS` (`2/6`, R1 `1/6` + R2 `2/6`) | **`D1-PLAN` (`L2`, `WP-D1-01`):** `PASS` (`2/6`) | **`D1-PREPR` (`L2`, `WP-D1-01`, PR #9):** `PASS` (`3/6`, merged @ `36fad2e`, deployed `v0.4-36fad2e`) | **`D2-PLAN` (`L2`, `WP-D2-01`):** `PASS` (`3/6`) | **`D2-PREPR` (`L2`, `WP-D2-01`):** `PASS` (`3/6`, R1 `0C/1M/6m/3s` -> R2 `PASS` `0C/0M/0m/2s` @ `432e3389` -> R3 targeted closure `PASS` `0C/0M/0m/5s` @ `ead06762`)
 
 ---
 
@@ -26,7 +26,8 @@
 | **WP-V031-01** | **AGC v0.3.1 Hardening Closure** | `BLOCKED_AT_EXTENDED_CAP_8_OF_8 (CLOSED — NOT MERGED)` | `fix/agc-v031-hardening` (reviewed code HEAD `3fc4ae0`); `V031-PLAN` `PASS` (`2/6`); `V031-PREPR` reached `8/8` (`CHANGES_REQUIRED`: `1C/6M/4m`); `41/41` unit tests pass on `3fc4ae0` (not an independent PASS). Closed cleanly without merge/deployment; evidence & reuse inventory archived in `docs/WP_V031_01_CLOSURE_HANDOFF.md` and `.agc/archive/wp-v031-01/`. |
 | **WP-D0-01** | **Track D0 — Product, Architecture & Reuse Design** | `DONE (MERGED PR #8 @ 8bbd216)` | Pure-docs PR #8 squash-merged (`D0-REVIEW` `L2 PASS 2/6`); delivers `docs/TRACK_D0_ARCHITECTURE_AND_REUSE.md` + confirmed 5 user decisions & architecture clarification (`D-019`). |
 | **WP-D1-01** | **Track D1 — Minimal Governance-Neutral Core** | `MERGED_AND_DEPLOYED (PR #9 @ 36fad2e; v0.4-36fad2e)` | `W2 — Standard`; `D1-PLAN` `L2 PASS` (`2/6`); `D1-PREPR` `L2 PASS` (`3/6`); squash-merged via PR #9 (`36fad2e`) and deployed locally as `v0.4-36fad2e` while keeping `v0.3-649cb90` rollback snapshot, live `v1` catalog/lockfile, and all global agent entries untouched. |
-| **WP-D2-01** | **Track D2 — Minimal Universal Config Adapter** | `APPROVED_FOR_MERGE_AND_V05_DEPLOY (D2-PREPR L2 PASS 3/6)` (`feat/wp-d2-config-adapter`, reviewed code HEAD `ead06762`, PR #10) | `W2 — Standard`; `D2-PLAN` `L2 PASS` (`3/6`); `D2-PREPR` `L2 PASS` (`3/6`, R3 targeted closure `0C/0M/0m/5s` @ `ead06762`); implements `1.1` profile-neutral shell-safe rendering, `1.2` static `wiring_verified` vs. attested `currently_verified` + full CLI/binary/release bindings, `1.3` portability baseline/Kimi/author corrections, `46/46` unit tests `OK`, and Section A–E requirements persistence (`docs/TRACK_D0_ARCHITECTURE_AND_REUSE.md` §10). Live `v0.4-36fad2e`, live `v1` library, `Prj_Review`, and global entries remain untouched prior to squash-merge & controlled `v0.5` deployment. |
+| **WP-D2-01** | **Track D2 — Minimal Universal Config Adapter** | `MERGED_AND_DEPLOYED (PR #10 @ f66e70d; v0.5-f66e70d)` | `W2 — Standard`; `D2-PLAN` `L2 PASS` (`3/6`); `D2-PREPR` `L2 PASS` (`3/6`, R3 targeted closure `0C/0M/0m/5s` @ `ead06762`); squash-merged via PR #10 (`f66e70d`) and deployed locally as `v0.5-f66e70d` with `46/46` unit tests `OK` and Section A–E requirements preserved. |
+| **WP-D2-P** | **Isolated Personal Governance Cross-Agent Pilot** | `APPROVED_FOR_MERGE (PR #11; D2P-PLAN L2 PASS 1/3/6; PILOT-PREPR L1 PASS 1/3/6; D2P-PREPR L2 PASS 1/3/6 @ 4330c35fc5e2c206383bbe388ae06e5bc3f7a384)` (`feat/wp-d2p-personal-governance-pilot`) | `W2 — Standard`; zero `agc_core/` or `agc_studio/` changes; `17/18` protected production baseline hashes byte-identical (`$HOME/.codex/config.toml` had benign TUI project-trust & NUX counter writes only, `0` policy/model/sandbox/auth changes; user-accepted Pilot closure exception); validated `Preserve` vs. `Minimal Adaptation`, real `agy -> codex -> agy` handoff (`rate-limiter` @ `9da0093`, `12/12` tests), Codex-initiated `PILOT-PREPR` `L1 PASS` (`kimi-code/kimi-for-coding`, P1 one-time approval, `1/3/6` budget preserved), `adapter verify --verification-level live_execution` + `adapter restore`, and `docs/VERIFICATION_WP_D2P.md` + `docs/PERSONAL_GOVERNANCE_MIGRATION_PROPOSAL_D2P.md`. |
 
 ---
 
@@ -53,35 +54,40 @@
   - `Discover` wraps `agc_core.skills_manager.search_skills` on explicit GitHub/Git/local sources (not a global internet index); visual workflow/policy editing is deferred post-MVP.
   - Untested harnesses (`Claude Code`, `OpenCode`, `Kimi Code`) are not claimed as supported; `Codex` is documented strictly as a Phase-2-bounded reference integration.
   - Current-environment agent verification status in `v0.3-649cb90` still reflects Track C MVP diagnostics; `T5` verified `agc load --state` recovery while leaving a post-recovery `workflow-routing/SKILL.md` read gap.
-- **Current Stage & Authoritative Four-Way State Boundary (`WP-D2-01` Closing):**
-  - **Implemented & Authorized for `v0.5` Deployment (Post R3 PASS + PR #10 Merge):** Core `v0.1`–`v0.4` (`catalog/v1` + `v2` + `profile/v1`, Skills Manager, AGC Studio MVP) plus `D2` Config Adapter (`detect/locate/render/preview/deploy/verify/restore`), `resolve`/`load --harness` re-verification, cumulative-author `filter_independent_reviewers` helper, profile-neutral command rendering, and honest multi-state diagnostics separating `wiring_verified` (static) from `currently_verified` (attested `live_execution` + `evidence_ref`).
-  - **Implemented / Verified in Isolation Only (Not Production-Proven):** Isolated project-level `Antigravity -> Codex -> Antigravity` handoff (`docs/VERIFICATION_TRACK_D2.md`); symlinked `GEMINI.md` mutating deploy remains intentionally blocked (`SYMLINK_TARGET`); live multi-model independent `review-routing` with Codex as primary author has not been run end-to-end yet; Windows locking & 256k auto-compaction remain unverified.
-  - **Personal Governance Migration (Pending User Authorization):** `docs/PERSONAL_GOVERNANCE_PORTABILITY_D2.md` external diffs (shared `COMMON_RULES` + thin harness overlay + Codex global pointer + `review-models.yaml` cumulative-author note) remain **Pending User Authorization — NOT Applied**; external `Prj_Review`, `~/.gemini/config/GEMINI.md`, `~/.omp/agent/AGENTS.md`, and empty `~/.codex/AGENTS.md` remain untouched.
-  - **Confirmed Product Requirements (Not Authorized for Implementation):** `docs/TRACK_D0_ARCHITECTURE_AND_REUSE.md` §10 (`A. Governance Onboarding` 3 modes, `B. Visual Profile Designer`, `C. Visual Workflow Designer`, `D. Isolated Optional Intelligence`, `E. Unified Product Boundary`), `D3`, `E2-MVP`, `E1 / AI-min`, and `E3` are persisted requirements only (`0` implementation authorized).
-  - **Accurate Next-Session Starting Point:** After PR #10 merge & `v0.5` deploy, the next proposed step is an isolated **personal governance cross-agent pilot (`D2-P`, unstarted, awaiting authorization)** to validate shared rules + real independent Review execution before any production migration.
+- **Current Stage & Authoritative Four-Way State Boundary (`WP-D2-P` Candidate PR Ready):**
+  - **Implemented & Deployed in Production (`v0.5-f66e70d`):** Core `v0.1`–`v0.5` (`catalog/v1` + `v2` + `profile/v1`, Skills Manager, AGC Studio MVP, Config Adapter `detect/locate/render/preview/deploy/verify/restore`, `resolve`/`load --harness` re-verification, cumulative-author `filter_independent_reviewers`, `wiring_verified` vs. `currently_verified` diagnostics; `46/46` unit tests `OK`).
+  - **Verified in Strict Isolation (`WP-D2-P`):** Isolated `Preserve` vs. `Minimal Adaptation` (`COMMON_RULES.md` + thin overlays + deterministic assembler), non-dev `resource-routing` (`$0` cash), `Antigravity -> Codex -> Antigravity` cross-harness handoff (`rate-limiter`, `12/12` tests), Codex-initiated `PILOT-PREPR L1 PASS` (`kimi-code/kimi-for-coding`, P1 one-time approval, `1/3/6` budget preserved across return handoff), and `adapter verify live_execution` + `adapter restore` (`docs/VERIFICATION_WP_D2P.md`). Recorded limits: `Preserve` global path leak (`T1b`), `agy` live global `GEMINI.md` overlap (`T3a`), Codex Seatbelt vs. OMP SQLite WAL conflict (`T3b`, mitigated via P1 one-time human approval rather than OS-level file-read-only sandbox), Windows locking & 256k auto-compaction unverified.
+  - **Personal Governance Migration (Pending User Authorization — NOT Applied):** `docs/PERSONAL_GOVERNANCE_MIGRATION_PROPOSAL_D2P.md` (and `docs/PERSONAL_GOVERNANCE_PORTABILITY_D2.md`) itemized diffs for external `<PERSONAL_GOV_REPO>`, `$HOME/.codex/AGENTS.md` (`0` bytes), and future `v2` library migration remain **Pending User Authorization — NOT Applied** (`17/18` protected production hashes byte-identical; `$HOME/.codex/config.toml` had benign interactive TUI project-trust & NUX counter metadata writes only, `0` policy/model/sandbox/auth edits).
+  - **Confirmed Product Requirements (Not Authorized for Implementation):** `docs/TRACK_D0_ARCHITECTURE_AND_REUSE.md` §10 (`A. Governance Onboarding`, `B. Visual Profile Designer`, `C. Visual Workflow Designer`, `D. Isolated Optional Intelligence`, `E. Unified Product Boundary`), `D3`, `E2-MVP`, `E1 / AI-min`, and `E3` are persisted requirements only (`0` implementation authorized).
+  - **Accurate Next-Session Starting Point:** PR #11 approved for expected-HEAD squash merge with verified `D2P-PREPR L2 PASS` (`1/3/6` @ `4330c35fc5e2c206383bbe388ae06e5bc3f7a384`); production runtime remains unchanged at `v0.5-f66e70d`; personal governance migration remains `Pending User Authorization — NOT Applied`; bounded `WP-D2-R` (Native Integration Reliability) authorized next before any production personal-governance PR/migration or starting `D3` / `E2-MVP`.
 
 ---
 
-## 4. Active Review Record (`WP-D2-01` / `D2-PLAN` & `D2-PREPR`)
+## 4. Active Review Record (`WP-D2-P`: `D2P-PLAN`, `PILOT-PREPR` [Isolated], & `D2P-PREPR`)
 
 ```text
-Review: WP-D2-01 Implementation Plan Review (D2-PLAN) — docs/TRACK_D2_IMPLEMENTATION_PLAN.md
+Review: WP-D2-P Pilot Plan Review (D2P-PLAN) — docs/WP_D2P_PILOT_PLAN.md
 Tier: L2 — Deep
-Outcome: PASS
-Rounds: 3 / 3 / 6
+Reviewer requested / observed: omp/19.1.1 opencode-go/glm-5.3 (high, read-only read/grep/glob)
+Outcome: PASS (0C / 0M / 6m / 4s)
+Rounds: 1 / 3 / 6
 Unresolved blockers: none
 
-Review: WP-D2-01 Pre-PR Code & Security Review (D2-PREPR) — Round 1, Round 2 (432e3389e8b45542a2ee781ec70a2f590895560f), & Round 3 Targeted Closure (ead06762eb75230522ed6143b460a9111eb365d2)
+Review: Isolated Pilot Task Pre-PR Review (PILOT-PREPR) — feat/rate-limiter @ 9da0093fdcb2eb2852ec0b7237daea1ab8a0d4ff (Initiated by Codex under P1 one-time approval)
+Tier: L1
+Reviewer requested / observed: omp/19.1.1 kimi-code/kimi-for-coding (low, read-only read/grep/glob; excluded cumulative authors [google, openai])
+Outcome: PASS
+Rounds: 1 / 3 / 6
+Failed invocations: 0 (1 prior runtime Seatbelt preflight failure inherited cleanly)
+Unresolved blockers: none
+
+Review: WP-D2-P Candidate PR Review (D2P-PREPR) — main..4330c35fc5e2c206383bbe388ae06e5bc3f7a384 (feat/wp-d2p-personal-governance-pilot, PR #11)
 Tier: L2 — Deep
-Reviewer requested: omp / opencode-go / glm-5.3 / high (read-only: --no-context-files --no-rules --no-skills --no-tools --tools read,grep,glob)
-Runtime observed: R1, R2, & R3 all opencode-go/glm-5.3 (omp --tools read,grep,glob --offline)
-Reason: Minimal Config Adapter (detect/locate/render/preview/deploy/verify/restore), harness compatibility re-verification on resolve/load, honest 8-state Agent Diagnostics (wiring_verified vs currently_verified), cumulative-author Reviewer family filter, profile-neutral shell-safe rendering, Section A–E requirements sync, and 46/46 regression tests
-Outcome: R1 CHANGES_REQUIRED (0C/1M/6m/3s) -> R2 PASS (0C/0M/0m/2s @ 432e3389) -> R3 PASS (0C/0M/0m/5s @ ead06762; advisory-only s1 7->8 state labels, s2 VERIFICATION_TRACK_D2 45->46 count, s3/s4 schema render-hint fallback, s5 deploy mkdir/restore orig_file OSError)
-Rounds: 3 / 3 / 6
-Failed invocations: 0
-Fallback / escalation: none
-Budget extensions: none
-Unresolved blockers: none (all R1 M1, m1–m6, s2 resolved cleanly; pre-existing Bounded Preview s3 left out of scope)
+Reviewer requested / observed: omp/19.1.1 opencode-go/glm-5.3 (high, read-only read/grep/glob; author family google excluded)
+Outcome: PASS (0C / 0M / 3m / 1s; raw stdout SHA-256: 562f47f7261050f954045f29825fbb48927b481ae556b52b4684e993e8ac8c50)
+Rounds: 1 / 3 / 6
+Unresolved blockers: none
+Post-review closure sync: status-only update syncing verified D2P-PREPR L2 PASS and user-accepted 17/18 + benign Codex TUI config.toml exception (zero design/code/scope changes; no redundant review per review-routing).
 ```
 
-*(Historical `WP-D1-01` records preserved: `D1-PLAN` `L2 PASS 2/6`, `D1-PREPR` `L2 PASS 3/6`, PR #9 merged @ `36fad2e`, deployed `v0.4-36fad2e`.)*
+*(Historical `WP-D2-01` records preserved: `D2-PLAN` `L2 PASS 3/6`, `D2-PREPR` `L2 PASS 3/6` @ `ead06762`, PR #10 merged @ `f66e70d`, deployed `v0.5-f66e70d`. Historical `WP-D1-01` records preserved: `D1-PLAN` `L2 PASS 2/6`, `D1-PREPR` `L2 PASS 3/6`, PR #9 merged @ `36fad2e`, deployed `v0.4-36fad2e`.)*
