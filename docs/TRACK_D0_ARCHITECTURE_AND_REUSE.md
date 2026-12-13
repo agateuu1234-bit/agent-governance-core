@@ -363,3 +363,68 @@ First-time onboarding supports three user-selectable paths without mandating per
 ### 10.5 Confirmed Product Boundary & Governance Invariants
 - **One** AGC package, **one** CLI (`agc`), **one** optional Studio GUI, **one** shared `agc-integration` Skill, **one** logical Central Library, **three** logical Adapters (`Config`, `Trace`, `AI`).
 - Preserve user MD, Skills, Workflows, and YAML in place; AGC manages governance without prescribing user rules. Runtime decisions/classifications/semantic branches belong to the Main Agent; security isolation belongs to native Harness/OS boundaries; AGC outputs are never authorization, Review PASS, or proof of live compliance without corroborating observed trace/tool evidence (`E/M/U/NA/AU`).
+
+---
+
+## 11. Confirmed Product Architecture Boundaries, Multi-Agent Model & Coexistence Requirements (`2026-12-13` Sync — Requirements Only, Unimplemented)
+
+> [!NOTE]
+> This section persists user-confirmed product positioning, non-core boundaries, multi-agent concurrency semantics, and future Orca / T3 Code coexistence requirements at `WP-D2-G` kickoff (`main @ 23d89fe`, live `v0.5.1-23d89fe`). Recording requirements here is **NOT** implementation authorization for D3, Onboarding, Profile Designer, Workflow Designer, Analytics, AI Intelligence, or compatibility verification execution.
+
+### 11.1 Core Governance Positioning (`A1`)
+
+**AGC = Agent Governance Core.** AGC focuses strictly on **Governance** — defining, managing, composing, adapting, observing, and optimizing Agent governance rules, governance architecture, Workflows, and Skills:
+
+- **Six Core Functional Areas:**
+  1. **Rules:** Global and project-level native governance instructions (`GEMINI.md`, `AGENTS.md`, `CLAUDE.md`, etc.).
+  2. **Workflows:** Stages, steps, conditions, branches, bounded/explicit loops, and gates.
+  3. **Skills:** Discovery, installation, updates, dependencies, compatibility checks, and single-copy reuse.
+  4. **Profiles:** Governance resource combinations, applicability conditions, and dynamic routing.
+  5. **Agents Integration:** Native governance entry wiring via the shared `Config Adapter`.
+  6. **Analytics:** Execution trace analysis, governance adherence (`E/M/U/NA/AU`), miss detection, and optimization suggestions.
+- **Retained Product Capabilities:** Basic Onboarding (§10.1), Visual Profile Designer (§10.2), Visual Workflow Designer (§10.3), and Optional AI Intelligence (§10.4).
+- **Resource Ownership:** Capabilities such as `Engineering Quality`, `Review Routing`, and `Resource Routing` remain ordinary **Skills** or **Workflows**, never dedicated standalone AGC Core modules; companion YAML/configs (e.g., reviewer model manifests) remain managed alongside their owning Skill or Workflow.
+- **Governance Neutrality:** AGC stays governance-neutral and never forces any personal governance framework as the default mandate for other users.
+
+### 11.2 Explicit Non-Core Scope (`A2`)
+
+AGC explicitly excludes lifecycle ownership over:
+- Plugin management or plugin marketplaces;
+- MCP Server management;
+- Agent orchestration, task scheduling, session lifecycle, or workspace management;
+- Standalone Agent/Subagent Definition management platforms;
+- Project system architecture, product/business requirements, or ordinary business documentation;
+- Databases, API contracts, or other domain business resources;
+- Agent accounts, authentication stores, model serving endpoints, or host/OS permission management systems.
+
+Rules, Workflows, and Skills managed by AGC may **reference** such resources, but referencing them never transfers lifecycle management to AGC. Future inclusion requires separate empirical evaluation; **do not** pre-build modules, abstractions, or speculative interfaces for non-core domains.
+
+### 11.3 Global-First Multi-Agent Concurrency & Optional Project Rules (`A3`)
+
+- **Global Shared Governance Default:** Compatible agents primarily share global governance via a single native global integration per agent type (`one-time global setup`).
+- **Arbitrary Primary Agent Selection:** Users may choose any compatible agent freely as the active primary coordinator for a given task without host-wide or project-wide lock-in:
+  - Different projects may use different primary agents;
+  - Different worktrees within the same project may use different primary agents concurrently;
+  - A single work package may relay across compatible agents while keeping original authorization, project state, cumulative `substantial_author_families`, and `Review Budget` intact;
+  - Multiple `Antigravity`, `Codex`, and `OMP` primary sessions may run concurrently on one host (for example, four parallel development lines in one repository: two `Antigravity`, one `Codex`, and one `OMP`).
+- **No Rigid Binding & Parallel Isolation:** Do not enforce a mandatory `Project × Agent × Workflow` binding or a machine-wide active primary-agent toggle. Concurrent write work packages must maintain isolated work scopes, worktrees, per-task snapshots (`.agc/tasks/<task_id>.json`), and `Review Budget` state; cross-agent handoff of a single work package follows strict **single-writer responsibility**.
+- **Optional Project-Level Rules:** Project-level `AGENTS.md` / `GEMINI.md` / `.agents/rules/` belong under AGC `Rules` management, are strictly **optional** (never a prerequisite to use AGC), respect native agent precedence/directory scoping, and default to `Preserve` across the confirmed three Onboarding modes (`Preserve`, `Minimal Adaptation`, `Governance Refactor`). AGC never forces project file relocation, manages project business details, or duplicates external project management systems.
+
+### 11.4 Orca / T3 Code Governance-Orchestration Coexistence (`A4` — Future Verification Track, Unstarted)
+
+`Orca` and `T3 Code` are designated as an upcoming specialized **compatibility verification track** (requirements only today; zero implementation started):
+
+- **Role Separation & Single Progression Owner:**
+  - `Governance Workflow` defines governance phases, rules, Skills, and required gates.
+  - `Execution Workflow` (e.g., native harness, `Orca`, or `T3 Code`) owns runtime task scheduling, worker dispatch, and execution transitions.
+  - Each work package must have **one explicit lifecycle progression owner** so two workflows never independently advance the same state machine.
+- **Supported Coexistence Modes:**
+  1. **AGC Workflow-Led:** AGC Workflow drives lifecycle stages/gates while native harness / `Orca` / `T3 Code` executes and dispatches workers.
+  2. **External Workflow-Led:** When the user explicitly selects an external Execution Workflow to lead lifecycle progression, AGC supplies applicable `Rules`, `Skills`, and governance constraints without restarting a duplicate lifecycle.
+  3. **Lightweight (`skills_only`) Mode:** User selects existing `skills_only` / lightweight rules mode on demand.
+- **Non-Overridable Governance Invariants:**
+  - External workflows must never silently bypass user-mandated governance gates; irreconcilable conflicts with mandatory rules must be reported and stop affected work (`BLOCKED`).
+  - Subagents/dispatched workers inherit parent authorization, role, active stage, applicable governance, existing gate outcomes, and scope boundaries instead of restarting the full workflow.
+  - External task completion statuses never equate to Independent Review `PASS`, and external retries never reset `Review Budget`.
+- **Verification Scope & Architecture Boundary:** Future real compatibility verification must cover all three modes above plus parallel worktrees, cross-agent handoff, native rule loading, and permission boundaries. AGC remains **soft governance + passive CLI** (`no` hard workflow engine, task scheduler, `Orca`/`T3 Code` management module, or generic workflow translator); only minimal necessary adaptation will be evaluated if future empirical runs expose concrete gaps.
+- **Governance Adherence Regression Input (`Case E2-NEG-01`):** Retain the sanitized `v0.5.1` production adherence-drift session (`docs/VERIFICATION_WP_D2G.md`) as a structured negative benchmark input for future `E2-MVP` Governance Analytics (`E/M/U/NA/AU`), clearly separating non-existent AGC CLI faults from native symlink/permission boundaries, model/soft-governance entry gaps (addressed minimally via `<PERSONAL_GOV_REPO>` entry-order and anti-improvisation wording with zero `agc_core`/`agc_studio` changes), and standalone runtime `Auto Compact` env-var inheritance diagnostics.
