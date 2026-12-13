@@ -77,8 +77,19 @@ Outcome: PASS (0C / 0M / 5m / 2s; 4,150 events, 0 stderr; raw stdout SHA-256: fa
 Rounds: 1 / 3 / 6
 Unresolved blockers: none
 
-Review: WP-D2-G Pre-PR Reviews (D2G-AGC-PREPR & D2G-GOV-PREPR)
-Status: PENDING (scheduled after Stage 2–4 verification)
+Review: WP-D2-G Public Docs Pre-PR Review (D2G-AGC-PREPR) — reviewed SHA cbedb27ca33d27b356eb59c277f76b20fd442e4e
+Tier: L2 — Deep
+Reviewer requested / observed: omp/19.1.1 opencode-go/glm-5.3 (high, read-only grep/read; author family google excluded)
+Outcome: PASS (0C / 0M / 2m / 1O; 2,956 events, 0 stderr; raw stdout SHA-256: d55045aefe93f1be82954f18f78ce67eb7cfd727cf8f78042ce8efb30d0ff59c)
+Rounds: 1 / 3 / 6
+Unresolved blockers: none (Minors 1 & 2 resolved via status-only sync on docs/VERIFICATION_WP_D2G.md and .agc/evidence/wp-d2-g/protected_assets_11_verification.json; zero substantive edits after review)
+
+Review: WP-D2-G Personal Governance Pre-PR Review (D2G-GOV-PREPR) — <PERSONAL_GOV_REPO> feat/generalize-personal-governance @ 459d203b6de5f3f6547219373261e662ae36125b
+Tier: L2 — Deep
+Reviewer requested / observed: omp/19.1.1 opencode-go/glm-5.3 (high, read-only read/glob/grep; author family google excluded)
+Outcome: PASS (0C / 0M / 3m / 2s; 4,346 events, 0 stderr; raw stdout SHA-256: 4b1fa31e01737c3647219373261e662d8cd40f5c8667d46eccebb7725e19fa68)
+Rounds: 1 / 3 / 6
+Unresolved blockers: none (3 non-blocking Minors & 2 Suggestions disclosed in candidate PR and final report for user pre-merge decision; 459d203b6de5f3f6547219373261e662ae36125b preserved untouched)
 ```
 
 *(Historical `WP-D2-R` records preserved: `D2R-PLAN` `L2 PASS 2/3/6`, `D2R-PREPR` `L2 PASS 2/3/6` @ `a790aaf903653f093f000e4cb05212cd4f71364c`, PR #12 squash-merged @ `23d89fe`, deployed `v0.5.1-23d89fe`. Historical `WP-D2-P` records preserved: `D2P-PLAN` `L2 PASS 1/3/6`, isolated `PILOT-PREPR` `L1 PASS 1/3/6`, `D2P-PREPR` `L2 PASS 1/3/6` @ `4330c35fc5e2c206383bbe388ae06e5bc3f7a384`, PR #11 squash-merged @ `6bfef44`. Historical `WP-D2-01` records preserved: `D2-PLAN` `L2 PASS 3/6`, `D2-PREPR` `L2 PASS 3/6` @ `ead06762`, PR #10 merged @ `f66e70d`, deployed `v0.5-f66e70d`. Historical `WP-D1-01` records preserved: `D1-PLAN` `L2 PASS 2/6`, `D1-PREPR` `L2 PASS 3/6`, PR #9 merged @ `36fad2e`, deployed `v0.4-36fad2e`.)*

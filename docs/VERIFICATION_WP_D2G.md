@@ -10,7 +10,7 @@
 
 ## 1. Protected Production Assets (11-Asset Invariance Scope)
 
-All `11` production assets snapshotted before `WP-D2-G` execution remain **byte-for-byte untouched** (`0` edits to host permissions, `config.toml`, auth DBs, `v1` catalog, live symlinks, or global `AGENTS.md` / `GEMINI.md`):
+All `11` production assets snapshotted before `WP-D2-G` execution remain **byte-for-byte untouched** (`0` edits to host permissions, `config.toml`, auth DBs, `v1` catalog, live symlinks, or global `AGENTS.md` / `GEMINI.md`), verified `11/11` pre/post SHA-256 match in `.agc/evidence/wp-d2-g/protected_assets_11_verification.json`:
 
 1. `$HOME/.gemini/antigravity-cli/settings.json` (`permissions.allow` untouched; 4 optional read-only rules explicitly not added)
 2. `$HOME/.codex/config.toml`
@@ -42,7 +42,7 @@ All `11` production assets snapshotted before `WP-D2-G` execution remain **byte-
 | Codex `Minimal Adaptation` Q&A, non-dev `resource-routing`, `agy -> codex -> agy` handoff & P1 `omp_review` | `live_verified` *(Reused `WP-D2-P`)* | **PASS (`T2a`–`T3d`)** | `PILOT-PREPR L1 PASS` (`kimi-code/kimi-for-coding`, P1 one-time approval, `1/3/6` budget continuity; `docs/VERIFICATION_WP_D2P.md`). |
 | Isolated OMP primary-agent live probes (`OMP-1` Q&A, `OMP-2` read-only dev task via `opencode-go/deepseek-v4.1-flash`) | `live_verified` *(Isolated repo `AGENTS.md`)* | **PASS (`2/2`)** | `OMP-1`: `0` tool calls (`38` events). `OMP-2`: read `app.py` and `agc-integration` `0.2.2`, ran `agc resolve --harness omp`, read `workflow-routing/SKILL.md` & `review-routing/SKILL.md`, classified `W1`, and honestly reported `--save` blocked by read-only constraint. *Caveat:* live `$HOME/.omp/agent/AGENTS.md` stayed untouched during probe, so OMP saw both live global and isolated repo `AGENTS.md`. |
 | Pure global-only `AGENTS.md` swap acceptance (`Codex` `$CODEX_HOME/AGENTS.md` & `OMP` `$HOME/.omp/agent/AGENTS.md` without repo `AGENTS.md`), plus Antigravity post-merge reload of updated `GEMINI.md` | `post_deploy_acceptance_required` | **PENDING POST-DEPLOY** | Intentionally deferred because this WP prohibits editing live global rule files prior to explicit user approval. |
-| OMP read-only Reviewer mechanical suppression (`--no-context-files --no-rules --no-skills --no-tools --tools read,grep,glob`) | `live_verified` | **IN PROGRESS -> VERIFIED** | Corroborated in `D2G-PLAN` (`L2 PASS 1/3/6`, `read/grep/glob` only, `0` AGC/bash/write calls; `d2g_plan_r1_redacted.json`); Pre-PR gates `D2G-AGC-PREPR` & `D2G-GOV-PREPR` appended at Step 5. |
+| OMP read-only Reviewer mechanical suppression (`--no-context-files --no-rules --no-skills --no-tools --tools read,grep,glob`) | `live_verified` | **PASS (`3/3`)** | Corroborated across all three `L2` gates (`1/3/6` each, strictly `read`/`grep`/`glob` only, `0` AGC/bash/write calls): `D2G-PLAN` (`d2g_plan_r1_redacted.json`), `D2G-AGC-PREPR` (`d2g_agc_prepr_r1_redacted.json`), and `D2G-GOV-PREPR` (`d2g_gov_prepr_r1_redacted.json`). |
 
 ---
 
