@@ -78,4 +78,5 @@ Redacted log summaries archived in `.agc/evidence/wp-d2-r/b3_acceptance_results.
 - **Pending Items Unchanged:** `WP-D2-P` external governance migration proposal (`docs/PERSONAL_GOVERNANCE_MIGRATION_PROPOSAL_D2P.md`) remains `Pending User Authorization — NOT Applied`; `D3`, `Workflow Designer`, `E2-MVP`, `E1 / AI-min`, and `E3` remain `UNSTARTED`.
 - **Review Record:**
   - `D2R-PLAN`: `L2 PASS` (`Rounds: 2 / 3 / 6`, `opencode-go/glm-5.3`, `0C/0M/3m/1s`, raw stdout SHA-256 `a5ccc1203dfbec873e3ca1282f7c5b7573c8145b7b17a22c36054928ba399565`).
-  - `D2R-PREPR`: `PENDING` (awaiting full-branch `L2` review prior to Candidate PR).
+  - `D2R-PREPR`: `L2 PASS` (`Rounds: 1 / 3 / 6` on `main..fcae7efd25f89db28d11a84f1d1505bdf4fc910e`, `opencode-go/glm-5.3`, `0C/0M/3m/3s`, `6,185` events, `0` stderr, raw stdout SHA-256 `a4e361fb6aad28a9ba2b5e4714bfb77f5c8b2efc81b5b92c7bfe5f9a7b46b6a4`).
+  - Post-review closure sync: status-only update syncing verified `D2R-PREPR L2 PASS` across `PROJECT_STATUS.md`, `ROADMAP.md`, `DECISION_LOG.md`, and `docs/VERIFICATION_WP_D2R.md` (`0` code/design edits).

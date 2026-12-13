@@ -180,7 +180,7 @@
 
 ## `D-024` — `WP-D2-R` Native Integration Reliability & Non-Masking Permission Architecture
 - **Date:** 2026-12-13
-- **Status:** `CANDIDATE_PR_BUILD (D2R-PLAN L2 PASS 2/3/6; D2R-PREPR PENDING; LIVE RUNTIME KEPT AT v0.5-f66e70d; HOST SETTINGS UNTOUCHED)` (`feat/wp-d2r-native-integration-reliability`)
+- **Status:** `CANDIDATE_PR_READY (D2R-PLAN L2 PASS 2/3/6; D2R-PREPR L2 PASS 1/3/6 @ fcae7efd25f89db28d11a84f1d1505bdf4fc910e; LIVE RUNTIME KEPT AT v0.5-f66e70d; HOST SETTINGS UNTOUCHED)` (`feat/wp-d2r-native-integration-reliability`)
 - **Evidence Tier:** `E1`/`E2`/`E3`/`E4` (`docs/WP_D2R_RELIABILITY_PLAN.md`, `docs/VERIFICATION_WP_D2R.md`, `48/48` unit tests `OK`, `5/5` B3 fresh-session `agy 1.5.30` checks verified)
 - **Decision:**
   1. **Confirmed `agy 1.5.30` Root Causes:** macOS Seatbelt blocks terminal read/stat access outside the active workspace to `<AGC_HOME>` and external `read_only_source_roots`; `agc-wrapper.py` (`.is_file()`/`.is_dir()`) and `agc_core/resolver.py` (`.is_dir()`/`.is_file()`/`.exists()`/`os.path.lexists()`/`child.is_symlink()`/`_parse_profile`/generic `OSError`) masked `PermissionError` (`EACCES`/`EPERM`) as missing or invalid asset codes; native `read_file` rejects symlinked `<HOME>/.gemini/config/skills/...` while reading canonical `<PERSONAL_GOV_REPO>/skills/...`; session `permissions.allow` `read_file(<abs_path>)` maps strictly read-only into Seatbelt; and `--mode auto` evaluates single safe read-only `BypassSandbox: true` escalation cleanly without human prompts.
