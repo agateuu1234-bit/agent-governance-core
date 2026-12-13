@@ -233,17 +233,24 @@ class AgcWrapperTests(unittest.TestCase):
         self.assertEqual(json.loads(ad_res.stdout)["status"], "PREVIEW")
 
     def test_permission_denied_distinguished_from_missing_install_assets(self) -> None:
-        manifest_path = (self.home / "INSTALL_MANIFEST.json").resolve()
-        lib_dir = (self.home / "library").resolve()
-        cur_core = (self.home / "current" / "agc_core").resolve()
+        manifest_path = os.path.abspath(str(self.home / "INSTALL_MANIFEST.json"))
+        lib_dir = os.path.abspath(str(self.home / "library"))
+        cur_core = os.path.abspath(str(self.home / "current" / "agc_core"))
+        cur_dir = os.path.abspath(str(self.home / "current"))
         orig_stat = os.stat
         orig_read_text = Path.read_text
+        orig_resolve = Path.resolve
 
-        for err_no, msg in ((errno.EPERM, "Operation not permitted"), (errno.EACCES, "Permission denied")):
+        cases = (
+            (PermissionError, errno.EPERM, "Operation not permitted", "PERMISSION_DENIED"),
+            (PermissionError, errno.EACCES, "Permission denied", "PERMISSION_DENIED"),
+            (OSError, errno.EIO, "Input/output error", "IO_ERROR"),
+        )
+        for exc_cls, err_no, msg, expected_reason in cases:
             for blocked_target in (manifest_path, lib_dir, cur_core):
-                def _fake_stat(path, *args, _target=blocked_target, _errno=err_no, _msg=msg, **kwargs):
-                    if Path(path).resolve() == _target:
-                        raise PermissionError(_errno, _msg, str(path))
+                def _fake_stat(path, *args, _target=blocked_target, _cls=exc_cls, _errno=err_no, _msg=msg, **kwargs):
+                    if os.path.abspath(os.fspath(path)) == _target:
+                        raise _cls(_errno, _msg, os.fspath(path))
                     return orig_stat(path, *args, **kwargs)
 
                 buf = io.StringIO()
@@ -252,15 +259,16 @@ class AgcWrapperTests(unittest.TestCase):
                 payload = json.loads(buf.getvalue())
                 self.assertEqual(code, 1)
                 self.assertEqual(payload["status"], "BLOCKED")
-                self.assertEqual(payload["reason"], "PERMISSION_DENIED")
+                self.assertEqual(payload["reason"], expected_reason)
                 self.assertFalse(payload["is_authorization_or_pass"])
-                self.assertIn(blocked_target.name, payload["path"])
-                self.assertTrue(payload.get("hint"))
+                self.assertIn(os.path.basename(blocked_target), payload["path"])
+                if expected_reason == "PERMISSION_DENIED":
+                    self.assertTrue(payload.get("hint"))
 
-            # PermissionError during INSTALL_MANIFEST.json read_text also yields PERMISSION_DENIED.
-            def _fake_read_text(path_obj: Path, *args, _target=manifest_path, _errno=err_no, _msg=msg, **kwargs):
-                if path_obj.resolve() == _target:
-                    raise PermissionError(_errno, _msg, str(path_obj))
+            # Permission/IO error during INSTALL_MANIFEST.json read_text also surfaces accurately.
+            def _fake_read_text(path_obj: Path, *args, _target=manifest_path, _cls=exc_cls, _errno=err_no, _msg=msg, **kwargs):
+                if os.path.abspath(os.fspath(path_obj)) == _target:
+                    raise _cls(_errno, _msg, str(path_obj))
                 return orig_read_text(path_obj, *args, **kwargs)
 
             buf_rt = io.StringIO()
@@ -268,9 +276,22 @@ class AgcWrapperTests(unittest.TestCase):
                 code_rt = agc_wrapper.main(["discover"], agc_home=self.home)
             payload_rt = json.loads(buf_rt.getvalue())
             self.assertEqual(code_rt, 1)
-            self.assertEqual(payload_rt["reason"], "PERMISSION_DENIED")
+            self.assertEqual(payload_rt["reason"], expected_reason)
             self.assertIn("INSTALL_MANIFEST.json", payload_rt["path"])
-            self.assertTrue(payload_rt.get("hint"))
+
+        # Non-permission OSError during current_dir.resolve() maps to IO_ERROR with path (not MISSING_AGC_CURRENT_RELEASE).
+        def _fake_resolve(path_obj: Path, *args, **kwargs):
+            if os.path.abspath(os.fspath(path_obj)) == cur_dir:
+                raise OSError(errno.EIO, "Input/output error", str(path_obj))
+            return orig_resolve(path_obj, *args, **kwargs)
+
+        buf_res = io.StringIO()
+        with mock.patch.object(Path, "resolve", autospec=True, side_effect=_fake_resolve), redirect_stdout(buf_res):
+            code_res = agc_wrapper.main(["discover"], agc_home=self.home)
+        payload_res = json.loads(buf_res.getvalue())
+        self.assertEqual(code_res, 1)
+        self.assertEqual(payload_res["reason"], "IO_ERROR")
+        self.assertEqual(os.path.basename(payload_res["path"]), "current")
 
 
 if __name__ == "__main__":

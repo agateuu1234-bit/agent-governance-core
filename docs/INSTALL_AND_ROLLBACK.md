@@ -51,7 +51,7 @@ When `read_file(<abs_path>)` entries are configured in `~/.gemini/antigravity-cl
 }
 ```
 
-- **Exact scope:** Use absolute paths (never `read_file(*)`, never `write_file(...)`, and never disable `--sandbox`). Include `<AGC_HOME>` (typically `~/.local/share/agc`) and each directory declared in `INSTALL_MANIFEST.json` (`read_only_source_roots`).
+- **Verified sufficient read-only scope (not proven irreducible minimum):** Use exact absolute paths (never `read_file(*)`, never `write_file(...)`, and never disable `--sandbox`). Including `<AGC_HOME>` (typically `~/.local/share/agc`) and each directory declared in `INSTALL_MANIFEST.json` (`read_only_source_roots`) is verified sufficient to pass Seatbelt sandbox checks cleanly; individual environments may already permit some subdirectories (such as `~/.gemini/config/plugins/superpowers/skills`) without extra allowlist entries.
 - **Canonical reads:** Always read the canonical `path` values returned by `agc resolve` / `agc load`; Antigravity's native `read_file` protection boundary still rejects symlinks inside `~/.gemini/config/skills/` whose targets resolve outside `~/.gemini/config/`.
 - **Fallback without allowlists:** Leaving `settings.json` unchanged remains supported—agents fall back to a single-command read-only `BypassSandbox` escalation per session (or stop fail-closed if denied).
 - **Rollback:** Remove the added `read_file(...)` entries from `permissions.allow` in `~/.gemini/antigravity-cli/settings.json` to restore default Seatbelt isolation immediately.

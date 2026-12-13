@@ -68,7 +68,7 @@ Redacted log summaries archived in `.agc/evidence/wp-d2-r/b3_acceptance_results.
 | 3 | `read_file(<HOME>/.gemini/config/plugins/superpowers/skills)` | Read-only | Antigravity Permissions docs + `Probe 4C` / `B3-1` | Allows sandboxed `agc` CLI to verify `superpowers` source-root skills consistently | Remove line from user `~/.gemini/antigravity-cli/settings.json` |
 | 4 | `read_file(<HOME>/.agents/skills)` | Read-only | Antigravity Permissions docs + `Probe 4C` / `B3-1` | Eliminates `UNKNOWN_SOURCE_ROOT` / `PERMISSION_DENIED` on `agents_skills` source root | Remove line from user `~/.gemini/antigravity-cli/settings.json` |
 
-- **Scope Notes & Residual Risks:** Do **not** grant broad `<HOME>` allow rules or any `edit_file` / `write_file` permissions; if the user intentionally declines adding these 4 optional read-only entries to `settings.json`, `B3-2` demonstrates `agy --mode auto --sandbox` still recovers via single-command read-only escalation on `PERMISSION_DENIED`, while fail-closed behavior (`B3-3`) remains intact.
+- **Scope Notes & Residual Risks:** These 4 read-only `read_file(...)` entries represent a **verified sufficient read-only access scope** rather than a proven irreducible minimal set (for instance, `B1-1` observed `<HOME>/.gemini/config/plugins/superpowers/skills` was already readable inside Seatbelt in this environment). Do **not** grant broad `<HOME>` allow rules or any `edit_file` / `write_file` permissions; if the user intentionally declines adding these optional read-only entries to `settings.json`, `B3-2` demonstrates `agy --mode auto --sandbox` still recovers read-only `resolve` via single-command escalation on `PERMISSION_DENIED`, while fail-closed behavior (`B3-3`) remains intact.
 
 ---
 

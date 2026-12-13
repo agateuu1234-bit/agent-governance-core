@@ -41,6 +41,7 @@ ADVISORY_NOTE = (
     "Advisory resolution snapshot only; NOT independent authorization, "
     "runtime enforcement, or Review PASS."
 )
+_MISSING_PATH_ERRNOS = frozenset({errno.ENOENT, errno.ENOTDIR})
 PERMISSION_DENIED_HINT = (
     "Access blocked by OS/sandbox permissions (not a missing governance asset). "
     "Grant read-only read_file(<abs_path>) permissions for the blocked path, or retry "
@@ -83,7 +84,9 @@ def _stat_result(path: Path, *, follow_symlinks: bool = True, **extra: Any) -> o
     except OSError as exc:
         if _is_permission_error(exc):
             _raise_os_error(path, exc, **extra)
-        return None
+        if exc.errno in _MISSING_PATH_ERRNOS:
+            return None
+        _raise_os_error(path, exc, **extra)
 
 
 def _path_exists(path: Path, *, follow_symlinks: bool = True, **extra: Any) -> bool:
@@ -143,18 +146,29 @@ def _collect_package_files(
         lst = _stat_result(child, follow_symlinks=False, rel_path=child.relative_to(base).as_posix())
         is_link = lst is not None and stat.S_ISLNK(lst.st_mode)
         if is_link:
-            if not _path_exists(child, rel_path=child.relative_to(base).as_posix()):
-                raise AgcBlockedError("UNSAFE_SYMLINK", rel_path=child.relative_to(base).as_posix(), detail="Broken symlink.")
+            rel_pos = child.relative_to(base).as_posix()
+            try:
+                os.stat(child)
+            except OSError as exc:
+                if _is_permission_error(exc):
+                    _raise_os_error(child, exc, rel_path=rel_pos)
+                if exc.errno in _MISSING_PATH_ERRNOS:
+                    raise AgcBlockedError("UNSAFE_SYMLINK", rel_path=rel_pos, detail="Broken symlink.") from exc
+                if exc.errno == errno.ELOOP:
+                    raise AgcBlockedError("UNSAFE_SYMLINK", rel_path=rel_pos, detail=f"Symlink cycle: {exc}") from exc
+                _raise_os_error(child, exc, rel_path=rel_pos)
             try:
                 resolved = child.resolve()
             except OSError as exc:
                 if _is_permission_error(exc):
-                    _raise_os_error(child, exc, rel_path=child.relative_to(base).as_posix())
-                raise AgcBlockedError("UNSAFE_SYMLINK", detail=str(exc)) from exc
+                    _raise_os_error(child, exc, rel_path=rel_pos)
+                if exc.errno == errno.ELOOP:
+                    raise AgcBlockedError("UNSAFE_SYMLINK", rel_path=rel_pos, detail=str(exc)) from exc
+                _raise_os_error(child, exc, rel_path=rel_pos)
             except RuntimeError as exc:
                 raise AgcBlockedError("UNSAFE_SYMLINK", detail=str(exc)) from exc
             if ".git" in resolved.parts or not resolved.is_relative_to(limit):
-                raise AgcBlockedError("UNSAFE_SYMLINK", rel_path=child.relative_to(base).as_posix(), detail="Symlink escapes allowed root.")
+                raise AgcBlockedError("UNSAFE_SYMLINK", rel_path=rel_pos, detail="Symlink escapes allowed root.")
         else:
             resolved = child
 
@@ -447,17 +461,23 @@ def _scan_skill_root(
         raise AgcBlockedError("MISSING_SKILL_ROOT", source_root=src, subdir=sr["subdir"])
     root_res = _resolve_path_os(roots[src], source_root=src)
     try:
-        candidates = sorted(base.glob("*/SKILL.md"))
+        entries = sorted(base.iterdir(), key=lambda p: p.name.encode("utf-8"))
     except OSError as exc:
         _raise_os_error(base, exc, source_root=src, subdir=sr["subdir"])
-    for md in candidates:
-        if md.parent.name.startswith("."):
+    for entry in entries:
+        if entry.name.startswith("."):
             continue
-        target = _resolve_safe_path(root_res, (Path(sr["subdir"]) / md.parent.name / "SKILL.md").as_posix())
+        st = _stat_result(entry, follow_symlinks=True, source_root=src, subdir=sr["subdir"])
+        if st is None or not stat.S_ISDIR(st.st_mode):
+            continue
+        md = entry / "SKILL.md"
+        if not _path_is_file(md, source_root=src, subdir=sr["subdir"]):
+            continue
+        target = _resolve_safe_path(root_res, (Path(sr["subdir"]) / entry.name / "SKILL.md").as_posix())
         meta = _parse_frontmatter(target)
         if meta.get("kind") in ALL_WF_KINDS:
             continue  # Ignore workflow assets inside skill directories.
-        name = str(meta.get("name") or md.parent.name).strip()
+        name = str(meta.get("name") or entry.name).strip()
         _register_unique(
             skills,
             _build_skill_entry(name, src, target.relative_to(root_res).as_posix(), target, meta, None, roots, lock_skills),
@@ -667,7 +687,7 @@ def _parse_profile(
         raw_bytes = _read_bytes_safe(prof_path)
         raw = json.loads(raw_bytes.decode("utf-8"))
     except AgcBlockedError as exc:
-        if exc.reason == "PERMISSION_DENIED":
+        if exc.reason in {"PERMISSION_DENIED", "IO_ERROR"}:
             raise
         raise AgcBlockedError("INVALID_PROFILE", detail=str(exc)) from exc
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:

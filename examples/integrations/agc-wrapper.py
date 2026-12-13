@@ -21,6 +21,7 @@ import sys
 from typing import Any
 
 _SUBCOMMANDS = frozenset({"resolve", "load", "discover", "skill", "adapter"})
+_MISSING_PATH_ERRNOS = frozenset({errno.ENOENT, errno.ENOTDIR})
 PERMISSION_DENIED_HINT = (
     "Access blocked by OS/sandbox permissions (not missing installation files). "
     "Either add read-only read_file(<abs_path>) rules for AGC_HOME and declared "
@@ -62,13 +63,23 @@ def _permission_denied_error(path: Path, exc: BaseException) -> WrapperConfigErr
     )
 
 
+def _io_error(path: Path, exc: BaseException) -> WrapperConfigError:
+    return WrapperConfigError(
+        "IO_ERROR",
+        f"I/O error accessing {path}: {exc}",
+        path=str(path),
+    )
+
+
 def _stat_path(path: Path) -> os.stat_result | None:
     try:
         return os.stat(path)
     except OSError as exc:
         if _is_permission_error(exc):
             raise _permission_denied_error(path, exc) from exc
-        return None
+        if exc.errno in _MISSING_PATH_ERRNOS:
+            return None
+        raise _io_error(path, exc) from exc
 
 
 def _ensure_readable_file(path: Path, missing_reason: str, missing_detail: str) -> None:
@@ -156,10 +167,7 @@ def _load_install_defaults(agc_home: Path) -> tuple[Path, dict[str, str]]:
     except OSError as exc:
         if _is_permission_error(exc):
             raise _permission_denied_error(manifest_path, exc) from exc
-        raise WrapperConfigError(
-            "INVALID_INSTALL_MANIFEST",
-            f"Failed to parse {manifest_path}: {exc}",
-        ) from exc
+        raise _io_error(manifest_path, exc) from exc
     except ValueError as exc:
         raise WrapperConfigError(
             "INVALID_INSTALL_MANIFEST",
@@ -247,16 +255,22 @@ def main(argv: list[str] | None = None, agc_home: Path | None = None) -> int:
         if _is_permission_error(exc):
             err = _permission_denied_error(current_dir, exc)
             return _emit_blocked(err.reason, err.detail, path=err.path, hint=err.hint)
-        return _emit_blocked("MISSING_AGC_CURRENT_RELEASE", f"Active AGC release missing under {current_dir}")
+        if exc.errno in _MISSING_PATH_ERRNOS:
+            return _emit_blocked("MISSING_AGC_CURRENT_RELEASE", f"Active AGC release missing under {current_dir}")
+        err = _io_error(current_dir, exc)
+        return _emit_blocked(err.reason, err.detail, path=err.path)
 
     if release_str not in sys.path:
         sys.path.insert(0, release_str)
 
     try:
         from agc_core import cli  # noqa: WPS433
-    except PermissionError as exc:
-        err = _permission_denied_error(cur_core, exc)
-        return _emit_blocked(err.reason, err.detail, path=err.path, hint=err.hint)
+    except OSError as exc:
+        if _is_permission_error(exc):
+            err = _permission_denied_error(cur_core, exc)
+            return _emit_blocked(err.reason, err.detail, path=err.path, hint=err.hint)
+        err = _io_error(cur_core, exc)
+        return _emit_blocked(err.reason, err.detail, path=err.path)
 
     return cli.main(effective)
 
