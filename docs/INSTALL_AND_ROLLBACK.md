@@ -35,7 +35,26 @@ When `--library` is omitted, the wrapper loads `--library ~/.local/share/agc/lib
 Passing explicit `--library` (and `--source-root`) flags bypasses install defaults untouched so isolated test libraries and explicit callers (`OMP`, scripts) retain strict isolation. Using Python `-P` avoids `PYTHONPATH` / CWD shadowing when running `agc` inside another Python repository.
 
 #### Optional Least-Privilege Antigravity Sandbox Setup (User-Configured)
-On macOS, Antigravity's Standard Sandbox (`sandbox-exec`) blocks reading files outside the active workspace by default, which can cause a first-attempt `No module named agc_core` when `agc` lives under `~/.local/share/agc/`. AGC never modifies Antigravity's `settings.json` automatically. If you want read-only `discover`/`resolve`/`load` commands to run cleanly on attempt 1 inside Standard Sandbox Mode without disabling sandboxing, you may optionally add user-configured `read_file(...)` rules in `~/.gemini/antigravity-cli/settings.json` (`permissions.allow`) for `~/.local/bin/agc`, `~/.local/share/agc`, and your read-only external `--source-root` directories (keep network/mutating installs gated as normal).
+On macOS, Antigravity's Terminal Sandbox (`sandbox-exec`) blocks reading files outside the active workspace by default, causing sandboxed `agc` invocations to fail with `PERMISSION_DENIED` (or `MISSING_INSTALL_MANIFEST` / `MISSING_AGC_CURRENT_RELEASE` / `UNKNOWN_SOURCE_ROOT` on `v0.5` and earlier). AGC never modifies Antigravity's `settings.json` automatically.
+
+When `read_file(<abs_path>)` entries are configured in `~/.gemini/antigravity-cli/settings.json` (`permissions.allow`), Antigravity maps them **strictly read-only** into the macOS Seatbelt terminal sandbox:
+
+```json
+{
+  "permissions": {
+    "allow": [
+      "read_file(<AGC_HOME>)",
+      "read_file(<SOURCE_ROOT_1>)",
+      "read_file(<SOURCE_ROOT_2>)"
+    ]
+  }
+}
+```
+
+- **Exact scope:** Use absolute paths (never `read_file(*)`, never `write_file(...)`, and never disable `--sandbox`). Include `<AGC_HOME>` (typically `~/.local/share/agc`) and each directory declared in `INSTALL_MANIFEST.json` (`read_only_source_roots`).
+- **Canonical reads:** Always read the canonical `path` values returned by `agc resolve` / `agc load`; Antigravity's native `read_file` protection boundary still rejects symlinks inside `~/.gemini/config/skills/` whose targets resolve outside `~/.gemini/config/`.
+- **Fallback without allowlists:** Leaving `settings.json` unchanged remains supported—agents fall back to a single-command read-only `BypassSandbox` escalation per session (or stop fail-closed if denied).
+- **Rollback:** Remove the added `read_file(...)` entries from `permissions.allow` in `~/.gemini/antigravity-cli/settings.json` to restore default Seatbelt isolation immediately.
 
 ### Option B — Editable `pip` install (when `setuptools` is installed)
 ```bash

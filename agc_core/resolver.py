@@ -9,12 +9,14 @@ keys such as `description`. Intentionally NOT a full YAML parser.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import errno
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
-from typing import Any
+import stat
+from typing import Any, NoReturn
 
 WORK_CLASSES = frozenset({"development", "non-development", "mixed"})
 WF_KINDS = frozenset({"domain-workflow", "default-workflow"})
@@ -39,6 +41,11 @@ ADVISORY_NOTE = (
     "Advisory resolution snapshot only; NOT independent authorization, "
     "runtime enforcement, or Review PASS."
 )
+PERMISSION_DENIED_HINT = (
+    "Access blocked by OS/sandbox permissions (not a missing governance asset). "
+    "Grant read-only read_file(<abs_path>) permissions for the blocked path, or retry "
+    "the single read-only AGC command with native approval."
+)
 
 
 class AgcBlockedError(Exception):
@@ -51,11 +58,60 @@ class AgcBlockedError(Exception):
         self.extra = extra
 
 
+def _is_permission_error(exc: BaseException) -> bool:
+    return isinstance(exc, PermissionError) or (
+        isinstance(exc, OSError) and exc.errno in {errno.EPERM, errno.EACCES}
+    )
+
+
+def _raise_os_error(path: Path, exc: OSError, **extra: Any) -> NoReturn:
+    # Check PermissionError before generic IO_ERROR because PermissionError subclasses OSError.
+    if _is_permission_error(exc):
+        raise AgcBlockedError(
+            "PERMISSION_DENIED",
+            path=str(path),
+            detail=f"Permission denied accessing {path}: {exc}",
+            hint=PERMISSION_DENIED_HINT,
+            **extra,
+        ) from exc
+    raise AgcBlockedError("IO_ERROR", detail=str(exc), **extra) from exc
+
+
+def _stat_result(path: Path, *, follow_symlinks: bool = True, **extra: Any) -> os.stat_result | None:
+    try:
+        return os.stat(path) if follow_symlinks else os.lstat(path)
+    except OSError as exc:
+        if _is_permission_error(exc):
+            _raise_os_error(path, exc, **extra)
+        return None
+
+
+def _path_exists(path: Path, *, follow_symlinks: bool = True, **extra: Any) -> bool:
+    return _stat_result(path, follow_symlinks=follow_symlinks, **extra) is not None
+
+
+def _path_is_file(path: Path, **extra: Any) -> bool:
+    st = _stat_result(path, follow_symlinks=True, **extra)
+    return st is not None and stat.S_ISREG(st.st_mode)
+
+
+def _path_is_dir(path: Path, **extra: Any) -> bool:
+    st = _stat_result(path, follow_symlinks=True, **extra)
+    return st is not None and stat.S_ISDIR(st.st_mode)
+
+
+def _resolve_path_os(path: Path, **extra: Any) -> Path:
+    try:
+        return path.resolve()
+    except OSError as exc:
+        _raise_os_error(path, exc, **extra)
+
+
 def _read_text_safe(path: Path) -> str:
     try:
         return path.read_text(encoding="utf-8")
     except OSError as exc:
-        raise AgcBlockedError("IO_ERROR", detail=str(exc)) from exc
+        _raise_os_error(path, exc)
     except UnicodeDecodeError as exc:
         raise AgcBlockedError("INVALID_FRONTMATTER", rel_path=path.name, detail=str(exc)) from exc
 
@@ -64,7 +120,7 @@ def _read_bytes_safe(path: Path) -> bytes:
     try:
         return path.read_bytes()
     except OSError as exc:
-        raise AgcBlockedError("IO_ERROR", detail=str(exc)) from exc
+        _raise_os_error(path, exc)
 
 
 def _sha256(path: Path) -> str:
@@ -81,32 +137,38 @@ def _collect_package_files(
     try:
         children = sorted(current.iterdir(), key=lambda p: p.name.encode("utf-8"))
     except OSError as exc:
-        raise AgcBlockedError("IO_ERROR", detail=str(exc)) from exc
+        _raise_os_error(current, exc)
 
     for child in children:
-        if child.is_symlink():
-            if not child.exists():
+        lst = _stat_result(child, follow_symlinks=False, rel_path=child.relative_to(base).as_posix())
+        is_link = lst is not None and stat.S_ISLNK(lst.st_mode)
+        if is_link:
+            if not _path_exists(child, rel_path=child.relative_to(base).as_posix()):
                 raise AgcBlockedError("UNSAFE_SYMLINK", rel_path=child.relative_to(base).as_posix(), detail="Broken symlink.")
             try:
                 resolved = child.resolve()
-            except (OSError, RuntimeError) as exc:
+            except OSError as exc:
+                if _is_permission_error(exc):
+                    _raise_os_error(child, exc, rel_path=child.relative_to(base).as_posix())
+                raise AgcBlockedError("UNSAFE_SYMLINK", detail=str(exc)) from exc
+            except RuntimeError as exc:
                 raise AgcBlockedError("UNSAFE_SYMLINK", detail=str(exc)) from exc
             if ".git" in resolved.parts or not resolved.is_relative_to(limit):
                 raise AgcBlockedError("UNSAFE_SYMLINK", rel_path=child.relative_to(base).as_posix(), detail="Symlink escapes allowed root.")
         else:
             resolved = child
 
-        if resolved.is_dir():
+        st = _stat_result(resolved, follow_symlinks=True)
+        if st is not None and stat.S_ISDIR(st.st_mode):
             if child.name in PACKAGE_EXCLUDED_DIRS:
                 continue
-            st = os.stat(resolved)
             dir_id = (st.st_dev, st.st_ino)
             if dir_id in seen_dirs:
                 raise AgcBlockedError("UNSAFE_SYMLINK", rel_path=child.relative_to(base).as_posix(), detail="Symlink cycle detected.")
             seen_dirs.add(dir_id)
             _collect_package_files(child, base, limit, seen_dirs, entries)
             seen_dirs.remove(dir_id)
-        elif resolved.is_file():
+        elif st is not None and stat.S_ISREG(st.st_mode):
             if child.name in PACKAGE_EXCLUDED_FILES:
                 continue
             data = _read_bytes_safe(resolved)
@@ -120,10 +182,10 @@ def compute_package_hash(skill_dir: Path, limit_root: Path | None = None) -> tup
     try:
         base = skill_dir.resolve()
         limit = (limit_root or base).resolve()
-        st = os.stat(base)
     except OSError as exc:
-        raise AgcBlockedError("IO_ERROR", detail=str(exc)) from exc
-    if not base.is_dir():
+        _raise_os_error(skill_dir, exc)
+    st = _stat_result(base, follow_symlinks=True)
+    if st is None or not stat.S_ISDIR(st.st_mode):
         raise AgcBlockedError("MISSING_CATALOG_ASSET", detail=f"Skill directory not found: {skill_dir}")
 
     entries: list[tuple[str, bytes]] = []
@@ -143,7 +205,7 @@ def compute_package_hash(skill_dir: Path, limit_root: Path | None = None) -> tup
 def load_lockfile(lib_dir: Path) -> dict[str, dict[str, Any]]:
     """Load and strictly validate `<library>/skills-lock.json` if present."""
     lock_path = _resolve_safe_path(lib_dir, "skills-lock.json")
-    if not lock_path.exists():
+    if not _path_exists(lock_path):
         return {}
     try:
         raw = json.loads(_read_text_safe(lock_path))
@@ -265,7 +327,9 @@ def _resolve_safe_path(root: Path, rel_path: str) -> Path:
     try:
         root_res = root.resolve()
         target = (root_res / rel).resolve()
-    except (OSError, ValueError) as exc:
+    except OSError as exc:
+        _raise_os_error(root / rel, exc)
+    except ValueError as exc:
         raise AgcBlockedError("IO_ERROR", detail=str(exc)) from exc
     if not target.is_relative_to(root_res):
         raise AgcBlockedError("PATH_TRAVERSAL_BLOCKED", rel_path=rel_path)
@@ -279,9 +343,11 @@ def parse_source_roots(lib_dir: Path, root_specs: list[str]) -> dict[str, Path]:
     """Validate and resolve `--library` and `--source-root alias=path` declarations."""
     try:
         lib_res = lib_dir.resolve()
-    except (OSError, ValueError) as exc:
+    except OSError as exc:
+        _raise_os_error(lib_dir, exc)
+    except ValueError as exc:
         raise AgcBlockedError("IO_ERROR", detail=str(exc)) from exc
-    if not lib_res.is_dir():
+    if not _path_is_dir(lib_res):
         raise AgcBlockedError("MISSING_OR_INVALID_CATALOG", detail="Library directory not found.")
     roots: dict[str, Path] = {"library": lib_res}
     for spec in root_specs:
@@ -291,9 +357,11 @@ def parse_source_roots(lib_dir: Path, root_specs: list[str]) -> dict[str, Path]:
             raise AgcBlockedError("INVALID_SOURCE_ROOT", spec=spec)
         try:
             root_path = Path(raw_path).resolve()
-        except (OSError, ValueError) as exc:
+        except OSError as exc:
+            _raise_os_error(Path(raw_path), exc, source_root=alias)
+        except ValueError as exc:
             raise AgcBlockedError("IO_ERROR", detail=str(exc)) from exc
-        if not root_path.is_dir():
+        if not _path_is_dir(root_path, source_root=alias):
             raise AgcBlockedError("UNKNOWN_SOURCE_ROOT", source_root=alias)
         roots[alias] = root_path
     return roots
@@ -303,7 +371,7 @@ def _load_asset_ref(roots: dict[str, Path], source_root: str, rel_path: str) -> 
     if source_root not in roots:
         raise AgcBlockedError("UNKNOWN_SOURCE_ROOT", source_root=source_root)
     target = _resolve_safe_path(roots[source_root], rel_path)
-    if not target.is_file():
+    if not _path_is_file(target, source_root=source_root, rel_path=rel_path):
         raise AgcBlockedError("MISSING_CATALOG_ASSET", source_root=source_root, rel_path=rel_path)
     return target
 
@@ -329,7 +397,7 @@ def _build_skill_entry(
     meta_nested = meta.get("metadata") if isinstance(meta.get("metadata"), dict) else {}
     pick = lambda key: _as_str_list(spec[key] if spec.get(key) is not None else meta.get(key))
     ownership = "managed" if (src == "library" and name in lock_skills) else ("unmanaged_library" if src == "library" else "external")
-    limit = roots[src].resolve() if (roots and src in roots and src != "library") else target.parent.resolve()
+    limit = _resolve_path_os(roots[src]) if (roots and src in roots and src != "library") else _resolve_path_os(target.parent)
     pkg_sha, _ = compute_package_hash(target.parent, limit_root=limit)
     md_sha = _sha256(target)
     integrity_ok = True
@@ -375,13 +443,13 @@ def _scan_skill_root(
     if src not in roots:
         raise AgcBlockedError("UNKNOWN_SOURCE_ROOT", source_root=src)
     base = _resolve_safe_path(roots[src], sr["subdir"])
-    if not base.is_dir():
+    if not _path_is_dir(base, source_root=src, subdir=sr["subdir"]):
         raise AgcBlockedError("MISSING_SKILL_ROOT", source_root=src, subdir=sr["subdir"])
-    root_res = roots[src].resolve()
+    root_res = _resolve_path_os(roots[src], source_root=src)
     try:
         candidates = sorted(base.glob("*/SKILL.md"))
     except OSError as exc:
-        raise AgcBlockedError("IO_ERROR", detail=str(exc)) from exc
+        _raise_os_error(base, exc, source_root=src, subdir=sr["subdir"])
     for md in candidates:
         if md.parent.name.startswith("."):
             continue
@@ -459,7 +527,7 @@ def _load_catalog_skills(
 
 def _read_catalog_doc(lib_dir: Path) -> tuple[dict[str, Any], str]:
     cat_path = _resolve_safe_path(lib_dir, "catalog.json")
-    if not cat_path.is_file():
+    if not _path_is_file(cat_path):
         raise AgcBlockedError("MISSING_OR_INVALID_CATALOG", detail="catalog.json not found.")
     try:
         cat = json.loads(_read_text_safe(cat_path))
@@ -520,7 +588,7 @@ def _validate_policy_docs(raw_docs: Any, roots: dict[str, Path]) -> list[dict[st
         if not isinstance(required, bool):
             raise AgcBlockedError("INVALID_PROFILE", detail=f"policy_docs[{doc_id_clean}].required must be a boolean.")
         target = _resolve_safe_path(roots[src], rel_path.strip())
-        exists = target.is_file()
+        exists = _path_is_file(target, doc_id=doc_id_clean, source_root=src, rel_path=rel_path.strip())
         if not exists and required:
             raise AgcBlockedError("MISSING_REQUIRED_POLICY_DOC", doc_id=doc_id_clean, source_root=src, rel_path=rel_path.strip())
         docs.append({
@@ -598,7 +666,11 @@ def _parse_profile(
     try:
         raw_bytes = _read_bytes_safe(prof_path)
         raw = json.loads(raw_bytes.decode("utf-8"))
-    except (AgcBlockedError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except AgcBlockedError as exc:
+        if exc.reason == "PERMISSION_DENIED":
+            raise
+        raise AgcBlockedError("INVALID_PROFILE", detail=str(exc)) from exc
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise AgcBlockedError("INVALID_PROFILE", detail=str(exc)) from exc
     if not isinstance(raw, dict):
         raise AgcBlockedError("INVALID_PROFILE", detail="Profile must be a JSON object.")
@@ -633,7 +705,7 @@ def _parse_profile(
     policy_docs = _validate_policy_docs(raw.get("policy_docs"), roots)
     return {
         "profile_id": pid.strip(),
-        "profile_path": str(prof_path.resolve()),
+        "profile_path": str(_resolve_path_os(prof_path)),
         "profile_sha256": hashlib.sha256(raw_bytes).hexdigest(),
         "mode": mode,
         "classification": classification,
@@ -656,14 +728,14 @@ def load_governance_bundle(
 
     active_prof_path: Path | None = None
     if profile_path is not None:
-        if not profile_path.is_file():
+        if not _path_is_file(profile_path):
             raise AgcBlockedError("MISSING_PROFILE", profile_path=str(profile_path))
         active_prof_path = profile_path
     else:
         raw_default_prof = lib_dir / "profile.json"
-        if os.path.lexists(raw_default_prof):
+        if _path_exists(raw_default_prof, follow_symlinks=False):
             default_prof = _resolve_safe_path(lib_dir, "profile.json")
-            if not default_prof.is_file():
+            if not _path_is_file(default_prof):
                 raise AgcBlockedError("INVALID_PROFILE", detail=f"{default_prof} is not a regular file.")
             active_prof_path = default_prof
 
@@ -1105,7 +1177,7 @@ def resolve_task(
             save_path.parent.mkdir(parents=True, exist_ok=True)
             save_path.write_text(json.dumps(snap, indent=2) + "\n", encoding="utf-8")
         except OSError as exc:
-            raise AgcBlockedError("IO_ERROR", detail=str(exc)) from exc
+            _raise_os_error(save_path, exc)
     return 0, res
 
 
@@ -1116,7 +1188,7 @@ def _verify_saved_ref(roots: dict[str, Path], ref: Any) -> tuple[dict[str, str],
     if src not in roots:
         raise AgcBlockedError("UNKNOWN_SOURCE_ROOT", source_root=src)
     target = _resolve_safe_path(roots[src], ref["rel_path"])
-    if not target.is_file():
+    if not _path_is_file(target, source_root=src, rel_path=ref["rel_path"]):
         raise AgcBlockedError("MISSING_REFERENCED_ASSET", rel_path=ref["rel_path"])
     canonical_path = str(target)
     rebound = ref.get("path") != canonical_path
@@ -1136,7 +1208,7 @@ def _verify_saved_ref(roots: dict[str, Path], ref: Any) -> tuple[dict[str, str],
     saved_pkg_sha = ref.get("package_sha256")
     if isinstance(saved_pkg_sha, str) and saved_pkg_sha.strip():
         clean_ref["package_sha256"] = saved_pkg_sha
-        limit = roots[src].resolve() if src != "library" else target.parent.resolve()
+        limit = _resolve_path_os(roots[src], source_root=src) if src != "library" else _resolve_path_os(target.parent)
         cur_pkg_sha, _ = compute_package_hash(target.parent, limit_root=limit)
         if cur_pkg_sha != saved_pkg_sha:
             drift_fields["expected_package_sha256"] = saved_pkg_sha
@@ -1252,7 +1324,7 @@ def _verify_saved_policy_docs(roots: dict[str, Path], raw_docs: Any) -> tuple[li
             raise AgcBlockedError("UNKNOWN_SOURCE_ROOT", source_root=src)
         rel_path = doc["rel_path"].strip()
         target = _resolve_safe_path(roots[src], rel_path)
-        exists = target.is_file()
+        exists = _path_is_file(target, doc_id=doc_id, source_root=src, rel_path=rel_path)
         canonical_path = str(target) if exists else None
         saved_path = doc.get("path")
         if saved_path is not None and saved_path != canonical_path:
@@ -1365,7 +1437,7 @@ def load_state(
 ) -> tuple[int, dict[str, Any]]:
     """Load and validate an advisory snapshot against disk integrity AND current catalog/profile rules."""
     load_lockfile(lib_dir)
-    if not state_path.exists():
+    if not _path_exists(state_path):
         return 1, {"status": "BLOCKED", "reason": "MISSING_STATE_FILE", "is_authorization_or_pass": False}
     bundle = load_governance_bundle(lib_dir, roots, profile_path=profile_path)
     raw, task_raw = _parse_saved_state(state_path)

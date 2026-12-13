@@ -2,6 +2,7 @@
 """Deterministic unit, security, hardening, and §5.2 recovery tests for agc_core."""
 from __future__ import annotations
 
+import errno
 import hashlib
 import io
 import json
@@ -12,11 +13,13 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
 from agc_core import cli  # noqa: E402
+from agc_core import resolver  # noqa: E402
 
 EXAMPLE_LIBRARY = REPO_ROOT / "examples" / "library"
 THIRD_PARTY_SKILL = REPO_ROOT / "examples" / "third-party-skill-example" / "SKILL.md"
@@ -353,13 +356,13 @@ class AgcCoreTests(unittest.TestCase):
         self.assertEqual(o6b["drifted"][0]["name"], "code-verify")
         cv_md.write_text(orig_cv, encoding="utf-8")
 
-        # 7. Unreadable state file -> exit 1 IO_ERROR
+        # 7. Unreadable state file -> exit 1 PERMISSION_DENIED
         if os.geteuid() != 0:
             st_mix.chmod(0o000)
             c7, o7, _ = _run_cli(["--library", str(self.lib), "load", "--state", str(st_mix)])
             st_mix.chmod(0o644)
             self.assertEqual(c7, 1)
-            self.assertEqual(o7["reason"], "IO_ERROR")
+            self.assertEqual(o7["reason"], "PERMISSION_DENIED")
 
         # 8. Duplicate and malformed state references -> exit 1 BLOCKED
         s8a = self.work / "s8a.json"
@@ -508,6 +511,181 @@ class AgcCoreTests(unittest.TestCase):
         self.assertEqual(c_vd, 3)
         self.assertFalse(o_vd["governance_current"])
         self.assertEqual(o_vd["version_drifted"][0]["catalog_version"], "2.0.0")
+
+    def test_permission_denied_fail_closed_across_resolver_checks(self) -> None:
+        orig_stat = os.stat
+        orig_lstat = os.lstat
+        orig_iterdir = Path.iterdir
+        orig_glob = Path.glob
+        orig_read_text = Path.read_text
+        orig_read_bytes = Path.read_bytes
+
+        # Prepare source root, v2 profile/policy_docs, lockfile, and saved state for full coverage.
+        (self.ext / "ext-skill").mkdir(parents=True)
+        (self.ext / "ext-skill" / "SKILL.md").write_text("---\nname: ext-skill\ndescription: Ext\n---\n", encoding="utf-8")
+        (self.ext / "docs").mkdir(parents=True)
+        req_doc = self.ext / "docs" / "req.md"
+        opt_doc = self.ext / "docs" / "opt.md"
+        req_doc.write_text("# Req\n", encoding="utf-8")
+        opt_doc.write_text("# Opt\n", encoding="utf-8")
+
+        v2_lib = self.tmp / "v2-lib"
+        shutil.copytree(EXAMPLE_LIBRARY, v2_lib)
+        cat_v2 = json.loads((v2_lib / "catalog.json").read_text(encoding="utf-8"))
+        cat_v2["schema"] = "agc-catalog/v2"
+        cat_v2["skill_roots"].append({"source_root": "ext", "subdir": "."})
+        (v2_lib / "catalog.json").write_text(json.dumps(cat_v2, indent=2) + "\n", encoding="utf-8")
+        prof_v2 = {
+            "schema": "agc-profile/v1",
+            "profile_id": "p-perm",
+            "mode": "skills_only",
+            "policy_docs": [
+                {"id": "req", "label": "Required", "source_root": "ext", "rel_path": "docs/req.md", "required": True},
+                {"id": "opt", "label": "Optional", "source_root": "ext", "rel_path": "docs/opt.md", "required": False},
+            ],
+        }
+        (v2_lib / "profile.json").write_text(json.dumps(prof_v2, indent=2) + "\n", encoding="utf-8")
+
+        st_path = self.work / "v2-state.json"
+        c_ok, _, _ = _run_cli([
+            "--library", str(v2_lib),
+            "--source-root", f"ext={self.ext}",
+            "resolve",
+            "--task-json", json.dumps({"task_id": "t-perm", "selected_skills": ["ext-skill"]}),
+            "--save", str(st_path),
+        ])
+        self.assertEqual(c_ok, 0)
+
+        lock_path = v2_lib / "skills-lock.json"
+        lock_path.write_text(json.dumps({"schema": "agc-skills-lock/v1", "skills": {}}), encoding="utf-8")
+
+        task_dev = json.dumps({"task_id": "t-dev", "work_class": "development", "domains": ["development"]})
+        task_v2 = json.dumps({"task_id": "t-perm", "selected_skills": ["ext-skill"]})
+
+        # 1. Genuine missing paths preserve original reason codes.
+        c_miss_lib, o_miss_lib, _ = _run_cli(["--library", str(self.tmp / "missing-lib"), "discover"])
+        self.assertEqual((c_miss_lib, o_miss_lib["reason"]), (1, "MISSING_OR_INVALID_CATALOG"))
+        c_miss_sr, o_miss_sr, _ = _run_cli(["--library", str(self.lib), "--source-root", f"ext={self.tmp / 'missing-ext'}", "discover"])
+        self.assertEqual((c_miss_sr, o_miss_sr["reason"]), (1, "UNKNOWN_SOURCE_ROOT"))
+        c_miss_st, o_miss_st, _ = _run_cli(["--library", str(self.lib), "load", "--state", str(self.tmp / "missing-state.json")])
+        self.assertEqual((c_miss_st, o_miss_st["reason"]), (1, "MISSING_STATE_FILE"))
+
+        # 2. Both EPERM and EACCES map cleanly to PERMISSION_DENIED across all stat/lstat sites.
+        stat_targets = [
+            (v2_lib, ["--library", str(v2_lib), "discover"]),
+            (self.ext, ["--library", str(v2_lib), "--source-root", f"ext={self.ext}", "discover"]),
+            (v2_lib / "catalog.json", ["--library", str(v2_lib), "--source-root", f"ext={self.ext}", "discover"]),
+            (lock_path, ["--library", str(v2_lib), "--source-root", f"ext={self.ext}", "discover"]),
+            (self.lib / "workflows" / "development-workflow" / "SKILL.md", ["--library", str(self.lib), "resolve", "--task-json", task_dev]),
+            (v2_lib / "skills", ["--library", str(v2_lib), "--source-root", f"ext={self.ext}", "discover"]),
+            (v2_lib / "skills" / "code-verify", ["--library", str(v2_lib), "--source-root", f"ext={self.ext}", "discover"]),
+            (req_doc, ["--library", str(v2_lib), "--source-root", f"ext={self.ext}", "resolve", "--task-json", task_v2]),
+            (opt_doc, ["--library", str(v2_lib), "--source-root", f"ext={self.ext}", "resolve", "--task-json", task_v2]),
+            (st_path, ["--library", str(v2_lib), "--source-root", f"ext={self.ext}", "load", "--state", str(st_path)]),
+            (opt_doc, ["--library", str(v2_lib), "--source-root", f"ext={self.ext}", "load", "--state", str(st_path)]),
+        ]
+        for err_no in (errno.EPERM, errno.EACCES):
+            for target_path, cli_args in stat_targets:
+                resolved_target = target_path.resolve()
+
+                def _fake_stat(p, *args, _t=resolved_target, _e=err_no, **kwargs):
+                    if os.path.abspath(os.fspath(p)) == str(_t):
+                        raise PermissionError(_e, "Permission denied", str(p))
+                    return orig_stat(p, *args, **kwargs)
+
+                with mock.patch("os.stat", side_effect=_fake_stat):
+                    code, out, _ = _run_cli(cli_args)
+                self.assertEqual(code, 1, f"{target_path}: {out}")
+                self.assertEqual(out["reason"], "PERMISSION_DENIED", f"{target_path}: {out}")
+
+            # Default <library>/profile.json lstat check on v2 skills_only bundle must NOT downgrade silently.
+            prof_resolved = (v2_lib / "profile.json").resolve()
+
+            def _fake_lstat(p, *args, _t=prof_resolved, _e=err_no, **kwargs):
+                if os.path.abspath(os.fspath(p)) == str(_t):
+                    raise PermissionError(_e, "Permission denied", str(p))
+                return orig_lstat(p, *args, **kwargs)
+
+            with mock.patch("os.lstat", side_effect=_fake_lstat):
+                c_prof, o_prof, _ = _run_cli(["--library", str(v2_lib), "--source-root", f"ext={self.ext}", "resolve", "--task-json", task_v2])
+            self.assertEqual((c_prof, o_prof["reason"]), (1, "PERMISSION_DENIED"))
+
+            # Explicit --profile stat permission failure -> PERMISSION_DENIED (not MISSING_PROFILE).
+            def _fake_prof_stat(p, *args, _t=prof_resolved, _e=err_no, **kwargs):
+                if os.path.abspath(os.fspath(p)) == str(_t):
+                    raise PermissionError(_e, "Permission denied", str(p))
+                return orig_stat(p, *args, **kwargs)
+
+            with mock.patch("os.stat", side_effect=_fake_prof_stat):
+                c_ep, o_ep, _ = _run_cli(["--library", str(v2_lib), "--source-root", f"ext={self.ext}", "--profile", str(v2_lib / "profile.json"), "resolve", "--task-json", task_v2])
+            self.assertEqual((c_ep, o_ep["reason"]), (1, "PERMISSION_DENIED"))
+
+            def _fake_prof_read_bytes(p_obj: Path):
+                if p_obj.resolve() == prof_resolved:
+                    raise PermissionError(err_no, "Permission denied", str(p_obj))
+                return orig_read_bytes(p_obj)
+
+            with mock.patch.object(Path, "read_bytes", autospec=True, side_effect=_fake_prof_read_bytes):
+                c_pr, o_pr, _ = _run_cli(["--library", str(v2_lib), "--source-root", f"ext={self.ext}", "--profile", str(v2_lib / "profile.json"), "resolve", "--task-json", task_v2])
+            self.assertEqual((c_pr, o_pr["reason"]), (1, "PERMISSION_DENIED"))
+
+        # 3. compute_package_hash walk: symlink exists, child stat, iterdir, and glob PermissionError fail closed.
+        pkg_dir = self.lib / "skills" / "code-verify"
+        link_file = pkg_dir / "helper.md"
+        target_md = pkg_dir / "SKILL.md"
+        link_file.symlink_to(target_md)
+
+        resolved_link = pkg_dir.resolve() / "helper.md"
+
+        def _fake_lstat_link(p, *args, **kwargs):
+            if os.path.abspath(os.fspath(p)) == str(resolved_link):
+                raise PermissionError(errno.EPERM, "Operation not permitted", str(p))
+            return orig_lstat(p, *args, **kwargs)
+
+        with mock.patch("os.lstat", side_effect=_fake_lstat_link):
+            with self.assertRaises(resolver.AgcBlockedError) as ctx_l:
+                resolver.compute_package_hash(pkg_dir)
+        self.assertEqual(ctx_l.exception.reason, "PERMISSION_DENIED")
+
+        def _fake_iterdir(p_obj: Path):
+            if p_obj.resolve() == pkg_dir.resolve():
+                raise PermissionError(errno.EPERM, "Operation not permitted", str(p_obj))
+            return orig_iterdir(p_obj)
+
+        with mock.patch.object(Path, "iterdir", autospec=True, side_effect=_fake_iterdir):
+            with self.assertRaises(resolver.AgcBlockedError) as ctx_it:
+                resolver.compute_package_hash(pkg_dir)
+        self.assertEqual(ctx_it.exception.reason, "PERMISSION_DENIED")
+
+        def _fake_glob(p_obj: Path, pattern: str):
+            if p_obj.resolve() == (v2_lib / "skills").resolve():
+                raise PermissionError(errno.EACCES, "Permission denied", str(p_obj))
+            return orig_glob(p_obj, pattern)
+
+        with mock.patch.object(Path, "glob", autospec=True, side_effect=_fake_glob):
+            c_gl, o_gl, _ = _run_cli(["--library", str(v2_lib), "--source-root", f"ext={self.ext}", "discover"])
+        self.assertEqual((c_gl, o_gl["reason"]), (1, "PERMISSION_DENIED"))
+
+        # 4. _read_text_safe / _read_bytes_safe / _sha256 split: PermissionError -> PERMISSION_DENIED vs EIO -> IO_ERROR.
+        with mock.patch.object(Path, "read_text", autospec=True, side_effect=PermissionError(errno.EPERM, "perm", str(target_md))):
+            with self.assertRaises(resolver.AgcBlockedError) as ctx_rt_perm:
+                resolver._read_text_safe(target_md)
+        self.assertEqual(ctx_rt_perm.exception.reason, "PERMISSION_DENIED")
+
+        with mock.patch.object(Path, "read_text", autospec=True, side_effect=OSError(errno.EIO, "io", str(target_md))):
+            with self.assertRaises(resolver.AgcBlockedError) as ctx_rt_io:
+                resolver._read_text_safe(target_md)
+        self.assertEqual(ctx_rt_io.exception.reason, "IO_ERROR")
+
+        with mock.patch.object(Path, "read_bytes", autospec=True, side_effect=PermissionError(errno.EACCES, "perm", str(target_md))):
+            with self.assertRaises(resolver.AgcBlockedError) as ctx_rb_perm:
+                resolver._sha256(target_md)
+        self.assertEqual(ctx_rb_perm.exception.reason, "PERMISSION_DENIED")
+
+        with mock.patch.object(Path, "read_bytes", autospec=True, side_effect=OSError(errno.EIO, "io", str(target_md))):
+            with self.assertRaises(resolver.AgcBlockedError) as ctx_rb_io:
+                resolver._read_bytes_safe(target_md)
+        self.assertEqual(ctx_rb_io.exception.reason, "IO_ERROR")
 
 
 if __name__ == "__main__":

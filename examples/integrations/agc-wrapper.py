@@ -12,22 +12,75 @@ The ``-P`` flag prevents Python from prepending the script/CWD directory to
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
 from pathlib import Path
+import stat
 import sys
 from typing import Any
 
 _SUBCOMMANDS = frozenset({"resolve", "load", "discover", "skill", "adapter"})
+PERMISSION_DENIED_HINT = (
+    "Access blocked by OS/sandbox permissions (not missing installation files). "
+    "Either add read-only read_file(<abs_path>) rules for AGC_HOME and declared "
+    "read_only_source_roots in your agent sandbox settings, or retry this single "
+    "read-only AGC command once with native user/sandbox approval."
+)
 
 
 class WrapperConfigError(RuntimeError):
     """Fail-closed installation/manifest configuration error."""
 
-    def __init__(self, reason: str, detail: str) -> None:
+    def __init__(
+        self,
+        reason: str,
+        detail: str,
+        *,
+        path: str | None = None,
+        hint: str | None = None,
+    ) -> None:
         super().__init__(detail)
         self.reason = reason
         self.detail = detail
+        self.path = path
+        self.hint = hint
+
+
+def _is_permission_error(exc: BaseException) -> bool:
+    return isinstance(exc, PermissionError) or (
+        isinstance(exc, OSError) and exc.errno in {errno.EPERM, errno.EACCES}
+    )
+
+
+def _permission_denied_error(path: Path, exc: BaseException) -> WrapperConfigError:
+    return WrapperConfigError(
+        "PERMISSION_DENIED",
+        f"Permission denied accessing {path}: {exc}",
+        path=str(path),
+        hint=PERMISSION_DENIED_HINT,
+    )
+
+
+def _stat_path(path: Path) -> os.stat_result | None:
+    try:
+        return os.stat(path)
+    except OSError as exc:
+        if _is_permission_error(exc):
+            raise _permission_denied_error(path, exc) from exc
+        return None
+
+
+def _ensure_readable_file(path: Path, missing_reason: str, missing_detail: str) -> None:
+    st = _stat_path(path)
+    if st is None or not stat.S_ISREG(st.st_mode):
+        raise WrapperConfigError(missing_reason, missing_detail, path=str(path))
+
+
+def _ensure_readable_dir(path: Path, missing_reason: str, missing_detail: str) -> None:
+    st = _stat_path(path)
+    if st is None or not stat.S_ISDIR(st.st_mode):
+        raise WrapperConfigError(missing_reason, missing_detail, path=str(path))
 
 
 def default_agc_home() -> Path:
@@ -91,14 +144,23 @@ def _inspect_top_level(argv: list[str]) -> tuple[bool, bool, bool, set[str]]:
 
 def _load_install_defaults(agc_home: Path) -> tuple[Path, dict[str, str]]:
     manifest_path = agc_home / "INSTALL_MANIFEST.json"
-    if not manifest_path.is_file():
-        raise WrapperConfigError(
-            "MISSING_INSTALL_MANIFEST",
-            f"AGC install manifest not found: {manifest_path}",
-        )
+    _ensure_readable_file(
+        manifest_path,
+        "MISSING_INSTALL_MANIFEST",
+        f"AGC install manifest not found: {manifest_path}",
+    )
     try:
         raw: Any = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+    except PermissionError as exc:
+        raise _permission_denied_error(manifest_path, exc) from exc
+    except OSError as exc:
+        if _is_permission_error(exc):
+            raise _permission_denied_error(manifest_path, exc) from exc
+        raise WrapperConfigError(
+            "INVALID_INSTALL_MANIFEST",
+            f"Failed to parse {manifest_path}: {exc}",
+        ) from exc
+    except ValueError as exc:
         raise WrapperConfigError(
             "INVALID_INSTALL_MANIFEST",
             f"Failed to parse {manifest_path}: {exc}",
@@ -110,11 +172,11 @@ def _load_install_defaults(agc_home: Path) -> tuple[Path, dict[str, str]]:
         )
 
     lib_dir = agc_home / "library"
-    if not lib_dir.is_dir():
-        raise WrapperConfigError(
-            "MISSING_DEFAULT_LIBRARY",
-            f"Central library directory missing: {lib_dir}",
-        )
+    _ensure_readable_dir(
+        lib_dir,
+        "MISSING_DEFAULT_LIBRARY",
+        f"Central library directory missing: {lib_dir}",
+    )
 
     raw_roots = raw.get("read_only_source_roots", {})
     if not isinstance(raw_roots, dict):
@@ -148,18 +210,17 @@ def resolve_wrapper_argv(argv: list[str], agc_home: Path) -> list[str]:
     return injected
 
 
-def _emit_blocked(reason: str, detail: str) -> int:
-    print(
-        json.dumps(
-            {
-                "status": "BLOCKED",
-                "reason": reason,
-                "detail": detail,
-                "is_authorization_or_pass": False,
-            },
-            indent=2,
-        )
-    )
+def _emit_blocked(reason: str, detail: str, **extra: Any) -> int:
+    payload: dict[str, Any] = {
+        "status": "BLOCKED",
+        "reason": reason,
+        "detail": detail,
+        "is_authorization_or_pass": False,
+    }
+    for key, value in extra.items():
+        if value is not None:
+            payload[key] = value
+    print(json.dumps(payload, indent=2))
     return 1
 
 
@@ -169,19 +230,33 @@ def main(argv: list[str] | None = None, agc_home: Path | None = None) -> int:
     try:
         effective = resolve_wrapper_argv(args, home)
     except WrapperConfigError as exc:
-        return _emit_blocked(exc.reason, exc.detail)
+        return _emit_blocked(exc.reason, exc.detail, path=exc.path, hint=exc.hint)
 
     current_dir = home / "current"
-    if not (current_dir / "agc_core").is_dir():
-        return _emit_blocked(
+    cur_core = current_dir / "agc_core"
+    try:
+        _ensure_readable_dir(
+            cur_core,
             "MISSING_AGC_CURRENT_RELEASE",
             f"Active AGC release missing under {current_dir}",
         )
-    release_str = str(current_dir.resolve())
+        release_str = str(current_dir.resolve())
+    except WrapperConfigError as exc:
+        return _emit_blocked(exc.reason, exc.detail, path=exc.path, hint=exc.hint)
+    except OSError as exc:
+        if _is_permission_error(exc):
+            err = _permission_denied_error(current_dir, exc)
+            return _emit_blocked(err.reason, err.detail, path=err.path, hint=err.hint)
+        return _emit_blocked("MISSING_AGC_CURRENT_RELEASE", f"Active AGC release missing under {current_dir}")
+
     if release_str not in sys.path:
         sys.path.insert(0, release_str)
 
-    from agc_core import cli  # noqa: WPS433
+    try:
+        from agc_core import cli  # noqa: WPS433
+    except PermissionError as exc:
+        err = _permission_denied_error(cur_core, exc)
+        return _emit_blocked(err.reason, err.detail, path=err.path, hint=err.hint)
 
     return cli.main(effective)
 

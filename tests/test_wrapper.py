@@ -2,7 +2,9 @@
 """Unit and subprocess tests for examples/integrations/agc-wrapper.py."""
 from __future__ import annotations
 
+import errno
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -11,6 +13,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 WRAPPER_SRC = REPO_ROOT / "examples" / "integrations" / "agc-wrapper.py"
@@ -227,6 +231,46 @@ class AgcWrapperTests(unittest.TestCase):
         ad_res = self._run_bin(["adapter", "preview", "--agent", "codex", "--scope", "project", "--project-dir", str(proj_dir)])
         self.assertEqual(ad_res.returncode, 0, ad_res.stderr)
         self.assertEqual(json.loads(ad_res.stdout)["status"], "PREVIEW")
+
+    def test_permission_denied_distinguished_from_missing_install_assets(self) -> None:
+        manifest_path = (self.home / "INSTALL_MANIFEST.json").resolve()
+        lib_dir = (self.home / "library").resolve()
+        cur_core = (self.home / "current" / "agc_core").resolve()
+        orig_stat = os.stat
+        orig_read_text = Path.read_text
+
+        for err_no, msg in ((errno.EPERM, "Operation not permitted"), (errno.EACCES, "Permission denied")):
+            for blocked_target in (manifest_path, lib_dir, cur_core):
+                def _fake_stat(path, *args, _target=blocked_target, _errno=err_no, _msg=msg, **kwargs):
+                    if Path(path).resolve() == _target:
+                        raise PermissionError(_errno, _msg, str(path))
+                    return orig_stat(path, *args, **kwargs)
+
+                buf = io.StringIO()
+                with mock.patch("os.stat", side_effect=_fake_stat), redirect_stdout(buf):
+                    code = agc_wrapper.main(["discover"], agc_home=self.home)
+                payload = json.loads(buf.getvalue())
+                self.assertEqual(code, 1)
+                self.assertEqual(payload["status"], "BLOCKED")
+                self.assertEqual(payload["reason"], "PERMISSION_DENIED")
+                self.assertFalse(payload["is_authorization_or_pass"])
+                self.assertIn(blocked_target.name, payload["path"])
+                self.assertTrue(payload.get("hint"))
+
+            # PermissionError during INSTALL_MANIFEST.json read_text also yields PERMISSION_DENIED.
+            def _fake_read_text(path_obj: Path, *args, _target=manifest_path, _errno=err_no, _msg=msg, **kwargs):
+                if path_obj.resolve() == _target:
+                    raise PermissionError(_errno, _msg, str(path_obj))
+                return orig_read_text(path_obj, *args, **kwargs)
+
+            buf_rt = io.StringIO()
+            with mock.patch.object(Path, "read_text", autospec=True, side_effect=_fake_read_text), redirect_stdout(buf_rt):
+                code_rt = agc_wrapper.main(["discover"], agc_home=self.home)
+            payload_rt = json.loads(buf_rt.getvalue())
+            self.assertEqual(code_rt, 1)
+            self.assertEqual(payload_rt["reason"], "PERMISSION_DENIED")
+            self.assertIn("INSTALL_MANIFEST.json", payload_rt["path"])
+            self.assertTrue(payload_rt.get("hint"))
 
 
 if __name__ == "__main__":
