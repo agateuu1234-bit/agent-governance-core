@@ -293,6 +293,37 @@ class AgcWrapperTests(unittest.TestCase):
         self.assertEqual(payload_res["reason"], "IO_ERROR")
         self.assertEqual(os.path.basename(payload_res["path"]), "current")
 
+    def test_trace_and_analyze_passthrough_without_manifest_or_library_injection(self) -> None:
+        missing_home = self.tmp / "no-install-here"
+
+        self.assertEqual(
+            agc_wrapper.resolve_wrapper_argv(["trace", "--input", "x.jsonl"], missing_home),
+            ["trace", "--input", "x.jsonl"],
+        )
+        self.assertEqual(
+            agc_wrapper.resolve_wrapper_argv(["analyze", "--input", "x.jsonl", "--state", "s.json"], missing_home),
+            ["analyze", "--input", "x.jsonl", "--state", "s.json"],
+        )
+        self.assertEqual(
+            agc_wrapper.resolve_wrapper_argv(["--library", str(self.lib), "analyze", "--input", "x.jsonl"], missing_home),
+            ["--library", str(self.lib), "analyze", "--input", "x.jsonl"],
+        )
+
+        # Subprocess end-to-end check on installed wrapper binary without INSTALL_MANIFEST.json.
+        (self.home / "INSTALL_MANIFEST.json").unlink()
+        log_path = self.tmp / "wrap_log.jsonl"
+        log_path.write_text(
+            json.dumps({"type": "USER_INPUT", "step_index": 1, "content": "hello"}) + "\n",
+            encoding="utf-8",
+        )
+        res_tr = self._run_bin(["trace", "--input", str(log_path)])
+        self.assertEqual(res_tr.returncode, 0, res_tr.stdout + res_tr.stderr)
+        self.assertEqual(json.loads(res_tr.stdout)["schema"], "agc-trace/v1")
+
+        res_an = self._run_bin(["analyze", "--input", str(log_path), "--output-format", "markdown"])
+        self.assertEqual(res_an.returncode, 0, res_an.stdout + res_an.stderr)
+        self.assertIn("## Task / Work Package Summary", res_an.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

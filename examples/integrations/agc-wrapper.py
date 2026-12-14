@@ -21,6 +21,7 @@ import sys
 from typing import Any
 
 _SUBCOMMANDS = frozenset({"resolve", "load", "discover", "skill", "adapter"})
+_PASSTHROUGH_SUBCOMMANDS = frozenset({"trace", "analyze"})
 _MISSING_PATH_ERRNOS = frozenset({errno.ENOENT, errno.ENOTDIR})
 PERMISSION_DENIED_HINT = (
     "Access blocked by OS/sandbox permissions (not missing installation files). "
@@ -104,7 +105,7 @@ def default_agc_home() -> Path:
 def _inspect_top_level(argv: list[str]) -> tuple[bool, bool, bool, set[str]]:
     """Inspect flags before the first subcommand.
 
-    Returns ``(wants_help_or_empty, unknown_top_level, has_explicit_library, explicit_aliases)``.
+    Returns ``(skip_default_lib_injection, unknown_top_level, has_explicit_library, explicit_aliases)``.
     """
     if not argv:
         return True, False, False, set()
@@ -113,7 +114,7 @@ def _inspect_top_level(argv: list[str]) -> tuple[bool, bool, bool, set[str]]:
     i = 0
     while i < len(argv):
         tok = argv[i]
-        if tok in {"-h", "--help"}:
+        if tok in {"-h", "--help"} or tok in _PASSTHROUGH_SUBCOMMANDS:
             return True, False, has_explicit_library, explicit_aliases
         if tok in _SUBCOMMANDS:
             return False, False, has_explicit_library, explicit_aliases

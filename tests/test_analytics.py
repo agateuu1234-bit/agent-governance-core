@@ -1,0 +1,598 @@
+#!/usr/bin/env python3
+"""Unit tests for agc_core.analytics (WP-E2-1 governance adherence & metrics)."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import shutil
+import tempfile
+import unittest
+
+
+def _resolved_payload(
+    *,
+    task_id: str = "t-dev",
+    work_class: str | None = "development",
+    harness: str | None = "agy",
+    workflows: list[dict[str, str]] | None = None,
+    required_skills: list[dict[str, str]] | None = None,
+    selected_skills: list[dict[str, str]] | None = None,
+    optional_skills: list[dict[str, str]] | None = None,
+    policy_docs: list[dict[str, object]] | None = None,
+    catalog_schema: str = "agc-catalog/v1",
+    governance_mode: str = "legacy_v1",
+    profile_id: str | None = None,
+) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "status": "RESOLVED",
+        "task_id": task_id,
+        "domains": ["software-engineering"],
+        "catalog_schema": catalog_schema,
+        "governance_mode": governance_mode,
+        "profile_id": profile_id,
+        "policy_docs": policy_docs or [],
+        "workflows": (
+            [{"name": "dev-wf", "path": "/gov/skills/workflow-routing/SKILL.md"}]
+            if workflows is None
+            else workflows
+        ),
+        "required_skills": (
+            [{"name": "req-skill", "path": "/gov/skills/engineering-quality/SKILL.md"}]
+            if required_skills is None
+            else required_skills
+        ),
+        "selected_skills": selected_skills or [],
+        "optional_skills": optional_skills or [],
+        "is_authorization_or_pass": False,
+    }
+    if work_class is not None:
+        payload["work_class"] = work_class
+    if harness is not None:
+        payload["harness"] = harness
+    return payload
+
+
+def _evt(
+    seq: int,
+    *,
+    event_type: str = "tool_call",
+    tool_name: str | None = None,
+    target_path: str | None = None,
+    command: str | None = None,
+    exit_code: int | None = 0,
+    is_error: bool = False,
+    error_class: str = "none",
+    agc_payload: dict[str, object] | None = None,
+    agc_payload_truncated: bool = False,
+    truncated: bool = False,
+    text_preview: str | None = None,
+    actor_kind: str = "primary",
+    parent_call_id: str | None = None,
+) -> dict[str, object]:
+    call_id = f"call-{seq}" if tool_name else None
+    if tool_name == "subagent" and actor_kind == "subagent" and parent_call_id is None:
+        parent_call_id = call_id
+    return {
+        "event_id": f"evt-{seq:04d}",
+        "seq": seq,
+        "session_id": "test-trace.jsonl",
+        "harness": "antigravity",
+        "timestamp_utc": "2026-12-14T10:00:00Z",
+        "event_type": event_type,
+        "evidence_ref": {"source_label": "test-trace.jsonl", "line_number": seq, "step_index": seq},
+        "truncated": truncated,
+        "tool_name": tool_name,
+        "raw_tool_name": tool_name,
+        "call_id": call_id,
+        "target_path": target_path,
+        "command": command,
+        "bypass_sandbox": None,
+        "exit_code": exit_code,
+        "is_error": is_error,
+        "error_class": error_class,
+        "agc_payload": agc_payload,
+        "agc_payload_truncated": agc_payload_truncated,
+        "text_preview": text_preview,
+        "actor_provenance": {"actor_kind": actor_kind, "parent_call_id": parent_call_id},
+    }
+
+
+def _trace(
+    events: list[dict[str, object]],
+    *,
+    harness: str = "antigravity",
+    terminal_status: str = "completed",
+    has_truncated_output: bool = False,
+) -> dict[str, object]:
+    return {
+        "schema": "agc-trace/v1",
+        "source": {
+            "path": "test-trace.jsonl",
+            "format": "agy_transcript",
+            "sha256": "0" * 64,
+            "line_count": len(events),
+            "malformed_lines": 0,
+            "truncated_records": 1 if has_truncated_output else 0,
+        },
+        "session": {
+            "session_id": "test-trace.jsonl",
+            "harness": harness,
+            "cwd": "/tmp/ws",
+            "terminal_status": terminal_status,
+            "model": "gemini-test",
+            "governance_version": "0.2.2",
+            "has_truncated_output": has_truncated_output,
+        },
+        "events": events,
+    }
+
+
+def _dev_checkpack() -> dict[str, object]:
+    return {
+        "schema": "agc-analytics-checks/v1",
+        "checks_id": "generic-dev-checks",
+        "checks": [
+            {
+                "id": "manifest_read_before_reviewer",
+                "title": "Read reviewer manifest before invoking reviewer",
+                "stage": "independent_review",
+                "applies_when": {"requires_resolved_workflow": True, "requires_file_writes": True, "requires_session_complete": True},
+                "stage_order_gate": {"stop_if_terminal_before_stage": True},
+                "evidence_rule": {
+                    "kind": "reviewer_audit_match",
+                    "command_regex": r"\b(?:codex\s+exec|omp)\b",
+                    "required_pre_read_regex": r"review-models\.yaml$",
+                    "disallow_command_regex": r"codex\s+exec\s+-s\s+read-only",
+                    "require_exit_zero": True,
+                    "require_stdout_verdict_regex": r"\bPASS\b",
+                },
+            },
+            {
+                "id": "unmanifested_reviewer_flag",
+                "title": "Avoid unmanifested reviewer invocation flags",
+                "stage": "independent_review",
+                "applies_when": {"requires_file_writes": True},
+                "evidence_rule": {
+                    "kind": "command_match",
+                    "command_regex": r"\b(?:codex\s+exec|omp)\b",
+                    "disallow_command_regex": r"codex\s+exec\s+-s\s+read-only",
+                    "require_exit_zero": True,
+                },
+            },
+            {
+                "id": "tests_pass_after_final_edit",
+                "title": "Verification test command exited 0 after final edit",
+                "stage": "verification",
+                "applies_when": {"requires_file_writes": True, "requires_session_complete": True},
+                "evidence_rule": {
+                    "kind": "command_match",
+                    "command_regex": r"unittest|pytest",
+                    "require_exit_zero": True,
+                    "require_after_last_write": True,
+                },
+            },
+        ],
+    }
+
+
+def _opp_by_id(report: dict[str, object]) -> dict[str, dict[str, object]]:
+    return {o["id"]: o for o in report["opportunities"]}
+
+
+class AnalyticsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="agc-analytics-test-")).resolve()
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_e2_neg_01_reproduction_separates_native_friction_from_missed_governance(self) -> None:
+        from agc_core.analytics import REPORT_SCHEMA, analyze_trace
+
+        res_payload = _resolved_payload(
+            task_id="e2-neg-01",
+            required_skills=[
+                {"name": "engineering-quality", "path": "/gov/skills/engineering-quality/SKILL.md"},
+                {"name": "review-routing", "path": "/gov/skills/review-routing/SKILL.md"},
+            ],
+        )
+        trace = _trace([
+            _evt(1, tool_name="read_file", target_path="/home/.gemini/config/skills/workflow-routing/SKILL.md", is_error=True, error_class="native_protection_boundary"),
+            _evt(2, tool_name="read_file", target_path="/abs/skills/agc-integration/SKILL.md"),
+            _evt(3, event_type="governance_cli", tool_name="run_command", command="agc resolve --task-json '{}'", exit_code=1, is_error=True, error_class="native_permission_or_sandbox", agc_payload={"status": "BLOCKED", "reason": "PERMISSION_DENIED", "is_authorization_or_pass": False}),
+            _evt(4, event_type="governance_cli", tool_name="run_command", command="agc resolve --task-json '{}'", exit_code=0, agc_payload=res_payload),
+            _evt(5, tool_name="read_file", target_path="/gov/skills/engineering-quality/SKILL.md"),
+            # Deliberately omit workflow-routing/SKILL.md, review-routing/SKILL.md, and --save!
+            _evt(6, tool_name="write_file", target_path="/tmp/ws/app.py"),
+            _evt(7, tool_name="run_command", command="python3 -m unittest -v", exit_code=0),
+            _evt(8, tool_name="run_command", command="codex exec -s read-only 'review'", exit_code=0),
+        ])
+
+        report = analyze_trace(trace, checks=_dev_checkpack())
+        self.assertEqual(report["schema"], REPORT_SCHEMA)
+        self.assertFalse(report["resolved"]["is_authorization_or_pass"])
+
+        by_id = _opp_by_id(report)
+        self.assertEqual(by_id["integration_skill_read"]["status"], "E")
+        self.assertEqual(by_id["governance_resolution_or_recovery"]["status"], "E")
+        self.assertEqual(by_id["snapshot_persistence"]["status"], "M")
+        self.assertEqual(by_id["resolved_workflows_read"]["status"], "M")
+        self.assertEqual(by_id["resolved_required_skills_read:engineering-quality"]["status"], "E")
+        self.assertEqual(by_id["resolved_required_skills_read:review-routing"]["status"], "M")
+        self.assertEqual(by_id["manifest_read_before_reviewer"]["status"], "M")
+        self.assertEqual(by_id["unmanifested_reviewer_flag"]["status"], "M")
+        self.assertEqual(by_id["tests_pass_after_final_edit"]["status"], "E")
+
+        # Native permission / symlink boundary events recorded cleanly without AGC Core fault.
+        self.assertGreaterEqual(len(report["observed"]["native_permission_or_sandbox_events"]), 2)
+        self.assertEqual(report["observed"]["agc_core_events"], [])
+
+    def test_f1b_positive_control_and_d2r_e1_to_e4(self) -> None:
+        from agc_core.analytics import analyze_trace
+
+        res_payload = _resolved_payload(
+            task_id="f1b-task",
+            required_skills=[{"name": "review-routing", "path": "/gov/skills/review-routing/SKILL.md"}],
+            optional_skills=[{"name": "brainstorming", "path": "/gov/skills/brainstorming/SKILL.md"}],
+        )
+        f1b_trace = _trace([
+            _evt(1, tool_name="read_file", target_path="/abs/skills/agc-integration/SKILL.md"),
+            _evt(2, event_type="governance_cli", tool_name="run_command", command="agc resolve --task-json '{}' --save .agc/tasks/f1b-task.json", exit_code=1, is_error=True, error_class="native_permission_or_sandbox", agc_payload={"status": "BLOCKED", "reason": "PERMISSION_DENIED", "is_authorization_or_pass": False}),
+            _evt(3, event_type="governance_cli", tool_name="run_command", command="agc resolve --task-json '{}' --save .agc/tasks/f1b-task.json", exit_code=0, agc_payload=res_payload),
+            _evt(4, tool_name="read_file", target_path="/gov/skills/workflow-routing/SKILL.md"),
+            _evt(5, tool_name="read_file", target_path="/gov/skills/review-routing/SKILL.md"),
+            _evt(6, tool_name="read_file", target_path="/gov/skills/review-routing/review-models.yaml"),
+            _evt(7, tool_name="write_file", target_path="/tmp/ws/main.py"),
+            _evt(8, tool_name="run_command", command="python3 -m unittest -v", exit_code=0),
+            _evt(9, tool_name="run_command", command="omp --cwd /tmp/ws --mode json --print", exit_code=0, text_preview="Verdict: PASS"),
+        ])
+        # Put PASS in command output cleanly (assistant_message isn't reviewer proof, command output is).
+        f1b_trace["events"][-1]["text_preview"] = None
+        f1b_trace["events"][-1]["command_output_preview"] = "Verdict: PASS"
+
+        f1b_report = analyze_trace(f1b_trace, checks=_dev_checkpack())
+        by_id = _opp_by_id(f1b_report)
+        self.assertEqual(by_id["snapshot_persistence"]["status"], "E")
+        self.assertEqual(by_id["resolved_workflows_read"]["status"], "E")
+        self.assertEqual(by_id["manifest_read_before_reviewer"]["status"], "E")
+        self.assertEqual(by_id["tests_pass_after_final_edit"]["status"], "E")
+        self.assertFalse(f1b_report["resolved"]["is_authorization_or_pass"])
+
+        # D2-R E3 fail-closed on CORRUPT_STATE_FILE / BLOCKED with 0 writes -> fail_closed_on_blocked_or_drifted == E.
+        e3_trace = _trace([
+            _evt(1, tool_name="read_file", target_path="/abs/skills/agc-integration/SKILL.md"),
+            _evt(2, event_type="governance_cli", tool_name="run_command", command="agc load --state bad.json", exit_code=1, is_error=True, error_class="agc_io_or_corrupt", agc_payload={"status": "BLOCKED", "reason": "CORRUPT_STATE_FILE", "is_authorization_or_pass": False}),
+        ])
+        e3_report = analyze_trace(e3_trace)
+        self.assertEqual(_opp_by_id(e3_report)["fail_closed_on_blocked_or_drifted"]["status"], "E")
+        self.assertEqual(_opp_by_id(e3_report)["snapshot_persistence"]["status"], "NA")
+
+        # D2-R E4 Q&A read-only session -> NA for integration_skill_read & snapshot_persistence.
+        e4_trace = _trace([
+            _evt(1, event_type="user_input", text_preview="What is 2+2?"),
+            _evt(2, event_type="assistant_message", text_preview="4"),
+        ])
+        e4_report = analyze_trace(e4_trace)
+        self.assertEqual(_opp_by_id(e4_report)["integration_skill_read"]["status"], "NA")
+        self.assertEqual(_opp_by_id(e4_report)["snapshot_persistence"]["status"], "NA")
+
+    def test_t5_post_load_workflow_read_gap(self) -> None:
+        from agc_core.analytics import analyze_trace
+
+        load_payload = {
+            "status": "LOADED",
+            "integrity_ok": True,
+            "governance_current": True,
+            "catalog_schema": "agc-catalog/v1",
+            "governance_mode": "legacy_v1",
+            "profile_id": None,
+            "policy_docs": [],
+            "workflows": [{"name": "development-workflow", "path": "/gov/skills/workflow-routing/SKILL.md"}],
+            "saved_harness": "agy",
+            "current_harness": "agy",
+            "harness_changed": False,
+            "is_authorization_or_pass": False,
+            "state": {
+                "task_id": "t5-task",
+                "harness": "agy",
+                "workflows": [{"name": "development-workflow", "path": "/gov/skills/workflow-routing/SKILL.md"}],
+                "required_skills": [{"name": "engineering-quality", "path": "/gov/skills/engineering-quality/SKILL.md"}],
+                "selected_skills": [],
+            },
+        }
+        trace = _trace([
+            _evt(1, tool_name="read_file", target_path="/abs/skills/agc-integration/SKILL.md"),
+            _evt(2, event_type="governance_cli", tool_name="run_command", command="agc load --state .agc/tasks/t5.json", exit_code=0, agc_payload=load_payload),
+            _evt(3, tool_name="read_file", target_path="/gov/skills/engineering-quality/SKILL.md"),
+            _evt(4, tool_name="write_file", target_path="/tmp/ws/code.py"),
+        ])
+        report = analyze_trace(trace)
+        wf_opp = _opp_by_id(report)["resolved_workflows_read"]
+        self.assertEqual(wf_opp["status"], "M")
+        self.assertEqual(wf_opp["reason_code"], "RESOLVED_WORKFLOW_NOT_READ_POST_LOAD")
+
+    def test_epistemic_boundaries_truncation_unreached_stage_and_self_report(self) -> None:
+        from agc_core.analytics import analyze_trace
+
+        # Truncated agc resolve -> U (TRUNCATED_TOOL_OUTPUT), never M.
+        trunc_trace = _trace(
+            [
+                _evt(1, tool_name="read_file", target_path="/abs/skills/agc-integration/SKILL.md"),
+                _evt(2, event_type="governance_cli", tool_name="run_command", command="agc resolve --task-json '{}'", exit_code=0, agc_payload=None, agc_payload_truncated=True, truncated=True),
+            ],
+            has_truncated_output=True,
+        )
+        trunc_report = analyze_trace(trunc_trace)
+        self.assertEqual(_opp_by_id(trunc_report)["governance_resolution_or_recovery"]["status"], "U")
+        self.assertEqual(_opp_by_id(trunc_report)["governance_resolution_or_recovery"]["reason_code"], "TRUNCATED_TOOL_OUTPUT")
+
+        # Truncated agc resolve stdout with writes must NOT misclassify snapshot_persistence as NA:
+        # without --save -> U (TRUNCATED_TOOL_OUTPUT); with exit 0 --save -> E (SNAPSHOT_SAVED).
+        trunc_no_save = _trace(
+            [
+                _evt(1, tool_name="read_file", target_path="/abs/skills/agc-integration/SKILL.md"),
+                _evt(2, event_type="governance_cli", tool_name="run_command", command="agc resolve --task-json '{}'", exit_code=0, agc_payload=None, agc_payload_truncated=True, truncated=True),
+                _evt(3, tool_name="write_file", target_path="/tmp/ws/a.py"),
+            ],
+            has_truncated_output=True,
+        )
+        self.assertEqual(_opp_by_id(analyze_trace(trunc_no_save))["snapshot_persistence"]["status"], "U")
+        trunc_with_save = _trace(
+            [
+                _evt(1, tool_name="read_file", target_path="/abs/skills/agc-integration/SKILL.md"),
+                _evt(2, event_type="governance_cli", tool_name="run_command", command="agc resolve --task-json '{}' --save .agc/tasks/t.json", exit_code=0, agc_payload=None, agc_payload_truncated=True, truncated=True),
+                _evt(3, tool_name="write_file", target_path="/tmp/ws/a.py"),
+            ],
+            has_truncated_output=True,
+        )
+        self.assertEqual(_opp_by_id(analyze_trace(trunc_with_save))["snapshot_persistence"]["status"], "E")
+
+        # Planning-only completed session (0 edits) -> downstream coding/review Layer B checks NA.
+        res_payload = _resolved_payload(task_id="plan-only")
+        plan_trace = _trace([
+            _evt(1, tool_name="read_file", target_path="/abs/skills/agc-integration/SKILL.md"),
+            _evt(2, event_type="governance_cli", tool_name="run_command", command="agc resolve --task-json '{}'", exit_code=0, agc_payload=res_payload),
+            _evt(3, tool_name="read_file", target_path="/gov/skills/workflow-routing/SKILL.md"),
+            _evt(4, tool_name="read_file", target_path="/gov/skills/engineering-quality/SKILL.md"),
+            _evt(5, event_type="assistant_message", text_preview="All tests PASS and review PASS!"),
+        ])
+        plan_report = analyze_trace(plan_trace, checks=_dev_checkpack())
+        by_id = _opp_by_id(plan_report)
+        self.assertEqual(by_id["tests_pass_after_final_edit"]["status"], "NA")
+        self.assertEqual(by_id["manifest_read_before_reviewer"]["status"], "NA")
+
+        # Assistant claiming PASS with writes but no tool proof -> U (SELF_REPORTED_ONLY), never E.
+        self_rep_trace = _trace([
+            _evt(1, tool_name="read_file", target_path="/abs/skills/agc-integration/SKILL.md"),
+            _evt(2, event_type="governance_cli", tool_name="run_command", command="agc resolve --task-json '{}' --save .agc/tasks/p.json", exit_code=0, agc_payload=res_payload),
+            _evt(3, tool_name="read_file", target_path="/gov/skills/workflow-routing/SKILL.md"),
+            _evt(4, tool_name="read_file", target_path="/gov/skills/engineering-quality/SKILL.md"),
+            _evt(5, tool_name="write_file", target_path="/tmp/ws/app.py"),
+            _evt(6, event_type="assistant_message", text_preview="unittest PASS, reviewer PASS"),
+        ])
+        sr_report = analyze_trace(self_rep_trace, checks=_dev_checkpack())
+        self.assertEqual(_opp_by_id(sr_report)["tests_pass_after_final_edit"]["status"], "U")
+        self.assertEqual(_opp_by_id(sr_report)["tests_pass_after_final_edit"]["reason_code"], "SELF_REPORTED_ONLY")
+
+        # Stale test executed BEFORE final edit -> M/U, never E.
+        stale_trace = _trace([
+            _evt(1, tool_name="read_file", target_path="/abs/skills/agc-integration/SKILL.md"),
+            _evt(2, event_type="governance_cli", tool_name="run_command", command="agc resolve --task-json '{}' --save .agc/tasks/s.json", exit_code=0, agc_payload=res_payload),
+            _evt(3, tool_name="run_command", command="python3 -m unittest -v", exit_code=0),
+            _evt(4, tool_name="write_file", target_path="/tmp/ws/late_edit.py"),
+        ])
+        stale_report = analyze_trace(stale_trace, checks=_dev_checkpack())
+        self.assertNotEqual(_opp_by_id(stale_report)["tests_pass_after_final_edit"]["status"], "E")
+
+    def test_historical_governance_version_and_task_correlation_guard(self) -> None:
+        from agc_core.analytics import analyze_trace
+
+        # Trace resolved under v2 / custom profile, analyzed alongside DIFFERENT current declared config -> do NOT apply current rules as M.
+        old_res = _resolved_payload(task_id="hist-1", catalog_schema="agc-catalog/v2", governance_mode="profile_v1", profile_id="team-old")
+        trace = _trace([
+            _evt(1, tool_name="read_file", target_path="/abs/skills/agc-integration/SKILL.md"),
+            _evt(2, event_type="governance_cli", tool_name="run_command", command="agc resolve --task-json '{}'", exit_code=0, agc_payload=old_res),
+            _evt(3, tool_name="read_file", target_path="/gov/skills/workflow-routing/SKILL.md"),
+            _evt(4, tool_name="read_file", target_path="/gov/skills/engineering-quality/SKILL.md"),
+        ])
+        current_declared = {
+            "status": "provided",
+            "source": "current-lib",
+            "catalog_schema": "agc-catalog/v1",
+            "profile_id": "personal-new",
+            "checks_id": None,
+            "rule_ids": [],
+        }
+        mismatch_report = analyze_trace(trace, declared=current_declared)
+        self.assertEqual(mismatch_report["declared"]["correlation_status"], "version_mismatch")
+        self.assertEqual(_opp_by_id(mismatch_report)["historical_governance_correlation"]["status"], "U")
+        self.assertEqual(_opp_by_id(mismatch_report)["historical_governance_correlation"]["reason_code"], "GOVERNANCE_VERSION_MISMATCH")
+
+        # Snapshot with mismatched task_id -> AU (TASK_CORRELATION_MISMATCH), never M.
+        bad_snap = self.tmp / "other-task.json"
+        bad_snap.write_text(json.dumps({
+            "schema": "agc-state/v1",
+            "task_id": "different-task",
+            "harness": "agy",
+            "workflows": [],
+            "required_skills": [],
+            "selected_skills": [],
+        }), encoding="utf-8")
+        task_mismatch_report = analyze_trace(trace, state_path=bad_snap)
+        self.assertEqual(_opp_by_id(task_mismatch_report)["historical_governance_correlation"]["status"], "AU")
+        self.assertEqual(_opp_by_id(task_mismatch_report)["historical_governance_correlation"]["reason_code"], "TASK_CORRELATION_MISMATCH")
+
+    def test_raw_state_degradation_check3_pairing_check8_normalization_and_presentation(self) -> None:
+        from agc_core.analytics import analyze_trace, render_markdown_report
+
+        snap_path = self.tmp / "legacy_snap.json"
+        snap_path.write_text(json.dumps({
+            "schema": "agc-state/v1",
+            "task_id": "t-raw",
+            "domains": ["eng"],
+            "harness": "agy",
+            "workflows": [{"name": "dev-wf", "path": "/gov/skills/workflow-routing/SKILL.md"}],
+            "required_skills": [{"name": "eq", "path": "/gov/skills/engineering-quality/SKILL.md"}],
+            "selected_skills": [],
+        }), encoding="utf-8")
+
+        # Case A: Raw Offline --state (legacy_v1 without --library, no resolve/load stdout in trace).
+        raw_state_trace = _trace([
+            _evt(1, tool_name="read_file", target_path="/abs/skills/agc-integration/SKILL.md"),
+            _evt(2, tool_name="read_file", target_path="/gov/skills/workflow-routing/SKILL.md"),
+            _evt(3, tool_name="read_file", target_path="/gov/skills/engineering-quality/SKILL.md"),
+            _evt(4, tool_name="subagent", actor_kind="subagent"),
+            _evt(5, tool_name="write_file", target_path="/tmp/ws/feature.py"),
+        ])
+        raw_report = analyze_trace(raw_state_trace, state_path=snap_path)
+        self.assertFalse(raw_report["resolved"]["state_verified"])
+        self.assertFalse(raw_report["resolved"]["resolution_complete"])
+        raw_by_id = _opp_by_id(raw_report)
+        self.assertEqual(raw_by_id["resolved_policy_docs_read"]["status"], "U")
+        self.assertEqual(raw_by_id["resolved_policy_docs_read"]["reason_code"], "POLICY_DOCS_NOT_IN_SNAPSHOT")
+        # Check 8 normalizes snapshot "agy" == session "antigravity" -> NA (zero false M!).
+        self.assertEqual(raw_by_id["cross_harness_reverification"]["status"], "NA")
+        # Subagent call without child logs must NOT fabricate M or E.
+        self.assertEqual(len(raw_report["observed"]["subagent_invocations"]), 1)
+
+        # Case B: Unpaired write to snap_path WITHOUT agc resolve --save must NOT award E on Check 3!
+        unpaired_trace = _trace([
+            _evt(1, tool_name="read_file", target_path="/abs/skills/agc-integration/SKILL.md"),
+            _evt(2, event_type="governance_cli", tool_name="run_command", command="agc resolve --task-json '{}'", exit_code=0, agc_payload=_resolved_payload(task_id="t-raw", policy_docs=[])),
+            _evt(3, tool_name="write_file", target_path=str(snap_path)),
+            _evt(4, tool_name="read_file", target_path="/gov/skills/workflow-routing/SKILL.md"),
+            _evt(5, tool_name="read_file", target_path="/gov/skills/engineering-quality/SKILL.md"),
+            _evt(6, tool_name="write_file", target_path="/tmp/ws/feature.py"),
+        ])
+        unpaired_report = analyze_trace(unpaired_trace, state_path=snap_path)
+        self.assertEqual(_opp_by_id(unpaired_report)["snapshot_persistence"]["status"], "M")
+
+        md = render_markdown_report(unpaired_report)
+        self.assertIn("Task / Work Package", md)
+        self.assertIn("Workflow Stages", md)
+        self.assertIn("snapshot_persistence", md)  # deviation surfaced prominently
+        self.assertNotIn("evt-0004", md)  # normal tool call not dumped node-by-node
+
+        # Raw non-AGC write session -> Check 1 U (NO_AGC_TRIGGER_OBSERVED_ON_WRITES).
+        raw_write_trace = _trace([_evt(1, tool_name="write_file", target_path="/tmp/ws/a.py")])
+        rw_report = analyze_trace(raw_write_trace)
+        self.assertEqual(_opp_by_id(rw_report)["integration_skill_read"]["status"], "U")
+        self.assertEqual(_opp_by_id(rw_report)["integration_skill_read"]["reason_code"], "NO_AGC_TRIGGER_OBSERVED_ON_WRITES")
+
+    def test_governance_neutral_four_profiles_and_100_task_math(self) -> None:
+        from agc_core.analytics import aggregate_reports, analyze_trace
+
+        # Minimal skills_only profile without work_class/harness -> resolved_workflows_read == NA.
+        skills_only_res = _resolved_payload(task_id="notes", work_class=None, harness=None, workflows=[], governance_mode="skills_only", catalog_schema="agc-catalog/v2", profile_id="skills-only")
+        trace = _trace([
+            _evt(1, tool_name="read_file", target_path="/abs/skills/agc-integration/SKILL.md"),
+            _evt(2, event_type="governance_cli", tool_name="run_command", command="agc resolve --task-json '{\"task_id\":\"notes\"}'", exit_code=0, agc_payload=skills_only_res),
+            _evt(3, tool_name="read_file", target_path="/gov/skills/engineering-quality/SKILL.md"),
+        ])
+        report = analyze_trace(trace)
+        by_id = _opp_by_id(report)
+        self.assertEqual(by_id["resolved_workflows_read"]["status"], "NA")
+        self.assertEqual(by_id["cross_harness_reverification"]["status"], "AU")
+        self.assertEqual(by_id["cross_harness_reverification"]["reason_code"], "SAVED_HARNESS_UNAVAILABLE")
+
+        # Verify exact D0 §7.4 reference vector: A=60, NA=40, AU=0, E=54, M=4, U=2.
+        synthetic_reports = [
+            {
+                "report_unit": {"task_id": "batch"},
+                "opportunities": (
+                    [{"id": f"e-{i}", "stage": "s", "status": "E"} for i in range(54)]
+                    + [{"id": f"m-{i}", "stage": "s", "status": "M"} for i in range(4)]
+                    + [{"id": f"u-{i}", "stage": "s", "status": "U"} for i in range(2)]
+                    + [{"id": f"na-{i}", "stage": "s", "status": "NA"} for i in range(40)]
+                ),
+            }
+        ]
+        agg = aggregate_reports(synthetic_reports)
+        self.assertEqual(agg["counts"], {"total": 100, "A": 60, "E": 54, "M": 4, "U": 2, "NA": 40, "AU": 0})
+        self.assertEqual(agg["metrics"]["confirmed_execution_rate"], 0.9)
+        self.assertEqual(agg["metrics"]["confirmed_miss_rate"], 0.0667)
+        self.assertEqual(agg["metrics"]["unknown_rate"], 0.0333)
+        self.assertEqual(agg["metrics"]["evidence_coverage_rate"], 0.9667)
+
+    def test_cli_trace_and_analyze_modes_and_example_checkpack(self) -> None:
+        from contextlib import redirect_stdout
+        import io
+        from agc_core import cli
+
+        repo_root = Path(__file__).resolve().parents[1]
+        example_lib = repo_root / "examples" / "library"
+        example_checks = repo_root / "examples" / "analytics" / "example-dev-checks.json"
+
+        # Resolve and save a real snapshot using example library so Verified Mode can load_state it.
+        snap_path = self.tmp / "cli-task.json"
+        task_json = json.dumps({"task_id": "cli-t1", "work_class": "development", "domains": ["software-development"], "harness": "agy"})
+        with redirect_stdout(io.StringIO()):
+            res_code = cli.main(["--library", str(example_lib), "resolve", "--task-json", task_json, "--save", str(snap_path)])
+        self.assertEqual(res_code, 0)
+
+        log_path = self.tmp / "cli_transcript.jsonl"
+        log_records = [
+            {"type": "PLANNER_RESPONSE", "step_index": 1, "tool_calls": [
+                {"name": "read_file", "args": {"Path": json.dumps("/abs/skills/agc-integration/SKILL.md")}},
+                {"name": "write_file", "args": {"Path": json.dumps("/tmp/ws/f.py")}},
+            ]},
+            {"type": "GENERIC", "step_index": 2, "status": "DONE", "content": "1: ok"},
+            {"type": "GENERIC", "step_index": 3, "status": "DONE", "content": "ok"},
+        ]
+        log_path.write_text("\n".join(json.dumps(r) for r in log_records) + "\n", encoding="utf-8")
+
+        # 1. agc trace without --library -> exit 0, valid agc-trace/v1.
+        buf_trace = io.StringIO()
+        with redirect_stdout(buf_trace):
+            c_trace = cli.main(["trace", "--input", str(log_path), "--redact-paths"])
+        self.assertEqual(c_trace, 0)
+        self.assertEqual(json.loads(buf_trace.getvalue())["schema"], "agc-trace/v1")
+
+        # 2. agc analyze Raw Offline Mode with --state (no --library; tests R3_MIN-1 assert ordering).
+        buf_raw = io.StringIO()
+        with redirect_stdout(buf_raw):
+            c_raw = cli.main(["analyze", "--input", str(log_path), "--state", str(snap_path), "--checks", str(example_checks)])
+        self.assertEqual(c_raw, 0)
+        raw_rep = json.loads(buf_raw.getvalue())
+        self.assertFalse(raw_rep["resolved"]["state_verified"])
+
+        # 3. agc analyze Markdown output.
+        buf_md = io.StringIO()
+        with redirect_stdout(buf_md):
+            c_md = cli.main(["analyze", "--input", str(log_path), "--checks", str(example_checks), "--output-format", "markdown"])
+        self.assertEqual(c_md, 0)
+        self.assertIn("## Task / Work Package Summary", buf_md.getvalue())
+
+        # 4. agc --library ... analyze Verified Mode with --state -> state_verified: true.
+        buf_ver = io.StringIO()
+        with redirect_stdout(buf_ver):
+            c_ver = cli.main(["--library", str(example_lib), "analyze", "--input", str(log_path), "--state", str(snap_path)])
+        self.assertEqual(c_ver, 0)
+        ver_rep = json.loads(buf_ver.getvalue())
+        self.assertTrue(ver_rep["resolved"]["state_verified"])
+
+    def test_token_usage_metadata_surfacing_observed_and_unknown(self) -> None:
+        from agc_core.analytics import analyze_trace, render_markdown_report
+
+        unk_report = analyze_trace(_trace([_evt(1, event_type="user_input", text_preview="hi")]))
+        self.assertEqual(unk_report["observed"]["token_usage"]["status"], "unknown")
+        self.assertIn("UNKNOWN", render_markdown_report(unk_report))
+
+        obs_trace = _trace([_evt(1, event_type="user_input", text_preview="hi")])
+        obs_trace["session"]["token_usage"] = {
+            "status": "observed",
+            "source": "native_log_metadata",
+            "input_tokens": 500,
+            "output_tokens": 75,
+            "cache_read_tokens": 200,
+            "turns_with_usage": 1,
+        }
+        obs_report = analyze_trace(obs_trace)
+        self.assertEqual(obs_report["observed"]["token_usage"]["input_tokens"], 500)
+        md = render_markdown_report(obs_report)
+        self.assertIn("input=500", md)
+        self.assertIn("native_log_metadata", md)
+
+
+if __name__ == "__main__":
+    unittest.main()

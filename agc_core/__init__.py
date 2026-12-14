@@ -35,6 +35,20 @@ from .resolver import (
     parse_source_roots,
     resolve_task,
 )
+from .analytics import (
+    CHECKS_SCHEMA,
+    REPORT_SCHEMA,
+    aggregate_reports,
+    analyze_trace,
+    load_checkpack,
+    render_markdown_report,
+)
+from .trace_adapter import (
+    SUPPORTED_TRACE_FORMATS,
+    TRACE_SCHEMA,
+    load_trace,
+    write_trace,
+)
 from .skills_manager import (
     adopt_skill,
     inspect_skill,
@@ -51,14 +65,20 @@ __version__ = "0.1.0"
 
 __all__ = [
     "ADVISORY_NOTE",
+    "CHECKS_SCHEMA",
     "HARNESS_TOKENS",
     "LOCKFILE_SCHEMA",
+    "REPORT_SCHEMA",
     "STATE_SCHEMA",
     "SUPPORTED_ADAPTERS",
+    "SUPPORTED_TRACE_FORMATS",
+    "TRACE_SCHEMA",
     "WORK_CLASSES",
     "AgcBlockedError",
     "__version__",
     "adopt_skill",
+    "aggregate_reports",
+    "analyze_trace",
     "check_entry_wiring",
     "compute_package_hash",
     "default_backup_root",
@@ -73,8 +93,10 @@ __all__ = [
     "is_executable_file",
     "list_skills",
     "load_catalog",
+    "load_checkpack",
     "load_lockfile",
     "load_state",
+    "load_trace",
     "load_verifications_store",
     "locate_adapter",
     "normalize_harness",
@@ -82,6 +104,7 @@ __all__ = [
     "preview_adapter",
     "public_preview_payload",
     "render_adapter",
+    "render_markdown_report",
     "resolve_task",
     "restore_adapter",
     "rollback_skill",
@@ -90,4 +113,5 @@ __all__ = [
     "update_skill",
     "verify_adapter",
     "verify_skills",
+    "write_trace",
 ]

@@ -8,6 +8,7 @@ from pathlib import Path
 import sys
 from typing import Any
 
+from .analytics import aggregate_reports, analyze_trace, load_checkpack, render_markdown_report
 from .config_adapter import (
     default_backup_root,
     deploy_adapter,
@@ -19,7 +20,8 @@ from .config_adapter import (
     restore_adapter,
     verify_adapter,
 )
-from .resolver import AgcBlockedError, discover_skills, load_state, normalize_harness, parse_source_roots, resolve_task
+from .resolver import AgcBlockedError, discover_skills, load_catalog, load_state, normalize_harness, parse_source_roots, resolve_task
+from .trace_adapter import load_trace, write_trace
 from .skills_manager import (
     adopt_skill,
     inspect_skill,
@@ -185,6 +187,24 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ad_res.add_argument("--project-dir", type=Path, default=None, help="Fallback project dir when --backup-dir is omitted.")
     p_ad_res.add_argument("--home-dir", type=Path, default=None, help="Override user home directory.")
     p_ad_res.add_argument("--force", action="store_true", help="Allow restore even if target changed after deploy.")
+
+    _trace_fmts = ("auto", "agy_transcript", "agy_stream_json", "codex_rollout", "codex_exec_json")
+    p_tr = sub.add_parser("trace", help="Parse an explicitly specified local agent log into agc-trace/v1.")
+    p_tr.add_argument("--input", type=Path, required=True, help="Explicit local trace JSONL path.")
+    p_tr.add_argument("--harness", default=None, help="Optional harness hint (antigravity|codex).")
+    p_tr.add_argument("--format", choices=_trace_fmts, default="auto", help="Explicit log format or auto.")
+    p_tr.add_argument("--redact-paths", action="store_true", help="Replace local home directory prefixes with <HOME>.")
+    p_tr.add_argument("--output", type=Path, default=None, help="Optional JSON output file path.")
+
+    p_an = sub.add_parser("analyze", help="Run offline governance adherence analytics on local agent trace(s).")
+    p_an.add_argument("--input", action="append", type=Path, required=True, help="Explicit local trace JSONL path (repeatable).")
+    p_an.add_argument("--harness", default=None, help="Optional uniform harness hint across inputs.")
+    p_an.add_argument("--format", choices=_trace_fmts, default="auto", help="Uniform explicit format override or per-file auto.")
+    p_an.add_argument("--state", type=Path, default=None, help="Optional advisory agc-state/v1 snapshot path.")
+    p_an.add_argument("--checks", type=Path, default=None, help="Optional user agc-analytics-checks/v1 JSON path.")
+    p_an.add_argument("--output-format", choices=("json", "markdown"), default="json", help="Report output format.")
+    p_an.add_argument("--redact-paths", action="store_true", help="Replace local home directory prefixes with <HOME>.")
+    p_an.add_argument("--output", type=Path, default=None, help="Optional output file path.")
     return p
 
 
@@ -285,11 +305,94 @@ def _run_adapter_cmd(
     return 0, restore_adapter(args.backup_id, backup_dir=b_dir, force=args.force)
 
 
+def _write_text_output(text: str, output_path: Path | None) -> None:
+    if output_path is None:
+        print(text, end="" if text.endswith("\n") else "\n")
+        return
+    try:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(text if text.endswith("\n") else text + "\n", encoding="utf-8")
+    except OSError as exc:
+        raise AgcBlockedError("IO_ERROR", detail=f"Failed writing output {output_path}: {exc}", path=str(output_path)) from exc
+
+
+def _build_declared_context(
+    lib_res: Path | None,
+    roots: dict[str, Path],
+    profile_path: Path | None,
+) -> dict[str, Any] | None:
+    if lib_res is None:
+        return None
+    # Validate catalog readability via existing load_catalog and inspect schema cleanly.
+    load_catalog(lib_res, roots)
+    cat_schema = None
+    try:
+        cat_raw = json.loads((lib_res / "catalog.json").read_text(encoding="utf-8"))
+        if isinstance(cat_raw, dict):
+            cat_schema = cat_raw.get("schema")
+    except (OSError, ValueError):
+        cat_schema = None
+    prof_id = None
+    if profile_path is not None:
+        try:
+            prof_raw = json.loads(profile_path.read_text(encoding="utf-8"))
+            if isinstance(prof_raw, dict):
+                prof_id = prof_raw.get("profile_id")
+        except (OSError, ValueError):
+            prof_id = None
+    return {
+        "status": "provided",
+        "source": str(lib_res),
+        "catalog_schema": cat_schema,
+        "profile_id": prof_id,
+    }
+
+
+def _run_trace_cmd(args: argparse.Namespace) -> int:
+    payload = load_trace(
+        args.input,
+        harness=args.harness,
+        fmt=args.format,
+        redact_paths=bool(args.redact_paths),
+    )
+    if args.output is not None:
+        write_trace(payload, args.output)
+    return _emit(payload, 0)
+
+
+def _run_analyze_cmd(
+    args: argparse.Namespace,
+    lib_res: Path | None,
+    roots: dict[str, Path],
+    profile_path: Path | None,
+) -> int:
+    checks = load_checkpack(args.checks) if args.checks is not None else None
+    declared = _build_declared_context(lib_res, roots, profile_path)
+    reports = [
+        analyze_trace(
+            load_trace(inp, harness=args.harness, fmt=args.format, redact_paths=bool(args.redact_paths)),
+            state_path=args.state,
+            checks=checks,
+            declared=declared,
+            lib_dir=lib_res,
+            roots=roots or None,
+            profile_path=profile_path,
+        )
+        for inp in args.input
+    ]
+    payload: dict[str, Any] = reports[0] if len(reports) == 1 else {**aggregate_reports(reports), "reports": reports}
+    if args.output_format == "markdown":
+        _write_text_output(render_markdown_report(payload), args.output)
+        return 0
+    _write_text_output(json.dumps(payload, indent=2), args.output)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint."""
     parser = _build_parser()
     args = parser.parse_args(argv)
-    if args.cmd != "adapter" and args.library is None:
+    if args.cmd not in {"adapter", "trace", "analyze"} and args.library is None:
         parser.error("the following arguments are required: --library")
     try:
         roots = parse_source_roots(args.library, args.source_root) if args.library is not None else {}
@@ -297,6 +400,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "adapter":
             code, payload = _run_adapter_cmd(args, lib_res, profile_path=args.profile)
             return _emit(payload, code)
+        if args.cmd == "trace":
+            return _run_trace_cmd(args)
+        if args.cmd == "analyze":
+            return _run_analyze_cmd(args, lib_res, roots, args.profile)
         assert lib_res is not None
         if args.cmd == "resolve":
             raw_task = _read_task_raw(args)
