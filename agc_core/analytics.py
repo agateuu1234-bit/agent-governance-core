@@ -437,6 +437,28 @@ def _first_non_empty_dict(sources: list[dict[str, Any] | None]) -> dict[str, Any
     return {}
 
 
+def _check_single_asset_ref(ref: Any, resolved_roots: dict[str, Path]) -> str:
+    if not isinstance(ref, dict):
+        return "unverifiable"
+    if ref.get("exists") is False and ref.get("required") is False:
+        return "skip"
+    expected = ref.get("sha256")
+    rel = ref.get("rel_path")
+    src = ref.get("source_root") or "library"
+    if not (isinstance(expected, str) and expected and isinstance(rel, str) and rel and src in resolved_roots):
+        return "unverifiable"
+    base = resolved_roots[src]
+    try:
+        target = (base / rel).resolve()
+        if not target.is_relative_to(base) or not target.is_file():
+            return "mismatch"
+        if hashlib.sha256(target.read_bytes()).hexdigest() != expected:
+            return "mismatch"
+    except OSError:
+        return "mismatch"
+    return "ok"
+
+
 def _verify_resolved_asset_hashes(
     refs: list[Any],
     *,
@@ -448,25 +470,18 @@ def _verify_resolved_asset_hashes(
     root_map = dict(roots or {"library": lib_dir})
     resolved_roots = {k: v.resolve() for k, v in root_map.items()}
     checked = 0
+    unverifiable = 0
     for ref in refs:
-        if not isinstance(ref, dict):
-            continue
-        expected = ref.get("sha256")
-        rel = ref.get("rel_path")
-        src = ref.get("source_root") or "library"
-        if not (isinstance(expected, str) and expected and isinstance(rel, str) and rel and src in resolved_roots):
-            continue
-        base = resolved_roots[src]
-        try:
-            target = (base / rel).resolve()
-            if not target.is_relative_to(base) or not target.is_file():
-                return "mismatch"
-            if hashlib.sha256(target.read_bytes()).hexdigest() != expected:
-                return "mismatch"
-        except OSError:
+        verdict = _check_single_asset_ref(ref, resolved_roots)
+        if verdict == "mismatch":
             return "mismatch"
-        checked += 1
-    return "matched" if checked > 0 else "unverifiable"
+        if verdict == "unverifiable":
+            unverifiable += 1
+        elif verdict == "ok":
+            checked += 1
+    if checked > 0 and unverifiable == 0:
+        return "matched"
+    return "partial" if checked > 0 else "unverifiable"
 
 
 def _select_authoritative_sources(
@@ -543,7 +558,7 @@ def _build_resolved(
         scan, state_verified=state_verified, state_load_stdout=state_load_stdout, snapshot_meta=snapshot_meta, state_path=state_path
     )
     load_inner = (last_load or {}).get("state") if isinstance((last_load or {}).get("state"), dict) else {}
-    asset_hash_status = "matched" if state_verified else _verify_resolved_asset_hashes(
+    asset_hash_status = _verify_resolved_asset_hashes(
         workflows + req_skills + sel_skills + policy_docs, lib_dir=lib_dir, roots=roots
     )
 
@@ -606,7 +621,7 @@ def _assess_historical_correlation(declared: dict[str, Any], resolved: dict[str,
         )
 
     if declared.get("status") == "unknown":
-        return "aligned", _opp(
+        return "not_provided", _opp(
             "historical_governance_correlation",
             "Historical governance and task correlation",
             "startup_resolution",
@@ -624,7 +639,7 @@ def _assess_historical_correlation(declared: dict[str, Any], resolved: dict[str,
             detail="Analysis-time governance content/version/profile differs from execution-time resolved governance.",
         )
 
-    if not resolved["had_resolve"] and not resolved["had_load"] and not resolved.get("state_verified"):
+    if not resolved["had_resolve"] and not resolved["had_load"]:
         return "uncorrelated_current_config", _opp(
             "historical_governance_correlation",
             "Historical governance and task correlation",
@@ -636,10 +651,11 @@ def _assess_historical_correlation(declared: dict[str, Any], resolved: dict[str,
 
     decl_psha = declared.get("profile_sha256")
     res_psha = resolved.get("profile_sha256")
+    profile_ok = (not decl_psha) or (decl_psha == res_psha)
     has_hash_proof = (
-        bool(resolved.get("state_verified") and resolved.get("governance_current") is not False)
-        or resolved.get("asset_hash_verification") == "matched"
-        or (bool(decl_psha) and decl_psha == res_psha)
+        resolved.get("asset_hash_verification") == "matched"
+        and bool(resolved.get("policy_docs_known"))
+        and profile_ok
     )
     if has_hash_proof:
         return "aligned", _opp(

@@ -898,6 +898,118 @@ class AnalyticsTests(unittest.TestCase):
         self.assertIn("coverage=1/2 (0.5)", tok_md)
         self.assertIn("accounting=sum_of_per_turn_usage", tok_md)
 
+    def test_pr15_final_closure_asset_hash_completeness_correlation_and_not_provided(self) -> None:
+        from agc_core.analytics import _verify_resolved_asset_hashes, analyze_trace, render_markdown_report
+        from agc_core.resolver import resolve_task
+
+        repo_root = Path(__file__).resolve().parents[1]
+        example_lib = repo_root / "examples" / "library"
+        _, real_res = resolve_task(
+            example_lib,
+            {"library": example_lib},
+            json.dumps({"task_id": "t-final", "work_class": "development", "domains": ["software-development"], "harness": "agy"}),
+        )
+        decl_lib = {"status": "provided", "source": str(example_lib), "catalog_schema": "agc-catalog/v1", "profile_id": None}
+
+        # 1a. Partial verification: 1 matched workflow + 1 skill missing sha256 -> "partial" -> U HISTORICAL_GOVERNANCE_UNVERIFIED.
+        partial_refs = [real_res["workflows"][0], {"name": "sk-no-hash", "path": "/gov/sk.md"}]
+        self.assertEqual(_verify_resolved_asset_hashes(partial_refs, lib_dir=example_lib, roots={"library": example_lib}), "partial")
+        res_partial = copy.deepcopy(real_res)
+        res_partial["required_skills"] = list(real_res.get("required_skills", [])) + [{"name": "sk-no-hash", "path": "/gov/sk.md"}]
+        rep_partial = analyze_trace(
+            _trace([_evt(1, event_type="governance_cli", tool_name="run_command", command="agc resolve", exit_code=0, agc_payload=res_partial)]),
+            declared=decl_lib,
+            lib_dir=example_lib,
+        )
+        self.assertEqual(rep_partial["resolved"]["asset_hash_verification"], "partial")
+        self.assertEqual(rep_partial["declared"]["correlation_status"], "unverified_content_version")
+        self.assertEqual(_opp_by_id(rep_partial)["historical_governance_correlation"]["status"], "U")
+        self.assertEqual(_opp_by_id(rep_partial)["historical_governance_correlation"]["reason_code"], "HISTORICAL_GOVERNANCE_UNVERIFIED")
+
+        # 1b. Unverifiable ref followed by tampered sha256 ref must still detect "mismatch" -> U GOVERNANCE_VERSION_MISMATCH.
+        tampered_after_unverifiable = copy.deepcopy(real_res)
+        tampered_after_unverifiable["selected_skills"] = [{"name": "sk-no-hash", "path": "/gov/sk.md"}]
+        tampered_after_unverifiable["workflows"][0]["sha256"] = "0" * 64
+        self.assertEqual(
+            _verify_resolved_asset_hashes(
+                tampered_after_unverifiable["selected_skills"] + tampered_after_unverifiable["workflows"],
+                lib_dir=example_lib,
+                roots={"library": example_lib},
+            ),
+            "mismatch",
+        )
+        rep_tamp = analyze_trace(
+            _trace([_evt(1, event_type="governance_cli", tool_name="run_command", command="agc resolve", exit_code=0, agc_payload=tampered_after_unverifiable)]),
+            declared=decl_lib,
+            lib_dir=example_lib,
+        )
+        self.assertEqual(rep_tamp["resolved"]["asset_hash_verification"], "mismatch")
+        self.assertEqual(rep_tamp["declared"]["correlation_status"], "version_mismatch")
+        self.assertEqual(_opp_by_id(rep_tamp)["historical_governance_correlation"]["reason_code"], "GOVERNANCE_VERSION_MISMATCH")
+
+        # 1c. Optional non-existent policy doc skipped cleanly -> "matched"; required non-existent policy doc -> "partial" -> U.
+        opt_missing = {"id": "opt", "required": False, "exists": False, "sha256": None}
+        req_missing = {"id": "req", "required": True, "exists": False, "sha256": None}
+        self.assertEqual(_verify_resolved_asset_hashes([real_res["workflows"][0], opt_missing], lib_dir=example_lib, roots={"library": example_lib}), "matched")
+        self.assertEqual(_verify_resolved_asset_hashes([real_res["workflows"][0], req_missing], lib_dir=example_lib, roots={"library": example_lib}), "partial")
+
+        # 2a. profile_sha256 match alone without verified asset hashes -> U HISTORICAL_GOVERNANCE_UNVERIFIED.
+        rep_prof_only = analyze_trace(
+            _trace([
+                _evt(
+                    1,
+                    event_type="governance_cli",
+                    tool_name="run_command",
+                    command="agc resolve",
+                    exit_code=0,
+                    agc_payload={
+                        **_resolved_payload(task_id="t-prof-only", catalog_schema="agc-catalog/v1", governance_mode="profile_v1", profile_id="prof-a"),
+                        "profile_sha256": "deadbeef",
+                    },
+                ),
+            ]),
+            declared={"status": "provided", "source": "lib", "catalog_schema": "agc-catalog/v1", "profile_id": "prof-a", "profile_sha256": "deadbeef"},
+        )
+        self.assertEqual(rep_prof_only["declared"]["correlation_status"], "unverified_content_version")
+        self.assertEqual(_opp_by_id(rep_prof_only)["historical_governance_correlation"]["status"], "U")
+        self.assertEqual(_opp_by_id(rep_prof_only)["historical_governance_correlation"]["reason_code"], "HISTORICAL_GOVERNANCE_UNVERIFIED")
+
+        # 2b & 2c. External state_verified=True must NOT mask tampered trace asset hashes OR zero in-trace resolve/load.
+        snap_path = self.tmp / "t-final.json"
+        resolve_task(
+            example_lib,
+            {"library": example_lib},
+            json.dumps({"task_id": "t-final", "work_class": "development", "domains": ["software-development"], "harness": "agy"}),
+            save_path=snap_path,
+        )
+        tampered_trace_res = copy.deepcopy(real_res)
+        tampered_trace_res["workflows"][0]["sha256"] = "0" * 64
+        rep_state_mask = analyze_trace(
+            _trace([_evt(1, event_type="governance_cli", tool_name="run_command", command="agc resolve", exit_code=0, agc_payload=tampered_trace_res)]),
+            state_path=snap_path,
+            lib_dir=example_lib,
+            declared=decl_lib,
+        )
+        self.assertTrue(rep_state_mask["resolved"]["state_verified"])
+        self.assertEqual(rep_state_mask["resolved"]["asset_hash_verification"], "mismatch")
+        self.assertEqual(rep_state_mask["declared"]["correlation_status"], "version_mismatch")
+        self.assertEqual(_opp_by_id(rep_state_mask)["historical_governance_correlation"]["reason_code"], "GOVERNANCE_VERSION_MISMATCH")
+
+        rep_state_no_trace_res = analyze_trace(_trace([]), state_path=snap_path, lib_dir=example_lib, declared=decl_lib)
+        self.assertTrue(rep_state_no_trace_res["resolved"]["state_verified"])
+        self.assertEqual(rep_state_no_trace_res["declared"]["correlation_status"], "uncorrelated_current_config")
+        self.assertEqual(_opp_by_id(rep_state_no_trace_res)["historical_governance_correlation"]["status"], "U")
+        self.assertEqual(_opp_by_id(rep_state_no_trace_res)["historical_governance_correlation"]["reason_code"], "HISTORICAL_GOVERNANCE_UNCORRELATED")
+
+        # 3. No external declared config -> correlation_status="not_provided", NA NO_EXTERNAL_DECLARED_CONFIG, Markdown shows not_provided.
+        rep_no_decl = analyze_trace(_trace([_evt(1, event_type="user_input", text_preview="hi")]))
+        self.assertEqual(rep_no_decl["declared"]["correlation_status"], "not_provided")
+        self.assertEqual(_opp_by_id(rep_no_decl)["historical_governance_correlation"]["status"], "NA")
+        self.assertEqual(_opp_by_id(rep_no_decl)["historical_governance_correlation"]["reason_code"], "NO_EXTERNAL_DECLARED_CONFIG")
+        md_no_decl = render_markdown_report(rep_no_decl)
+        self.assertIn("**Declared Correlation:** `not_provided`", md_no_decl)
+        self.assertNotIn("**Declared Correlation:** `aligned`", md_no_decl)
+
 
 if __name__ == "__main__":
     unittest.main()
