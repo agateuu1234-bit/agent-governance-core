@@ -373,10 +373,15 @@ class TraceAdapterTests(unittest.TestCase):
             {
                 "status": "observed",
                 "source": "native_log_metadata",
+                "accounting": "sum_of_per_turn_usage",
+                "scope": "session_api_total_not_agc_overhead",
                 "input_tokens": 1250,
                 "output_tokens": 200,
                 "cache_read_tokens": 1300,
                 "turns_with_usage": 2,
+                "turns_total": 2,
+                "coverage_ratio": 1.0,
+                "checkpoint_turns_excluded": 0,
             },
         )
         self.assertNotIn("secret internal reasoning", json.dumps(t_obs))
@@ -401,10 +406,15 @@ class TraceAdapterTests(unittest.TestCase):
             {
                 "status": "observed",
                 "source": "native_log_metadata",
+                "accounting": "terminal_result_summary",
+                "scope": "session_api_total_not_agc_overhead",
                 "input_tokens": 300,
                 "output_tokens": 40,
                 "cache_read_tokens": 120,
                 "turns_with_usage": 1,
+                "turns_total": 1,
+                "coverage_ratio": 1.0,
+                "checkpoint_turns_excluded": 0,
             },
         )
 
@@ -423,12 +433,48 @@ class TraceAdapterTests(unittest.TestCase):
             {
                 "status": "unknown",
                 "source": None,
+                "accounting": None,
+                "scope": "session_api_total_not_agc_overhead",
                 "input_tokens": None,
                 "output_tokens": None,
                 "cache_read_tokens": None,
                 "turns_with_usage": 0,
+                "turns_total": 1,
+                "coverage_ratio": None,
+                "checkpoint_turns_excluded": 0,
             },
         )
+
+        # 4. Partial turn coverage, missing cache_read_tokens -> None (never 0), CHECKPOINT emitted & excluded from sum
+        partial_cp = self.tmp / "partial_checkpoint_usage.jsonl"
+        _write_jsonl(
+            partial_cp,
+            [
+                {"type": "PLANNER_RESPONSE", "step_index": 1, "input_tokens": 400, "output_tokens": 50, "content": "Step 1"},
+                {"type": "CHECKPOINT", "step_index": 2, "input_tokens": 9000, "output_tokens": 500, "cache_read_tokens": 10000, "content": "Compact"},
+                {"type": "PLANNER_RESPONSE", "step_index": 3, "status": "DONE", "content": "Step 3 without usage"},
+            ],
+        )
+        t_part = load_trace(partial_cp)
+        self.assertEqual(
+            t_part["session"]["token_usage"],
+            {
+                "status": "observed",
+                "source": "native_log_metadata",
+                "accounting": "sum_of_per_turn_usage",
+                "scope": "session_api_total_not_agc_overhead",
+                "input_tokens": 400,
+                "output_tokens": 50,
+                "cache_read_tokens": None,
+                "turns_with_usage": 1,
+                "turns_total": 2,
+                "coverage_ratio": 0.5,
+                "checkpoint_turns_excluded": 1,
+            },
+        )
+        cp_evts = [e for e in t_part["events"] if e.get("raw_tool_name") == "CHECKPOINT"]
+        self.assertEqual(len(cp_evts), 1)
+        self.assertEqual(cp_evts[0]["event_type"], "system_note")
 
     def test_unpaired_transcript_tool_call_marked_unobserved_and_plain_text_not_truncated(self) -> None:
         from agc_core.trace_adapter import load_trace

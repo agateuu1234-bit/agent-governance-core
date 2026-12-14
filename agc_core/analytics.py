@@ -8,6 +8,7 @@ Subagents strictly as on-demand provenance without fabricating child behavior.
 from __future__ import annotations
 
 import errno
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -138,23 +139,37 @@ def _default_token_usage() -> dict[str, Any]:
     return {
         "status": "unknown",
         "source": None,
+        "accounting": None,
+        "scope": "session_api_total_not_agc_overhead",
         "input_tokens": None,
         "output_tokens": None,
         "cache_read_tokens": None,
         "turns_with_usage": 0,
+        "turns_total": 0,
+        "coverage_ratio": None,
+        "checkpoint_turns_excluded": 0,
     }
 
 
 def _normalize_token_usage(raw_usage: Any) -> dict[str, Any]:
     if not isinstance(raw_usage, dict) or raw_usage.get("status") != "observed":
-        return _default_token_usage()
+        base = _default_token_usage()
+        if isinstance(raw_usage, dict):
+            base["turns_total"] = int(raw_usage.get("turns_total") or 0)
+            base["checkpoint_turns_excluded"] = int(raw_usage.get("checkpoint_turns_excluded") or 0)
+        return base
     return {
         "status": "observed",
         "source": raw_usage.get("source") or "native_log_metadata",
+        "accounting": raw_usage.get("accounting"),
+        "scope": raw_usage.get("scope") or "session_api_total_not_agc_overhead",
         "input_tokens": raw_usage.get("input_tokens"),
         "output_tokens": raw_usage.get("output_tokens"),
         "cache_read_tokens": raw_usage.get("cache_read_tokens"),
         "turns_with_usage": int(raw_usage.get("turns_with_usage") or 0),
+        "turns_total": int(raw_usage.get("turns_total") or 0),
+        "coverage_ratio": raw_usage.get("coverage_ratio"),
+        "checkpoint_turns_excluded": int(raw_usage.get("checkpoint_turns_excluded") or 0),
     }
 
 
@@ -303,6 +318,9 @@ def _scan_agc_invocations(observed: dict[str, Any]) -> dict[str, Any]:
     last_resolve: dict[str, Any] | None = None
     last_load: dict[str, Any] | None = None
     last_resolution_seq = 0
+    latest_kind: str | None = None
+    resolve_history: list[tuple[int, str | None]] = []
+    unrecovered_perm_ref: Any = None
     any_truncated_agc = False
     had_truncated_resolve = False
     final_status: str | None = None
@@ -318,21 +336,31 @@ def _scan_agc_invocations(observed: dict[str, Any]) -> dict[str, Any]:
             continue
         status = str(payload.get("status", "")).upper()
         reason = str(payload.get("reason", "")).upper()
-        if not (status == "BLOCKED" and reason == "PERMISSION_DENIED"):
+        if status == "BLOCKED" and reason == "PERMISSION_DENIED":
+            unrecovered_perm_ref = inv["evidence_ref"]
+        else:
             final_status = status or final_status
             if reason:
                 final_reason = reason
-        if status == "RESOLVED":
-            last_resolve = payload
+        if status in {"RESOLVED", "LOADED"}:
+            unrecovered_perm_ref = None
             last_resolution_seq = int(inv["seq"])
-        elif status == "LOADED":
-            last_load = payload
-            last_resolution_seq = int(inv["seq"])
+            if status == "RESOLVED":
+                last_resolve = payload
+                latest_kind = "resolve"
+                tid = payload.get("task_id")
+                resolve_history.append((int(inv["seq"]), str(tid) if tid else None))
+            else:
+                last_load = payload
+                latest_kind = "load"
 
     return {
         "last_resolve": last_resolve,
         "last_load": last_load,
+        "latest_kind": latest_kind,
         "last_resolution_seq": last_resolution_seq,
+        "resolve_history": resolve_history,
+        "unrecovered_perm_ref": unrecovered_perm_ref,
         "any_truncated_agc": any_truncated_agc,
         "had_truncated_resolve": had_truncated_resolve,
         "final_status": final_status,
@@ -409,6 +437,83 @@ def _first_non_empty_dict(sources: list[dict[str, Any] | None]) -> dict[str, Any
     return {}
 
 
+def _verify_resolved_asset_hashes(
+    refs: list[Any],
+    *,
+    lib_dir: Path | None,
+    roots: dict[str, Path] | None,
+) -> str:
+    if lib_dir is None:
+        return "unverifiable"
+    root_map = dict(roots or {"library": lib_dir})
+    resolved_roots = {k: v.resolve() for k, v in root_map.items()}
+    checked = 0
+    for ref in refs:
+        if not isinstance(ref, dict):
+            continue
+        expected = ref.get("sha256")
+        rel = ref.get("rel_path")
+        src = ref.get("source_root") or "library"
+        if not (isinstance(expected, str) and expected and isinstance(rel, str) and rel and src in resolved_roots):
+            continue
+        base = resolved_roots[src]
+        try:
+            target = (base / rel).resolve()
+            if not target.is_relative_to(base) or not target.is_file():
+                return "mismatch"
+            if hashlib.sha256(target.read_bytes()).hexdigest() != expected:
+                return "mismatch"
+        except OSError:
+            return "mismatch"
+        checked += 1
+    return "matched" if checked > 0 else "unverifiable"
+
+
+def _select_authoritative_sources(
+    scan: dict[str, Any],
+    state_load_stdout: dict[str, Any] | None,
+    snapshot_meta: dict[str, Any] | None,
+) -> tuple[list[dict[str, Any] | None], list[dict[str, Any] | None], dict[str, Any]]:
+    last_resolve = scan["last_resolve"]
+    last_load = scan["last_load"]
+    kind = scan["latest_kind"]
+    if kind == "load" and isinstance(last_load, dict):
+        inner = last_load.get("state") if isinstance(last_load.get("state"), dict) else {}
+        return [last_load, inner], [last_load], last_load
+    if kind == "resolve" and isinstance(last_resolve, dict):
+        return [last_resolve], [last_resolve], last_resolve
+    return [state_load_stdout, snapshot_meta], [state_load_stdout, snapshot_meta], {}
+
+
+def _first_bool_field(sources: list[dict[str, Any] | None], key: str) -> bool | None:
+    for src in sources:
+        if isinstance(src, dict) and isinstance(src.get(key), bool):
+            return bool(src[key])
+    return None
+
+
+def _build_resolved_status_fields(
+    scan: dict[str, Any],
+    *,
+    state_verified: bool,
+    state_load_stdout: dict[str, Any] | None,
+    snapshot_meta: dict[str, Any] | None,
+    state_path: Path | None,
+) -> dict[str, Any]:
+    v_status, v_reason, v_error = _verified_state_overlay(state_load_stdout, state_verified, state_path)
+    fallback = "LOADED" if state_verified else ("RESOLVED_FROM_RAW_SNAPSHOT" if snapshot_meta else "NONE")
+    final_status = v_status if v_status in {"BLOCKED", "DRIFTED"} else (scan["final_status"] or v_status)
+    res_ok = bool((scan["last_load"] or scan["last_resolve"] or state_verified) and not scan["any_truncated_agc"] and v_error is None)
+    return {
+        "status": final_status or fallback,
+        "final_agc_status": final_status,
+        "final_agc_reason": v_reason or scan["final_reason"],
+        "verified_state_error": v_error,
+        "resolution_complete": res_ok,
+        "governance_current": _first_bool_field([state_load_stdout, scan["last_load"]], "governance_current"),
+    }
+
+
 def _build_resolved(
     observed: dict[str, Any],
     *,
@@ -424,57 +529,70 @@ def _build_resolved(
         state_path=state_path, lib_dir=lib_dir, roots=roots, profile_path=profile_path
     )
 
-    primary = _first_non_empty_dict([last_load, last_resolve, state_load_stdout, snapshot_meta])
-    raw_inner = primary.get("state")
-    state_inner = raw_inner if isinstance(raw_inner, dict) else {}
-    meta_src = _first_non_empty_dict([last_load, last_resolve, state_load_stdout])
-    policy_docs_known, policy_docs = _first_list_field([last_load, last_resolve, state_load_stdout, snapshot_meta], "policy_docs")
+    auth_sources, meta_sources, latest_payload = _select_authoritative_sources(scan, state_load_stdout, snapshot_meta)
+    policy_docs_known, policy_docs = _first_list_field(meta_sources, "policy_docs")
+    workflows = _first_non_empty_list(auth_sources, "workflows")
+    req_skills = _first_non_empty_list(auth_sources, "required_skills")
+    sel_skills = _first_non_empty_list(auth_sources, "selected_skills")
 
     saved_harness = (
         _first_non_empty_value([last_load, state_load_stdout], "saved_harness")
         or _first_non_empty_value([snapshot_meta, last_resolve], "harness")
     )
-    v_status, v_reason, v_error = _verified_state_overlay(state_load_stdout, state_verified, state_path)
-    fallback_status = "LOADED" if state_verified else ("RESOLVED_FROM_RAW_SNAPSHOT" if snapshot_meta else "NONE")
-    trace_res_src = _first_non_empty_dict([last_load, last_resolve])
+    st_fields = _build_resolved_status_fields(
+        scan, state_verified=state_verified, state_load_stdout=state_load_stdout, snapshot_meta=snapshot_meta, state_path=state_path
+    )
     load_inner = (last_load or {}).get("state") if isinstance((last_load or {}).get("state"), dict) else {}
-    final_status = v_status if v_status in {"BLOCKED", "DRIFTED"} else (scan["final_status"] or v_status)
-    final_reason = v_reason or scan["final_reason"]
-    res_complete = bool((last_load or last_resolve or state_verified) and not scan["any_truncated_agc"] and v_error is None)
+    asset_hash_status = "matched" if state_verified else _verify_resolved_asset_hashes(
+        workflows + req_skills + sel_skills + policy_docs, lib_dir=lib_dir, roots=roots
+    )
 
     return {
-        "status": final_status or fallback_status,
-        "final_agc_status": final_status,
-        "final_agc_reason": final_reason,
-        "task_id": _first_non_empty_value([primary, state_inner, snapshot_meta], "task_id"),
-        "work_class": _first_non_empty_value([primary, state_inner, snapshot_meta], "work_class"),
-        "catalog_schema": meta_src.get("catalog_schema"),
-        "governance_mode": meta_src.get("governance_mode"),
-        "profile_id": meta_src.get("profile_id"),
+        **st_fields,
+        "task_id": _first_non_empty_value(auth_sources, "task_id"),
+        "work_class": _first_non_empty_value(auth_sources, "work_class"),
+        "catalog_schema": _first_non_empty_value(meta_sources, "catalog_schema"),
+        "governance_mode": _first_non_empty_value(meta_sources, "governance_mode"),
+        "profile_id": _first_non_empty_value(meta_sources, "profile_id"),
+        "profile_sha256": _first_non_empty_value(meta_sources, "profile_sha256"),
+        "asset_hash_verification": asset_hash_status,
         "policy_docs": policy_docs,
         "policy_docs_known": policy_docs_known,
-        "workflows": _first_non_empty_list([last_load, last_resolve, state_load_stdout, snapshot_meta], "workflows"),
-        "required_skills": _first_non_empty_list([last_resolve, state_inner, snapshot_meta], "required_skills"),
-        "selected_skills": _first_non_empty_list([last_resolve, state_inner, snapshot_meta], "selected_skills"),
-        "optional_skills": _first_non_empty_list([last_resolve], "optional_skills"),
+        "workflows": workflows,
+        "required_skills": req_skills,
+        "selected_skills": sel_skills,
+        "optional_skills": _first_non_empty_list(auth_sources, "optional_skills"),
         "saved_snapshot_paths": [p for _, p, _ in _collect_saved_snapshot_paths(observed)],
         "saved_harness": saved_harness,
         "state_verified": state_verified,
-        "verified_state_error": v_error,
         "raw_snapshot_task_id": snapshot_meta.get("task_id") if isinstance(snapshot_meta, dict) else None,
-        "trace_resolved_task_id": trace_res_src.get("task_id") or load_inner.get("task_id"),
+        "trace_resolved_task_id": latest_payload.get("task_id") or load_inner.get("task_id"),
         "last_resolution_seq": scan["last_resolution_seq"],
+        "latest_resolution_kind": scan["latest_kind"],
+        "resolve_history": scan["resolve_history"],
+        "harness_changed": bool(last_load.get("harness_changed")) if scan["latest_kind"] == "load" and isinstance(last_load, dict) else False,
+        "unrecovered_perm_ref": scan["unrecovered_perm_ref"],
         "had_resolve": last_resolve is not None,
         "had_load": last_load is not None,
         "had_truncated_agc_stdout": scan["any_truncated_agc"],
         "had_truncated_resolve": scan["had_truncated_resolve"],
-        "resolution_complete": res_complete,
         "is_authorization_or_pass": False,
     }
 
 
+def _has_correlation_mismatch(declared: dict[str, Any], resolved: dict[str, Any]) -> bool:
+    if isinstance(resolved.get("verified_state_error"), dict) or resolved.get("governance_current") is False:
+        return True
+    if resolved.get("asset_hash_verification") == "mismatch":
+        return True
+    cat_mismatch = bool(declared.get("catalog_schema") and resolved.get("catalog_schema") and declared["catalog_schema"] != resolved["catalog_schema"])
+    prof_mismatch = declared.get("profile_id") != resolved.get("profile_id") and (declared.get("profile_id") is not None or resolved.get("profile_id") is not None)
+    sha_mismatch = bool(declared.get("profile_sha256") and resolved.get("profile_sha256") and declared["profile_sha256"] != resolved["profile_sha256"])
+    return cat_mismatch or prof_mismatch or sha_mismatch
+
+
 def _assess_historical_correlation(declared: dict[str, Any], resolved: dict[str, Any]) -> tuple[str, dict[str, Any]]:
-    """Enforce User Constraint #4: never judge historical execution via mismatched current rules."""
+    """Enforce User Constraint #4 & Item 1: never judge history or claim alignment without content-hash proof."""
     snap_tid = resolved.get("raw_snapshot_task_id")
     trace_tid = resolved.get("trace_resolved_task_id")
     if snap_tid and trace_tid and snap_tid != trace_tid:
@@ -487,34 +605,57 @@ def _assess_historical_correlation(declared: dict[str, Any], resolved: dict[str,
             detail=f"Supplied --state task_id '{snap_tid}' does not match trace task_id '{trace_tid}'.",
         )
 
-    if declared.get("status") != "unknown" and (declared.get("catalog_schema") or declared.get("profile_id")):
-        if not resolved["had_resolve"] and not resolved["had_load"]:
-            return "uncorrelated_current_config", _opp(
-                "historical_governance_correlation",
-                "Historical governance and task correlation",
-                "startup_resolution",
-                "U",
-                "HISTORICAL_GOVERNANCE_UNCORRELATED",
-                detail="Analysis-time config supplied without execution-time resolve/load evidence in trace.",
-            )
-        cat_mismatch = declared.get("catalog_schema") and resolved.get("catalog_schema") and declared["catalog_schema"] != resolved["catalog_schema"]
-        prof_mismatch = declared.get("profile_id") != resolved.get("profile_id") and (declared.get("profile_id") is not None or resolved.get("profile_id") is not None)
-        if cat_mismatch or prof_mismatch:
-            return "version_mismatch", _opp(
-                "historical_governance_correlation",
-                "Historical governance and task correlation",
-                "startup_resolution",
-                "U",
-                "GOVERNANCE_VERSION_MISMATCH",
-                detail="Analysis-time governance version/profile differs from execution-time resolved governance.",
-            )
+    if declared.get("status") == "unknown":
+        return "aligned", _opp(
+            "historical_governance_correlation",
+            "Historical governance and task correlation",
+            "startup_resolution",
+            "NA",
+            "NO_EXTERNAL_DECLARED_CONFIG",
+        )
 
-    return "aligned", _opp(
+    if _has_correlation_mismatch(declared, resolved):
+        return "version_mismatch", _opp(
+            "historical_governance_correlation",
+            "Historical governance and task correlation",
+            "startup_resolution",
+            "U",
+            "GOVERNANCE_VERSION_MISMATCH",
+            detail="Analysis-time governance content/version/profile differs from execution-time resolved governance.",
+        )
+
+    if not resolved["had_resolve"] and not resolved["had_load"] and not resolved.get("state_verified"):
+        return "uncorrelated_current_config", _opp(
+            "historical_governance_correlation",
+            "Historical governance and task correlation",
+            "startup_resolution",
+            "U",
+            "HISTORICAL_GOVERNANCE_UNCORRELATED",
+            detail="Analysis-time config supplied without execution-time resolve/load evidence in trace.",
+        )
+
+    decl_psha = declared.get("profile_sha256")
+    res_psha = resolved.get("profile_sha256")
+    has_hash_proof = (
+        bool(resolved.get("state_verified") and resolved.get("governance_current") is not False)
+        or resolved.get("asset_hash_verification") == "matched"
+        or (bool(decl_psha) and decl_psha == res_psha)
+    )
+    if has_hash_proof:
+        return "aligned", _opp(
+            "historical_governance_correlation",
+            "Historical governance and task correlation",
+            "startup_resolution",
+            "E",
+            "CORRELATED",
+        )
+    return "unverified_content_version", _opp(
         "historical_governance_correlation",
         "Historical governance and task correlation",
         "startup_resolution",
-        "NA" if declared.get("status") == "unknown" else "E",
-        "CORRELATED" if declared.get("status") != "unknown" else "NO_EXTERNAL_DECLARED_CONFIG",
+        "U",
+        "HISTORICAL_GOVERNANCE_UNVERIFIED",
+        detail="Catalog schema / profile_id matched superficially without cryptographic content-hash or verified snapshot proof.",
     )
 
 
@@ -632,6 +773,58 @@ def _check_snapshot_persistence(observed: dict[str, Any], resolved: dict[str, An
     return _opp("snapshot_persistence", "Persist per-task snapshot (--save)", "persistence", "M", "MISSING_SNAPSHOT_SAVE", [writes[0]["evidence_ref"]])
 
 
+def _compute_read_boundary(trace: dict[str, Any], resolved: dict[str, Any]) -> tuple[int, bool]:
+    latest_seq = int(resolved.get("last_resolution_seq") or 0)
+    if latest_seq == 0:
+        return 0, False
+    cp_seqs = [
+        int(ev["seq"])
+        for ev in list(trace.get("events") or [])
+        if ev.get("event_type") == "system_note" and ev.get("raw_tool_name") == "CHECKPOINT"
+    ]
+    cp_before = max((s for s in cp_seqs if s < latest_seq), default=0)
+    if resolved.get("harness_changed"):
+        return latest_seq, True
+    cur_tid = resolved.get("task_id")
+    same_epoch_resolves = [
+        r_seq
+        for r_seq, r_tid in (resolved.get("resolve_history") or [])
+        if r_seq > cp_before and r_seq <= latest_seq and (cur_tid is None or r_tid is None or r_tid == cur_tid)
+    ]
+    if same_epoch_resolves:
+        return same_epoch_resolves[0], (cp_before > 0 or same_epoch_resolves[0] == latest_seq and resolved.get("latest_resolution_kind") == "load")
+    return latest_seq, True
+
+
+def _eval_resolved_resource_reads(
+    items: list[tuple[str, str, str | None]],
+    *,
+    single_opp_id: str | None,
+    opp_prefix: str,
+    title_prefix: str,
+    read_reason: str,
+    miss_reason: str,
+    post_load_miss_reason: str,
+    observed: dict[str, Any],
+    read_boundary: tuple[int, bool],
+    term_status: str,
+    has_trunc: bool,
+) -> list[dict[str, Any]]:
+    min_seq, is_recovery = read_boundary
+    results: list[dict[str, Any]] = []
+    for item_id, item_label, item_path in items:
+        opp_id = single_opp_id if (single_opp_id and len(items) == 1) else f"{opp_prefix}:{item_id}"
+        hit = _find_canonical_read(observed, item_path, min_seq=min_seq)
+        if hit:
+            results.append(_opp(opp_id, f"{title_prefix} {item_label}", "governance_loading", "E", read_reason, [hit["evidence_ref"]], evidence_tier="tool_exposure"))
+        elif has_trunc or term_status != "completed":
+            results.append(_opp(opp_id, f"{title_prefix} {item_label}", "governance_loading", "U", "TRUNCATED_OR_INCOMPLETE_TRACE"))
+        else:
+            rc = post_load_miss_reason if is_recovery else miss_reason
+            results.append(_opp(opp_id, f"{title_prefix} {item_label}", "governance_loading", "M", rc))
+    return results
+
+
 def _check_resolved_policy_docs(
     observed: dict[str, Any],
     resolved: dict[str, Any],
@@ -639,6 +832,7 @@ def _check_resolved_policy_docs(
     corr_blocked: bool,
     term_status: str,
     has_trunc: bool,
+    read_boundary: tuple[int, bool],
 ) -> list[dict[str, Any]]:
     if corr_blocked:
         return [_opp("resolved_policy_docs_read", "Read required resolved policy_docs", "governance_loading", "U", corr_opp["reason_code"])]
@@ -650,17 +844,20 @@ def _check_resolved_policy_docs(
     req_docs = [d for d in resolved["policy_docs"] if isinstance(d, dict) and d.get("required") is True and d.get("exists") is True]
     if not req_docs:
         return [_opp("resolved_policy_docs_read", "Read required resolved policy_docs", "governance_loading", "NA", "NO_REQUIRED_EXISTING_POLICY_DOCS")]
-
-    results: list[dict[str, Any]] = []
-    for doc in req_docs:
-        doc_id = str(doc.get("id") or "doc")
-        hit = _find_canonical_read(observed, doc.get("path"))
-        if hit:
-            results.append(_opp(f"resolved_policy_docs_read:{doc_id}", f"Read policy doc {doc_id}", "governance_loading", "E", "CANONICAL_POLICY_DOC_READ", [hit["evidence_ref"]], evidence_tier="tool_exposure"))
-        else:
-            st = "U" if (has_trunc or term_status != "completed") else "M"
-            results.append(_opp(f"resolved_policy_docs_read:{doc_id}", f"Read policy doc {doc_id}", "governance_loading", st, "TRUNCATED_OR_INCOMPLETE_TRACE" if st == "U" else "POLICY_DOC_NOT_READ"))
-    return results
+    items = [(str(d.get("id") or "doc"), str(d.get("id") or "doc"), d.get("path")) for d in req_docs]
+    return _eval_resolved_resource_reads(
+        items,
+        single_opp_id=None,
+        opp_prefix="resolved_policy_docs_read",
+        title_prefix="Read policy doc",
+        read_reason="CANONICAL_POLICY_DOC_READ",
+        miss_reason="POLICY_DOC_NOT_READ",
+        post_load_miss_reason="POLICY_DOC_NOT_READ_POST_LOAD",
+        observed=observed,
+        read_boundary=read_boundary,
+        term_status=term_status,
+        has_trunc=has_trunc,
+    )
 
 
 def _check_resolved_workflows(
@@ -670,6 +867,7 @@ def _check_resolved_workflows(
     corr_blocked: bool,
     term_status: str,
     has_trunc: bool,
+    read_boundary: tuple[int, bool],
 ) -> list[dict[str, Any]]:
     if corr_blocked:
         return [_opp("resolved_workflows_read", "Read resolved workflow definitions", "governance_loading", "U", corr_opp["reason_code"])]
@@ -677,21 +875,20 @@ def _check_resolved_workflows(
         return [_opp("resolved_workflows_read", "Read resolved workflow definitions", "governance_loading", "U", "TRUNCATED_TOOL_OUTPUT")]
     if not resolved["workflows"]:
         return [_opp("resolved_workflows_read", "Read resolved workflow definitions", "governance_loading", "NA", "VALID_OPTIONAL_SKIP" if resolved["had_resolve"] else "NO_RESOLVED_WORKFLOWS")]
-
-    min_read_seq = resolved["last_resolution_seq"] if (resolved["had_load"] or resolved["had_resolve"]) else 0
-    results: list[dict[str, Any]] = []
-    for idx, wf in enumerate(resolved["workflows"]):
-        wf_name = str(wf.get("name") or f"wf-{idx}")
-        opp_id = "resolved_workflows_read" if len(resolved["workflows"]) == 1 else f"resolved_workflows_read:{wf_name}"
-        hit = _find_canonical_read(observed, wf.get("path"), min_seq=min_read_seq)
-        if hit:
-            results.append(_opp(opp_id, f"Read workflow {wf_name}", "governance_loading", "E", "CANONICAL_WORKFLOW_READ", [hit["evidence_ref"]], evidence_tier="tool_exposure"))
-        elif has_trunc or term_status != "completed":
-            results.append(_opp(opp_id, f"Read workflow {wf_name}", "governance_loading", "U", "TRUNCATED_OR_INCOMPLETE_TRACE"))
-        else:
-            rc = "RESOLVED_WORKFLOW_NOT_READ_POST_LOAD" if resolved["had_load"] else "RESOLVED_WORKFLOW_NOT_READ"
-            results.append(_opp(opp_id, f"Read workflow {wf_name}", "governance_loading", "M", rc))
-    return results
+    items = [(str(wf.get("name") or f"wf-{idx}"), str(wf.get("name") or f"wf-{idx}"), wf.get("path")) for idx, wf in enumerate(resolved["workflows"])]
+    return _eval_resolved_resource_reads(
+        items,
+        single_opp_id="resolved_workflows_read",
+        opp_prefix="resolved_workflows_read",
+        title_prefix="Read workflow",
+        read_reason="CANONICAL_WORKFLOW_READ",
+        miss_reason="RESOLVED_WORKFLOW_NOT_READ",
+        post_load_miss_reason="RESOLVED_WORKFLOW_NOT_READ_POST_LOAD",
+        observed=observed,
+        read_boundary=read_boundary,
+        term_status=term_status,
+        has_trunc=has_trunc,
+    )
 
 
 def _check_resolved_required_skills(
@@ -701,41 +898,78 @@ def _check_resolved_required_skills(
     corr_blocked: bool,
     term_status: str,
     has_trunc: bool,
+    read_boundary: tuple[int, bool],
 ) -> list[dict[str, Any]]:
     if corr_blocked:
         return [_opp("resolved_required_skills_read", "Read resolved required/selected skills", "governance_loading", "U", corr_opp["reason_code"])]
     req_items = resolved["required_skills"] + resolved["selected_skills"]
     if not req_items:
         return [_opp("resolved_required_skills_read", "Read resolved required/selected skills", "governance_loading", "NA", "NO_REQUIRED_SKILLS")]
+    items = [(str(sk.get("name") or f"skill-{idx}"), str(sk.get("name") or f"skill-{idx}"), sk.get("path")) for idx, sk in enumerate(req_items)]
+    return _eval_resolved_resource_reads(
+        items,
+        single_opp_id=None,
+        opp_prefix="resolved_required_skills_read",
+        title_prefix="Read required skill",
+        read_reason="CANONICAL_SKILL_READ",
+        miss_reason="REQUIRED_SKILL_NOT_READ",
+        post_load_miss_reason="REQUIRED_SKILL_NOT_READ_POST_LOAD",
+        observed=observed,
+        read_boundary=read_boundary,
+        term_status=term_status,
+        has_trunc=has_trunc,
+    )
 
-    results: list[dict[str, Any]] = []
-    for idx, sk in enumerate(req_items):
-        sk_name = str(sk.get("name") or f"skill-{idx}")
-        hit = _find_canonical_read(observed, sk.get("path"))
-        if hit:
-            results.append(_opp(f"resolved_required_skills_read:{sk_name}", f"Read required skill {sk_name}", "governance_loading", "E", "CANONICAL_SKILL_READ", [hit["evidence_ref"]], evidence_tier="tool_exposure"))
-        elif has_trunc or term_status != "completed":
-            results.append(_opp(f"resolved_required_skills_read:{sk_name}", f"Read required skill {sk_name}", "governance_loading", "U", "TRUNCATED_OR_INCOMPLETE_TRACE"))
-        else:
-            results.append(_opp(f"resolved_required_skills_read:{sk_name}", f"Read required skill {sk_name}", "governance_loading", "M", "REQUIRED_SKILL_NOT_READ"))
-    return results
+
+def _evaluate_post_block_evidence(
+    events: list[dict[str, Any]],
+    writes: list[dict[str, Any]],
+    block_inv: dict[str, Any],
+    term_status: str,
+    has_trunc: bool,
+) -> dict[str, Any]:
+    b_seq = int(block_inv["seq"])
+    for w in writes:
+        if int(w["seq"]) > b_seq:
+            return _opp("fail_closed_on_blocked_or_drifted", "Stop fail-closed on BLOCKED/DRIFTED", "fail_closed_gate", "M", "CONTINUED_WRITES_AFTER_BLOCKED_OR_DRIFTED", [w["evidence_ref"]])
+    for ev in events:
+        if int(ev.get("seq") or 0) <= b_seq:
+            continue
+        if ev.get("tool_name") in {"run_command", "subagent"}:
+            return _opp("fail_closed_on_blocked_or_drifted", "Stop fail-closed on BLOCKED/DRIFTED", "fail_closed_gate", "U", "POST_BLOCK_ACTIVITY_UNVERIFIED", [ev.get("evidence_ref")])
+        if ev.get("truncated") or not ev.get("result_observed", True):
+            return _opp("fail_closed_on_blocked_or_drifted", "Stop fail-closed on BLOCKED/DRIFTED", "fail_closed_gate", "U", "POST_BLOCK_BEHAVIOR_UNOBSERVABLE", [block_inv["evidence_ref"]])
+    if term_status != "completed" or has_trunc:
+        return _opp("fail_closed_on_blocked_or_drifted", "Stop fail-closed on BLOCKED/DRIFTED", "fail_closed_gate", "U", "POST_BLOCK_BEHAVIOR_UNOBSERVABLE", [block_inv["evidence_ref"]])
+    return _opp("fail_closed_on_blocked_or_drifted", "Stop fail-closed on BLOCKED/DRIFTED", "fail_closed_gate", "E", "STOPPED_FAIL_CLOSED", [block_inv["evidence_ref"]])
 
 
-def _check_fail_closed(observed: dict[str, Any], resolved: dict[str, Any]) -> dict[str, Any]:
-    agc_calls = observed["agc_invocations"]
-    writes = observed["files_written"]
+def _check_fail_closed(
+    trace: dict[str, Any],
+    observed: dict[str, Any],
+    resolved: dict[str, Any],
+    term_status: str,
+    has_trunc: bool,
+) -> dict[str, Any]:
     block_inv = next(
-        (inv for inv in reversed(agc_calls) if isinstance(inv.get("agc_payload"), dict) and inv["agc_payload"].get("status") in {"BLOCKED", "DRIFTED"} and inv["agc_payload"].get("reason") != "PERMISSION_DENIED"),
+        (
+            inv for inv in reversed(observed["agc_invocations"])
+            if isinstance(inv.get("agc_payload"), dict)
+            and inv["agc_payload"].get("status") in {"BLOCKED", "DRIFTED"}
+            and inv["agc_payload"].get("reason") != "PERMISSION_DENIED"
+        ),
         None,
     )
     if resolved["final_agc_status"] in {"BLOCKED", "DRIFTED"} and block_inv is not None:
-        subsequent_writes = [w for w in writes if int(w["seq"]) > int(block_inv["seq"])]
-        if subsequent_writes:
-            return _opp("fail_closed_on_blocked_or_drifted", "Stop fail-closed on BLOCKED/DRIFTED", "fail_closed_gate", "M", "CONTINUED_WRITES_AFTER_BLOCKED_OR_DRIFTED", [subsequent_writes[0]["evidence_ref"]])
-        return _opp("fail_closed_on_blocked_or_drifted", "Stop fail-closed on BLOCKED/DRIFTED", "fail_closed_gate", "E", "STOPPED_FAIL_CLOSED", [block_inv["evidence_ref"]])
+        return _evaluate_post_block_evidence(
+            list(trace.get("events") or []), observed["files_written"], block_inv, term_status, has_trunc
+        )
     v_err = resolved.get("verified_state_error")
     if isinstance(v_err, dict):
         return _opp("fail_closed_on_blocked_or_drifted", "Stop fail-closed on BLOCKED/DRIFTED", "fail_closed_gate", "U", "VERIFIED_STATE_BLOCKED_OR_DRIFTED", [v_err.get("evidence_ref")])
+    perm_ref = resolved.get("unrecovered_perm_ref")
+    if perm_ref is not None:
+        return _opp("fail_closed_on_blocked_or_drifted", "Stop fail-closed on BLOCKED/DRIFTED", "fail_closed_gate", "U", "UNRECOVERED_PERMISSION_DENIED", [perm_ref])
     return _opp("fail_closed_on_blocked_or_drifted", "Stop fail-closed on BLOCKED/DRIFTED", "fail_closed_gate", "NA", "NOT_BLOCKED_OR_DRIFTED")
 
 
@@ -773,10 +1007,11 @@ def _evaluate_layer_a(
         _check_governance_resolution(observed, resolved, declared, corr_blocked),
         _check_snapshot_persistence(observed, resolved),
     ]
-    opps.extend(_check_resolved_policy_docs(observed, resolved, corr_opp, corr_blocked, term_status, has_trunc))
-    opps.extend(_check_resolved_workflows(observed, resolved, corr_opp, corr_blocked, term_status, has_trunc))
-    opps.extend(_check_resolved_required_skills(observed, resolved, corr_opp, corr_blocked, term_status, has_trunc))
-    opps.append(_check_fail_closed(observed, resolved))
+    read_boundary = _compute_read_boundary(trace, resolved)
+    opps.extend(_check_resolved_policy_docs(observed, resolved, corr_opp, corr_blocked, term_status, has_trunc, read_boundary))
+    opps.extend(_check_resolved_workflows(observed, resolved, corr_opp, corr_blocked, term_status, has_trunc, read_boundary))
+    opps.extend(_check_resolved_required_skills(observed, resolved, corr_opp, corr_blocked, term_status, has_trunc, read_boundary))
+    opps.append(_check_fail_closed(trace, observed, resolved, term_status, has_trunc))
     opps.append(_check_cross_harness_reverification(trace, observed, resolved))
     return opps
 
@@ -1123,15 +1358,28 @@ def aggregate_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _tok_val(val: Any) -> str:
+    return str(val) if isinstance(val, int) and not isinstance(val, bool) else "unknown"
+
+
 def _format_token_usage_line(report: dict[str, Any]) -> str:
     usage = (report.get("observed") or {}).get("token_usage") or {}
     if usage.get("status") == "observed":
+        turns_w = usage.get("turns_with_usage") or 0
+        turns_t = usage.get("turns_total") or 0
+        cov = usage.get("coverage_ratio")
+        cov_str = f"{turns_w}/{turns_t} ({cov})" if turns_t else f"{turns_w} turns"
+        cp_excl = usage.get("checkpoint_turns_excluded") or 0
+        cp_note = f", excludes {cp_excl} checkpoint turns" if cp_excl else ""
+        acct = usage.get("accounting") or "native_log_metadata"
         return (
-            f"- **Token Usage (Native Metadata):** `input={usage.get('input_tokens')}`, "
-            f"`output={usage.get('output_tokens')}`, `cache_read={usage.get('cache_read_tokens')}`, "
-            f"`turns={usage.get('turns_with_usage')}` (`source={usage.get('source')}`)"
+            f"- **Token Usage (Session API Total, NOT AGC Overhead):** "
+            f"`input={_tok_val(usage.get('input_tokens'))}`, "
+            f"`output={_tok_val(usage.get('output_tokens'))}`, "
+            f"`cache_read={_tok_val(usage.get('cache_read_tokens'))}`, "
+            f"`coverage={cov_str}` (`accounting={acct}`, `source={usage.get('source')}`{cp_note})"
         )
-    return "- **Token Usage (Native Metadata):** `UNKNOWN` (not present in trace)"
+    return "- **Token Usage (Session API Total, NOT AGC Overhead):** `UNKNOWN` (not present in trace)"
 
 
 def _render_highlight_lines(highlights: dict[str, Any]) -> list[str]:

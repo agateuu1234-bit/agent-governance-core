@@ -216,41 +216,80 @@ def _actor_provenance(tool_name: str, call_id: str | None) -> dict[str, Any]:
     return {"actor_kind": "primary", "parent_call_id": None}
 
 
-def _init_token_usage_acc() -> dict[str, int]:
-    return {"input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0, "turns_with_usage": 0}
+def _init_token_usage_acc() -> dict[str, Any]:
+    return {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cache_read_tokens": 0,
+        "seen_fields": set(),
+        "turns_with_usage": 0,
+        "turns_total": 0,
+        "checkpoint_turns_excluded": 0,
+    }
 
 
-def _accumulate_token_usage(acc: dict[str, int], source: Any) -> None:
+def _accumulate_token_usage(
+    acc: dict[str, Any],
+    source: Any,
+    *,
+    is_checkpoint: bool = False,
+    count_turn: bool = True,
+) -> None:
+    keys = ("input_tokens", "output_tokens", "cache_read_tokens")
+    if is_checkpoint:
+        if isinstance(source, dict) and any(
+            isinstance(source.get(k), int) and not isinstance(source.get(k), bool) and source[k] >= 0
+            for k in keys
+        ):
+            acc["checkpoint_turns_excluded"] += 1
+        return
+    if count_turn:
+        acc["turns_total"] += 1
     if not isinstance(source, dict):
         return
-    keys = ("input_tokens", "output_tokens", "cache_read_tokens")
     found = False
     for key in keys:
         val = source.get(key)
         if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
             acc[key] += val
+            acc["seen_fields"].add(key)
             found = True
     if found:
         acc["turns_with_usage"] += 1
 
 
-def _finalize_token_usage(acc: dict[str, int]) -> dict[str, Any]:
-    if acc["turns_with_usage"] > 0:
+def _finalize_token_usage(acc: dict[str, Any], *, accounting: str = "sum_of_per_turn_usage") -> dict[str, Any]:
+    turns_total = int(acc["turns_total"])
+    turns_with = int(acc["turns_with_usage"])
+    cp_excl = int(acc["checkpoint_turns_excluded"])
+    seen = acc["seen_fields"]
+    cov = round(turns_with / turns_total, 4) if (turns_total > 0 and turns_with > 0) else None
+    if turns_with > 0:
         return {
             "status": "observed",
             "source": "native_log_metadata",
-            "input_tokens": acc["input_tokens"],
-            "output_tokens": acc["output_tokens"],
-            "cache_read_tokens": acc["cache_read_tokens"],
-            "turns_with_usage": acc["turns_with_usage"],
+            "accounting": accounting,
+            "scope": "session_api_total_not_agc_overhead",
+            "input_tokens": acc["input_tokens"] if "input_tokens" in seen else None,
+            "output_tokens": acc["output_tokens"] if "output_tokens" in seen else None,
+            "cache_read_tokens": acc["cache_read_tokens"] if "cache_read_tokens" in seen else None,
+            "turns_with_usage": turns_with,
+            "turns_total": turns_total,
+            "coverage_ratio": cov,
+            "checkpoint_turns_excluded": cp_excl,
         }
     return {
         "status": "unknown",
         "source": None,
+        "accounting": None,
+        "scope": "session_api_total_not_agc_overhead",
         "input_tokens": None,
         "output_tokens": None,
         "cache_read_tokens": None,
         "turns_with_usage": 0,
+        "turns_total": turns_total,
+        "coverage_ratio": None,
+        "checkpoint_turns_excluded": cp_excl,
     }
 
 
@@ -515,10 +554,27 @@ def _parse_agy_transcript(
             ))
             continue
 
+        if rtype == "CHECKPOINT":
+            last_planner_unpaired = False
+            seq += 1
+            events.append(_make_event(
+                seq,
+                source_label=source_label,
+                line_number=line_no,
+                step_index=step_index,
+                ts=ts,
+                event_type="system_note",
+                raw_tool_name="CHECKPOINT",
+                truncated=rec_truncated,
+                text_preview="CHECKPOINT",
+            ))
+            _accumulate_token_usage(usage_acc, rec, is_checkpoint=True, count_turn=False)
+            continue
+
         if rtype != "PLANNER_RESPONSE":
             continue
 
-        _accumulate_token_usage(usage_acc, rec)
+        _accumulate_token_usage(usage_acc, rec, is_checkpoint=False, count_turn=True)
         if isinstance(rec.get("model"), str) and rec["model"].strip():
             model_name = rec["model"].strip()
         tool_calls = rec.get("tool_calls") if isinstance(rec.get("tool_calls"), list) else []
@@ -570,7 +626,7 @@ def _parse_agy_transcript(
         "model": model_name,
         "governance_version": gov_version,
         "has_truncated_output": truncated_records > 0 or any(e["truncated"] for e in events),
-        "token_usage": _finalize_token_usage(usage_acc),
+        "token_usage": _finalize_token_usage(usage_acc, accounting="sum_of_per_turn_usage"),
     }
     return session, events, truncated_records
 
@@ -644,7 +700,7 @@ def _parse_agy_stream_json(
             continue
 
         if rtype == "result":
-            _accumulate_token_usage(usage_acc, rec.get("usage"))
+            _accumulate_token_usage(usage_acc, rec.get("usage"), is_checkpoint=False, count_turn=True)
             seq, terminal_status = _append_stream_result_events(
                 events, seq, source_label=source_label, line_no=line_no, step_index=step_index, ts=ts, rec=rec
             )
@@ -682,7 +738,7 @@ def _parse_agy_stream_json(
         "model": model_name,
         "governance_version": gov_version,
         "has_truncated_output": truncated_records > 0 or any(e["truncated"] for e in events),
-        "token_usage": _finalize_token_usage(usage_acc),
+        "token_usage": _finalize_token_usage(usage_acc, accounting="terminal_result_summary"),
     }
     return session, events, truncated_records
 

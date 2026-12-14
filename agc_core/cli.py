@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -326,16 +327,22 @@ def _build_declared_context(
     # Validate catalog readability via existing load_catalog and inspect schema cleanly.
     load_catalog(lib_res, roots)
     cat_schema = None
+    cat_sha256 = None
     try:
-        cat_raw = json.loads((lib_res / "catalog.json").read_text(encoding="utf-8"))
+        cat_bytes = (lib_res / "catalog.json").read_bytes()
+        cat_sha256 = hashlib.sha256(cat_bytes).hexdigest()
+        cat_raw = json.loads(cat_bytes.decode("utf-8"))
         if isinstance(cat_raw, dict):
             cat_schema = cat_raw.get("schema")
     except (OSError, ValueError):
         cat_schema = None
     prof_id = None
+    prof_sha256 = None
     if profile_path is not None:
         try:
-            prof_raw = json.loads(profile_path.read_text(encoding="utf-8"))
+            prof_bytes = profile_path.read_bytes()
+            prof_sha256 = hashlib.sha256(prof_bytes).hexdigest()
+            prof_raw = json.loads(prof_bytes.decode("utf-8"))
             if isinstance(prof_raw, dict):
                 prof_id = prof_raw.get("profile_id")
         except (OSError, ValueError):
@@ -344,7 +351,9 @@ def _build_declared_context(
         "status": "provided",
         "source": str(lib_res),
         "catalog_schema": cat_schema,
+        "catalog_sha256": cat_sha256,
         "profile_id": prof_id,
+        "profile_sha256": prof_sha256,
     }
 
 

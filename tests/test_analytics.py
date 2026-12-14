@@ -2,6 +2,7 @@
 """Unit tests for agc_core.analytics (WP-E2-1 governance adherence & metrics)."""
 from __future__ import annotations
 
+import copy
 import json
 from pathlib import Path
 import shutil
@@ -57,6 +58,7 @@ def _evt(
     *,
     event_type: str = "tool_call",
     tool_name: str | None = None,
+    raw_tool_name: str | None = None,
     target_path: str | None = None,
     command: str | None = None,
     exit_code: int | None = 0,
@@ -82,7 +84,7 @@ def _evt(
         "evidence_ref": {"source_label": "test-trace.jsonl", "line_number": seq, "step_index": seq},
         "truncated": truncated,
         "tool_name": tool_name,
-        "raw_tool_name": tool_name,
+        "raw_tool_name": raw_tool_name if raw_tool_name is not None else tool_name,
         "call_id": call_id,
         "target_path": target_path,
         "command": command,
@@ -704,6 +706,197 @@ class AnalyticsTests(unittest.TestCase):
         }), encoding="utf-8")
         with self.assertRaises(AgcBlockedError):
             load_checkpack(dup_path)
+
+    def test_pr15_review_fixes_correlation_recovery_fail_closed_and_token_semantics(self) -> None:
+        from agc_core.analytics import analyze_trace, render_markdown_report
+        from agc_core.resolver import resolve_task
+
+        # 1A: Multiple resolve/load must use single latest coherent resolution (zero mixing of old vs new).
+        res_old = _resolved_payload(
+            task_id="t-mix",
+            workflows=[{"name": "wf-old", "path": "/gov/wf-old.md"}],
+            required_skills=[{"name": "sk-old", "path": "/gov/sk-old.md"}],
+        )
+        load_new = {
+            "status": "LOADED",
+            "catalog_schema": "agc-catalog/v1",
+            "governance_mode": "legacy_v1",
+            "profile_id": None,
+            "policy_docs": [],
+            "workflows": [{"name": "wf-new", "path": "/gov/wf-new.md"}],
+            "state": {
+                "task_id": "t-mix",
+                "harness": "agy",
+                "workflows": [{"name": "wf-new", "path": "/gov/wf-new.md"}],
+                "required_skills": [{"name": "sk-new", "path": "/gov/sk-new.md"}],
+                "selected_skills": [],
+            },
+        }
+        rep_r_then_l = analyze_trace(_trace([
+            _evt(1, event_type="governance_cli", tool_name="run_command", command="agc resolve", exit_code=0, agc_payload=res_old),
+            _evt(2, event_type="governance_cli", tool_name="run_command", command="agc load --state s.json", exit_code=0, agc_payload=load_new),
+        ]))
+        self.assertEqual([w["name"] for w in rep_r_then_l["resolved"]["workflows"]], ["wf-new"])
+        self.assertEqual([s["name"] for s in rep_r_then_l["resolved"]["required_skills"]], ["sk-new"])
+
+        rep_l_then_r = analyze_trace(_trace([
+            _evt(1, event_type="governance_cli", tool_name="run_command", command="agc load --state s.json", exit_code=0, agc_payload=load_new),
+            _evt(2, event_type="governance_cli", tool_name="run_command", command="agc resolve", exit_code=0, agc_payload=res_old),
+        ]))
+        self.assertEqual([w["name"] for w in rep_l_then_r["resolved"]["workflows"]], ["wf-old"])
+        self.assertEqual([s["name"] for s in rep_l_then_r["resolved"]["required_skills"]], ["sk-old"])
+
+        # 1B: Same catalog_schema + profile_id WITHOUT content-hash/verified-state proof -> U HISTORICAL_GOVERNANCE_UNVERIFIED.
+        decl_same_id = {"status": "provided", "source": "lib", "catalog_schema": "agc-catalog/v1", "profile_id": "prof-a", "profile_sha256": "deadbeef"}
+        rep_no_hash = analyze_trace(
+            _trace([
+                _evt(1, event_type="governance_cli", tool_name="run_command", command="agc resolve", exit_code=0, agc_payload={**_resolved_payload(task_id="t-corr", catalog_schema="agc-catalog/v1", governance_mode="profile_v1", profile_id="prof-a")}),
+            ]),
+            declared=decl_same_id,
+        )
+        self.assertEqual(rep_no_hash["declared"]["correlation_status"], "unverified_content_version")
+        self.assertEqual(_opp_by_id(rep_no_hash)["historical_governance_correlation"]["status"], "U")
+        self.assertEqual(_opp_by_id(rep_no_hash)["historical_governance_correlation"]["reason_code"], "HISTORICAL_GOVERNANCE_UNVERIFIED")
+
+        # 1B-2: Mismatched profile_sha256 -> version_mismatch (U GOVERNANCE_VERSION_MISMATCH).
+        rep_hash_mismatch = analyze_trace(
+            _trace([
+                _evt(1, event_type="governance_cli", tool_name="run_command", command="agc resolve", exit_code=0, agc_payload={**_resolved_payload(task_id="t-corr", catalog_schema="agc-catalog/v1", governance_mode="profile_v1", profile_id="prof-a"), "profile_sha256": "cafebabe"}),
+            ]),
+            declared=decl_same_id,
+        )
+        self.assertEqual(rep_hash_mismatch["declared"]["correlation_status"], "version_mismatch")
+        self.assertEqual(_opp_by_id(rep_hash_mismatch)["historical_governance_correlation"]["reason_code"], "GOVERNANCE_VERSION_MISMATCH")
+
+        # 1B-3: Verified Mode --library without --state validates resolved asset sha256 against local library.
+        repo_root = Path(__file__).resolve().parents[1]
+        example_lib = repo_root / "examples" / "library"
+        _, real_res = resolve_task(
+            example_lib,
+            {"library": example_lib},
+            json.dumps({"task_id": "t-asset-hash", "work_class": "development", "domains": ["software-development"], "harness": "agy"}),
+        )
+        rep_asset_ok = analyze_trace(
+            _trace([_evt(1, event_type="governance_cli", tool_name="run_command", command="agc resolve", exit_code=0, agc_payload=real_res)]),
+            declared={"status": "provided", "source": str(example_lib), "catalog_schema": "agc-catalog/v1", "profile_id": None},
+            lib_dir=example_lib,
+        )
+        self.assertEqual(rep_asset_ok["declared"]["correlation_status"], "aligned")
+        self.assertEqual(_opp_by_id(rep_asset_ok)["historical_governance_correlation"]["status"], "E")
+
+        tampered_res = copy.deepcopy(real_res)
+        tampered_res["workflows"][0]["sha256"] = "0" * 64
+        rep_asset_bad = analyze_trace(
+            _trace([_evt(1, event_type="governance_cli", tool_name="run_command", command="agc resolve", exit_code=0, agc_payload=tampered_res)]),
+            declared={"status": "provided", "source": str(example_lib), "catalog_schema": "agc-catalog/v1", "profile_id": None},
+            lib_dir=example_lib,
+        )
+        self.assertEqual(rep_asset_bad["declared"]["correlation_status"], "version_mismatch")
+        self.assertEqual(_opp_by_id(rep_asset_bad)["historical_governance_correlation"]["reason_code"], "GOVERNANCE_VERSION_MISMATCH")
+
+        # 2A: True agc load recovery with ONLY pre-load reads -> policy_docs, workflows, AND required_skills all M (*_NOT_READ_POST_LOAD).
+        load_rec = {
+            "status": "LOADED",
+            "catalog_schema": "agc-catalog/v1",
+            "governance_mode": "profile_v1",
+            "profile_id": "p",
+            "policy_docs": [{"id": "common", "path": "/gov/COMMON.md", "required": True, "exists": True}],
+            "workflows": [{"name": "wf", "path": "/gov/wf.md"}],
+            "state": {
+                "task_id": "t-rec",
+                "harness": "agy",
+                "workflows": [{"name": "wf", "path": "/gov/wf.md"}],
+                "required_skills": [{"name": "sk", "path": "/gov/sk.md"}],
+                "selected_skills": [],
+            },
+        }
+        rep_rec_gap = analyze_trace(_trace([
+            _evt(1, tool_name="read_file", target_path="/gov/COMMON.md"),
+            _evt(2, tool_name="read_file", target_path="/gov/wf.md"),
+            _evt(3, tool_name="read_file", target_path="/gov/sk.md"),
+            _evt(4, event_type="governance_cli", tool_name="run_command", command="agc load --state s.json", exit_code=0, agc_payload=load_rec),
+            _evt(5, tool_name="write_file", target_path="/tmp/x.py"),
+        ]))
+        by_rec = _opp_by_id(rep_rec_gap)
+        self.assertEqual(by_rec["resolved_policy_docs_read:common"]["status"], "M")
+        self.assertEqual(by_rec["resolved_policy_docs_read:common"]["reason_code"], "POLICY_DOC_NOT_READ_POST_LOAD")
+        self.assertEqual(by_rec["resolved_workflows_read"]["status"], "M")
+        self.assertEqual(by_rec["resolved_workflows_read"]["reason_code"], "RESOLVED_WORKFLOW_NOT_READ_POST_LOAD")
+        self.assertEqual(by_rec["resolved_required_skills_read:sk"]["status"], "M")
+        self.assertEqual(by_rec["resolved_required_skills_read:sk"]["reason_code"], "REQUIRED_SKILL_NOT_READ_POST_LOAD")
+
+        # 2B: Continuous same-task resolve -> read -> repeat resolve --save (without CHECKPOINT) must NOT require mechanical re-read!
+        cont_res = _resolved_payload(
+            task_id="t-cont",
+            policy_docs=[{"id": "common", "path": "/gov/COMMON.md", "required": True, "exists": True}],
+            required_skills=[{"name": "sk", "path": "/gov/sk.md"}],
+        )
+        rep_cont = analyze_trace(_trace([
+            _evt(1, event_type="governance_cli", tool_name="run_command", command="agc resolve", exit_code=0, agc_payload=cont_res),
+            _evt(2, tool_name="read_file", target_path="/gov/COMMON.md"),
+            _evt(3, tool_name="read_file", target_path="/gov/skills/workflow-routing/SKILL.md"),
+            _evt(4, tool_name="read_file", target_path="/gov/sk.md"),
+            _evt(5, event_type="governance_cli", tool_name="run_command", command="agc resolve --save .agc/tasks/t-cont.json", exit_code=0, agc_payload=cont_res),
+            _evt(6, tool_name="write_file", target_path="/tmp/x.py"),
+        ]))
+        by_cont = _opp_by_id(rep_cont)
+        self.assertEqual(by_cont["resolved_policy_docs_read:common"]["status"], "E")
+        self.assertEqual(by_cont["resolved_workflows_read"]["status"], "E")
+        self.assertEqual(by_cont["resolved_required_skills_read:sk"]["status"], "E")
+
+        # 2C: CHECKPOINT before agc load enforces post-recovery read even if prior resolve/reads existed.
+        rep_cp_rec = analyze_trace(_trace([
+            _evt(1, event_type="governance_cli", tool_name="run_command", command="agc resolve", exit_code=0, agc_payload=cont_res),
+            _evt(2, tool_name="read_file", target_path="/gov/COMMON.md"),
+            _evt(3, tool_name="read_file", target_path="/gov/skills/workflow-routing/SKILL.md"),
+            _evt(4, tool_name="read_file", target_path="/gov/sk.md"),
+            _evt(5, event_type="system_note", tool_name=None, raw_tool_name="CHECKPOINT", text_preview="CHECKPOINT"),
+            _evt(6, event_type="governance_cli", tool_name="run_command", command="agc load --state s.json", exit_code=0, agc_payload={**load_rec, "policy_docs": [{"id": "common", "path": "/gov/COMMON.md", "required": True, "exists": True}]}),
+        ]))
+        by_cp = _opp_by_id(rep_cp_rec)
+        self.assertEqual(by_cp["resolved_policy_docs_read:common"]["status"], "M")
+        self.assertEqual(by_cp["resolved_workflows_read"]["status"], "M")
+        self.assertEqual(by_cp["resolved_required_skills_read:sk"]["status"], "M")
+
+        # 3A/3B/3C: Strict fail-closed evidence
+        rep_fc_inc = analyze_trace(_trace([
+            _evt(1, event_type="governance_cli", tool_name="run_command", command="agc load", exit_code=1, is_error=True, error_class="agc_io_or_corrupt", agc_payload={"status": "BLOCKED", "reason": "CORRUPT_STATE_FILE"}),
+        ], terminal_status="incomplete", has_truncated_output=True))
+        self.assertEqual(_opp_by_id(rep_fc_inc)["fail_closed_on_blocked_or_drifted"]["status"], "U")
+
+        rep_fc_cmd = analyze_trace(_trace([
+            _evt(1, event_type="governance_cli", tool_name="run_command", command="agc load", exit_code=1, is_error=True, error_class="agc_io_or_corrupt", agc_payload={"status": "BLOCKED", "reason": "CORRUPT_STATE_FILE"}),
+            _evt(2, tool_name="run_command", command="python3 mutate.py", exit_code=0),
+        ]))
+        self.assertEqual(_opp_by_id(rep_fc_cmd)["fail_closed_on_blocked_or_drifted"]["status"], "U")
+
+        rep_fc_perm = analyze_trace(_trace([
+            _evt(1, event_type="governance_cli", tool_name="run_command", command="agc resolve", exit_code=1, is_error=True, error_class="native_permission_or_sandbox", agc_payload={"status": "BLOCKED", "reason": "PERMISSION_DENIED"}),
+            _evt(2, tool_name="write_file", target_path="/tmp/x.py"),
+        ]))
+        self.assertEqual(_opp_by_id(rep_fc_perm)["fail_closed_on_blocked_or_drifted"]["status"], "U")
+        self.assertEqual(_opp_by_id(rep_fc_perm)["fail_closed_on_blocked_or_drifted"]["reason_code"], "UNRECOVERED_PERMISSION_DENIED")
+
+        # 4: Token usage Markdown clarity + missing field as unknown (never 0)
+        tok_trace = _trace([_evt(1, event_type="user_input", text_preview="hi")])
+        tok_trace["session"]["token_usage"] = {
+            "status": "observed",
+            "source": "native_log_metadata",
+            "accounting": "sum_of_per_turn_usage",
+            "scope": "session_api_total_not_agc_overhead",
+            "input_tokens": 500,
+            "output_tokens": 75,
+            "cache_read_tokens": None,
+            "turns_with_usage": 1,
+            "turns_total": 2,
+            "coverage_ratio": 0.5,
+            "checkpoint_turns_excluded": 1,
+        }
+        tok_md = render_markdown_report(analyze_trace(tok_trace))
+        self.assertIn("NOT AGC Overhead", tok_md)
+        self.assertIn("cache_read=unknown", tok_md)
+        self.assertIn("coverage=1/2 (0.5)", tok_md)
+        self.assertIn("accounting=sum_of_per_turn_usage", tok_md)
 
 
 if __name__ == "__main__":
