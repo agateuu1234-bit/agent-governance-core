@@ -916,6 +916,144 @@ class TraceAdapterTests(unittest.TestCase):
         self.assertEqual(usage["turns_with_usage"], 2)
         self.assertEqual(usage["turns_total"], 2)
 
+    def test_codex_conditional_shell_read_degrades_unverified(self) -> None:
+        from agc_core.trace_adapter import load_trace
+
+        exec_path = self.tmp / "codex_cond_reads.jsonl"
+        _write_jsonl(
+            exec_path,
+            [
+                {"type": "thread.started", "thread_id": "thread-cond-1"},
+                {"type": "turn.started"},
+                {
+                    "type": "item.completed",
+                    "item": {
+                        "id": "cmd-cond",
+                        "type": "command_execution",
+                        "command": "/bin/zsh -lc 'false && cat /gov/review-routing/SKILL.md || true'",
+                        "aggregated_output": "",
+                        "exit_code": 0,
+                        "status": "completed",
+                    },
+                },
+                {
+                    "type": "item.completed",
+                    "item": {
+                        "id": "cmd-if",
+                        "type": "command_execution",
+                        "command": "/bin/zsh -lc 'if false; then\ncat /gov/if-skill/SKILL.md\nfi'",
+                        "aggregated_output": "",
+                        "exit_code": 0,
+                        "status": "completed",
+                    },
+                },
+                {
+                    "type": "item.completed",
+                    "item": {
+                        "id": "cmd-if-inline",
+                        "type": "command_execution",
+                        "command": "/bin/zsh -lc 'if false; then cat /gov/if-inline/SKILL.md; fi'",
+                        "aggregated_output": "",
+                        "exit_code": 0,
+                        "status": "completed",
+                    },
+                },
+                {
+                    "type": "item.completed",
+                    "item": {
+                        "id": "cmd-semi",
+                        "type": "command_execution",
+                        "command": "/bin/zsh -lc 'false && cat /gov/semi-skill/SKILL.md; true'",
+                        "aggregated_output": "",
+                        "exit_code": 0,
+                        "status": "completed",
+                    },
+                },
+                {
+                    "type": "item.completed",
+                    "item": {
+                        "id": "cmd-heredoc",
+                        "type": "command_execution",
+                        "command": "python3 - <<'PY'\nhead = 'not a file read'\nPY",
+                        "aggregated_output": "",
+                        "exit_code": 0,
+                        "status": "completed",
+                    },
+                },
+                {
+                    "type": "item.completed",
+                    "item": {
+                        "id": "cmd-simple",
+                        "type": "command_execution",
+                        "command": "cat /gov/simple.md\nsed -n '1,20p' /gov/sed.md",
+                        "aggregated_output": "ok",
+                        "exit_code": 0,
+                        "status": "completed",
+                    },
+                },
+                {
+                    "type": "item.completed",
+                    "item": {
+                        "id": "cmd-and",
+                        "type": "command_execution",
+                        "command": "cat /gov/and.md && pytest -q",
+                        "aggregated_output": "1 passed",
+                        "exit_code": 0,
+                        "status": "completed",
+                    },
+                },
+                {"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 5}},
+            ],
+        )
+
+        trace = load_trace(exec_path)
+        self.assertTrue(trace["session"]["has_truncated_output"])
+        reads = [e for e in trace["events"] if e["tool_name"] == "read_file"]
+        by_path = {e["target_path"]: e for e in reads}
+
+        for cond_path in ("/gov/review-routing/SKILL.md", "/gov/if-skill/SKILL.md", "/gov/semi-skill/SKILL.md"):
+            self.assertIn(cond_path, by_path)
+            self.assertEqual(by_path[cond_path]["raw_tool_name"], "shell_read_unverified")
+            self.assertFalse(by_path[cond_path]["result_observed"])
+            self.assertTrue(by_path[cond_path]["truncated"])
+
+        self.assertNotIn("=", by_path)
+        self.assertNotIn("/gov/if-inline/SKILL.md", by_path)
+        for ok_path in ("/gov/simple.md", "/gov/sed.md", "/gov/and.md"):
+            self.assertIn(ok_path, by_path)
+            self.assertEqual(by_path[ok_path]["raw_tool_name"], "shell_read")
+            self.assertTrue(by_path[ok_path]["result_observed"])
+            self.assertFalse(by_path[ok_path]["truncated"])
+
+    def test_codex_multiturn_trailing_started_turn_is_incomplete(self) -> None:
+        from agc_core.trace_adapter import load_trace
+
+        rollout_path = self.tmp / "rollout_multiturn_incomplete.jsonl"
+        _write_jsonl(
+            rollout_path,
+            [
+                {"type": "session_meta", "payload": {"id": "codex-mt-1", "cwd": "/tmp/ws"}},
+                {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t1"}},
+                {"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t1"}},
+                {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t2"}},
+            ],
+        )
+        r_trace = load_trace(rollout_path)
+        self.assertEqual(r_trace["session"]["terminal_status"], "incomplete")
+
+        exec_path = self.tmp / "exec_multiturn_incomplete.jsonl"
+        _write_jsonl(
+            exec_path,
+            [
+                {"type": "thread.started", "thread_id": "exec-mt-1"},
+                {"type": "turn.started"},
+                {"type": "turn.completed", "usage": {"input_tokens": 50, "output_tokens": 10}},
+                {"type": "turn.started"},
+            ],
+        )
+        e_trace = load_trace(exec_path)
+        self.assertEqual(e_trace["session"]["terminal_status"], "incomplete")
+
 
 if __name__ == "__main__":
     unittest.main()

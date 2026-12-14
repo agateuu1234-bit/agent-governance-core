@@ -823,6 +823,25 @@ def _normalize_codex_path(raw_path: str | None, cwd: str | None) -> str | None:
     return posixpath.normpath(cleaned)
 
 
+def _strip_heredoc_bodies(shell_cmd: str) -> str:
+    kept: list[str] = []
+    for line in shell_cmd.splitlines():
+        kept.append(line)
+        masked_line = re.sub(r"'[^']*'|\"(?:\\.|[^\"\\])*\"", '""', line)
+        if "<<" in masked_line:
+            break
+    return "\n".join(kept)
+
+
+def _is_conditional_shell_command(shell_cmd: str) -> bool:
+    masked = re.sub(r"'[^']*'|\"(?:\\.|[^\"\\])*\"", '""', shell_cmd)
+    if "||" in masked or any(ch in masked for ch in ("(", ")", "{", "}", "`")):
+        return True
+    if "&&" in masked and (";" in masked or "\n" in masked):
+        return True
+    return bool(re.search(r"\b(?:if|then|elif|else|fi|case|esac|for|while|until|return|exit)\b", masked))
+
+
 def _split_shell_segments(shell_cmd: str) -> list[str]:
     return [seg.strip() for seg in re.split(r"\s*(?:&&|\|\||;|\||\n)\s*", shell_cmd) if seg.strip()]
 
@@ -859,10 +878,11 @@ def _extract_sed_or_head_targets(prog: str, args: list[str]) -> list[str]:
     return paths
 
 
-def _extract_shell_read_paths(shell_cmd: str, cwd: str | None) -> list[str]:
+def _extract_shell_reads_with_confidence(shell_cmd: str, cwd: str | None) -> tuple[list[str], bool]:
+    cleaned_cmd = _strip_heredoc_bodies(shell_cmd)
     reads: list[str] = []
     seen: set[str] = set()
-    for seg in _split_shell_segments(shell_cmd):
+    for seg in _split_shell_segments(cleaned_cmd):
         try:
             tokens = shlex.split(seg)
         except ValueError:
@@ -883,6 +903,11 @@ def _extract_shell_read_paths(shell_cmd: str, cwd: str | None) -> list[str]:
             if norm and norm not in seen:
                 seen.add(norm)
                 reads.append(norm)
+    return reads, _is_conditional_shell_command(cleaned_cmd)
+
+
+def _extract_shell_read_paths(shell_cmd: str, cwd: str | None) -> list[str]:
+    reads, _ = _extract_shell_reads_with_confidence(shell_cmd, cwd)
     return reads
 
 
@@ -973,6 +998,26 @@ def _finalize_codex_rollout_token_usage(
     return _finalize_token_usage(acc, accounting="cumulative_session_total")
 
 
+def _collect_codex_command_reads(parsed_cmd: Any, cmd_str: str, cmd_cwd: str | None) -> list[tuple[str, str]]:
+    read_targets: list[tuple[str, str]] = []
+    seen_reads: set[str] = set()
+    if isinstance(parsed_cmd, list):
+        for entry in parsed_cmd:
+            if isinstance(entry, dict) and entry.get("type") == "read" and isinstance(entry.get("path"), str):
+                norm = _normalize_codex_path(entry["path"], cmd_cwd)
+                if norm and norm not in seen_reads:
+                    seen_reads.add(norm)
+                    read_targets.append((norm, "parsed_cmd_read"))
+    if not read_targets and cmd_str:
+        shell_reads, is_conditional_read = _extract_shell_reads_with_confidence(cmd_str, cmd_cwd)
+        read_tag = "shell_read_unverified" if is_conditional_read else "shell_read"
+        for norm in shell_reads:
+            if norm not in seen_reads:
+                seen_reads.add(norm)
+                read_targets.append((norm, read_tag))
+    return read_targets
+
+
 def _emit_codex_command_events(
     events: list[dict[str, Any]],
     seq: int,
@@ -1028,24 +1073,12 @@ def _emit_codex_command_events(
         command_output_preview=_truncate_preview(output_text),
     ))
 
-    read_targets: list[tuple[str, str]] = []
-    seen_reads: set[str] = set()
-    if isinstance(parsed_cmd, list):
-        for entry in parsed_cmd:
-            if isinstance(entry, dict) and entry.get("type") == "read" and isinstance(entry.get("path"), str):
-                norm = _normalize_codex_path(entry["path"], cmd_cwd)
-                if norm and norm not in seen_reads:
-                    seen_reads.add(norm)
-                    read_targets.append((norm, "parsed_cmd_read"))
-    if not read_targets and cmd_str:
-        for norm in _extract_shell_read_paths(cmd_str, cmd_cwd):
-            if norm not in seen_reads:
-                seen_reads.add(norm)
-                read_targets.append((norm, "shell_read"))
+    read_targets = _collect_codex_command_reads(parsed_cmd, cmd_str, cmd_cwd)
 
     gov_ver: str | None = None
     for idx, (rpath, rsrc) in enumerate(read_targets, 1):
-        found = _maybe_extract_governance_version(rpath, output_text) if not is_err else None
+        unverified_shell = rsrc == "shell_read_unverified"
+        found = _maybe_extract_governance_version(rpath, output_text) if (not is_err and not unverified_shell) else None
         if found:
             gov_ver = found
         seq += 1
@@ -1058,14 +1091,14 @@ def _emit_codex_command_events(
             step_index=None,
             ts=ts,
             event_type="tool_call",
-            truncated=ev_truncated,
+            truncated=ev_truncated or unverified_shell,
             tool_name="read_file",
             raw_tool_name=rsrc,
             call_id=f"{call_id}:read:{idx}",
             target_path=rpath,
             is_error=is_err,
             error_class=err_cls,
-            result_observed=result_observed,
+            result_observed=False if unverified_shell else result_observed,
         ))
     return seq, gov_ver
 
@@ -1405,14 +1438,21 @@ def _handle_rollout_event_msg(
             events, seq, item=pl["item"], source_label=source_label, session_id=session_id,
             line_no=line_no, ts=ts, cwd=cwd, seen_subagents=seen_subagents,
         )
-        return seq, found_ver, 0, False, False
-    return seq, None, int(sub == "task_started"), (sub == "task_complete"), (sub == "turn_aborted")
+        return seq, found_ver, 0, None
+    turn_state = {"task_started": "started", "task_complete": "completed", "turn_aborted": "aborted"}.get(sub)
+    return seq, None, int(sub == "task_started"), turn_state
 
 
-def _rollout_terminal_status(*, has_unpaired: bool, saw_turn_aborted: bool, saw_task_complete: bool, turns_started: int) -> str:
-    if has_unpaired or saw_turn_aborted:
+def _rollout_terminal_status(
+    *,
+    has_unpaired: bool,
+    saw_turn_aborted: bool,
+    last_turn_state: str | None,
+    turns_started: int,
+) -> str:
+    if has_unpaired or saw_turn_aborted or last_turn_state in {"started", "aborted"}:
         return "incomplete"
-    if saw_task_complete:
+    if last_turn_state == "completed":
         return "completed"
     return "incomplete" if turns_started > 0 else "unknown"
 
@@ -1432,7 +1472,7 @@ def _parse_codex_rollout(
     seen_subagents: set[str] = set()
     pending_calls: dict[str, dict[str, Any]] = {}
     turns_started = 0
-    saw_task_complete = False
+    last_turn_state: str | None = None
     saw_turn_aborted = False
     item_types = _scan_rollout_item_types(records)
 
@@ -1451,13 +1491,15 @@ def _parse_codex_rollout(
         elif rtype == "token_usage_record":
             usage_records.append(pl)
         elif rtype == "event_msg":
-            seq, found_ver, dt, tc, ta = _handle_rollout_event_msg(
+            seq, found_ver, dt, turn_state = _handle_rollout_event_msg(
                 events, seq, pl=pl, line_no=line_no, ts=ts, source_label=source_label,
                 session_id=session_id, cwd=cwd, seen_subagents=seen_subagents, token_counts=token_counts,
             )
             turns_started += dt
-            saw_task_complete = saw_task_complete or tc
-            saw_turn_aborted = saw_turn_aborted or ta
+            if turn_state is not None:
+                last_turn_state = turn_state
+                if turn_state == "aborted":
+                    saw_turn_aborted = True
             gov_version = found_ver or gov_version
         elif rtype == "response_item":
             seq, found_ver = _handle_rollout_response_item(
@@ -1476,7 +1518,7 @@ def _parse_codex_rollout(
     terminal_status = _rollout_terminal_status(
         has_unpaired=has_unpaired,
         saw_turn_aborted=saw_turn_aborted,
-        saw_task_complete=saw_task_complete,
+        last_turn_state=last_turn_state,
         turns_started=turns_started,
     )
     session = {
@@ -1533,6 +1575,16 @@ def _handle_exec_item_completed(
     return seq, None
 
 
+def _exec_terminal_status(last_turn_state: str | None, saw_failed: bool, turns_started: int) -> str:
+    if last_turn_state == "failed" or (saw_failed and last_turn_state != "started"):
+        return "failed"
+    if last_turn_state == "started":
+        return "incomplete"
+    if last_turn_state == "completed":
+        return "completed"
+    return "incomplete" if turns_started > 0 else "unknown"
+
+
 def _parse_codex_exec_json(
     records: list[tuple[int, dict[str, Any]]],
     source_label: str,
@@ -1543,7 +1595,7 @@ def _parse_codex_exec_json(
     gov_version = "unknown"
     usage_acc = _init_token_usage_acc()
     turns_started = 0
-    saw_completed = False
+    last_turn_state: str | None = None
     saw_failed = False
 
     for line_no, rec in records:
@@ -1555,11 +1607,13 @@ def _parse_codex_exec_json(
             events.append(_make_event(seq, source_label=source_label, session_id=session_id, harness="codex", line_number=line_no, step_index=None, ts=ts, event_type="session_start"))
         elif rtype == "turn.started":
             turns_started += 1
+            last_turn_state = "started"
         elif rtype == "turn.completed":
-            saw_completed = True
+            last_turn_state = "completed"
             _accumulate_token_usage(usage_acc, _extract_codex_usage_dict(rec.get("usage")), is_checkpoint=False, count_turn=True)
         elif rtype in {"turn.failed", "error"}:
             saw_failed = True
+            last_turn_state = "failed"
             err_obj = rec.get("error") if isinstance(rec.get("error"), dict) else {}
             err_msg = str(err_obj.get("message") or rec.get("message") or "turn failed")
             is_err, err_cls = _classify_error(is_error=True, exit_code=None, content=err_msg, agc_payload=None)
@@ -1572,7 +1626,7 @@ def _parse_codex_exec_json(
             gov_version = found_ver or gov_version
 
     usage_acc["turns_total"] = max(int(usage_acc["turns_total"]), turns_started)
-    terminal_status = "failed" if saw_failed else ("completed" if saw_completed else ("incomplete" if turns_started > 0 else "unknown"))
+    terminal_status = _exec_terminal_status(last_turn_state, saw_failed, turns_started)
     session = {
         "session_id": session_id,
         "harness": "codex",

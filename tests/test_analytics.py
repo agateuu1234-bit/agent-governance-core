@@ -1153,6 +1153,132 @@ class AnalyticsTests(unittest.TestCase):
         self.assertIn("input=500", md)
         self.assertNotIn("input=600", md)
 
+    def test_codex_conditional_shell_read_degrades_to_unknown_not_executed(self) -> None:
+        from agc_core.analytics import analyze_trace
+        from agc_core.trace_adapter import load_trace
+
+        res_payload = _resolved_payload(
+            task_id="t-cond",
+            harness="codex",
+            policy_docs=[],
+            workflows=[],
+            required_skills=[{"name": "review-routing", "path": "/gov/review-routing/SKILL.md"}],
+        )
+        rollout_path = self.tmp / "rollout_cond_read.jsonl"
+        lines = [
+            {"type": "session_meta", "payload": {"id": "codex-cond-1", "cwd": "/tmp/ws"}},
+            {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t1"}},
+            {
+                "type": "event_msg",
+                "payload": {
+                    "type": "item_completed",
+                    "item": {
+                        "id": "cmd-integ",
+                        "type": "CommandExecution",
+                        "command": ["/bin/zsh", "-lc", "false && cat /gov/agc-integration/SKILL.md || true"],
+                        "parsed_cmd": [{"type": "unknown", "cmd": "false && cat /gov/agc-integration/SKILL.md || true"}],
+                        "aggregated_output": "",
+                        "exit_code": 0,
+                        "status": "Completed",
+                    },
+                },
+            },
+            {
+                "type": "event_msg",
+                "payload": {
+                    "type": "item_completed",
+                    "item": {
+                        "id": "cmd-agc",
+                        "type": "CommandExecution",
+                        "command": ["agc", "resolve", "--task-json", "{\"task_id\":\"t-cond\"}", "--harness", "codex"],
+                        "aggregated_output": json.dumps(res_payload),
+                        "exit_code": 0,
+                        "status": "Completed",
+                    },
+                },
+            },
+            {
+                "type": "event_msg",
+                "payload": {
+                    "type": "item_completed",
+                    "item": {
+                        "id": "cmd-skill",
+                        "type": "CommandExecution",
+                        "command": ["/bin/zsh", "-lc", "false && cat /gov/review-routing/SKILL.md || true"],
+                        "parsed_cmd": [{"type": "unknown", "cmd": "false && cat /gov/review-routing/SKILL.md || true"}],
+                        "aggregated_output": "",
+                        "exit_code": 0,
+                        "status": "Completed",
+                    },
+                },
+            },
+            {"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t1"}},
+        ]
+        rollout_path.write_text("\n".join(json.dumps(x) for x in lines) + "\n", encoding="utf-8")
+
+        report = analyze_trace(load_trace(rollout_path))
+        by_id = _opp_by_id(report)
+        self.assertEqual(by_id["integration_skill_read"]["status"], "U")
+        self.assertNotEqual(by_id["integration_skill_read"]["status"], "E")
+        self.assertEqual(by_id["resolved_required_skills_read:review-routing"]["status"], "U")
+        self.assertNotEqual(by_id["resolved_required_skills_read:review-routing"]["status"], "E")
+
+    def test_codex_multiturn_incomplete_session_avoids_false_miss_or_executed(self) -> None:
+        from agc_core.analytics import analyze_trace
+        from agc_core.trace_adapter import load_trace
+
+        res_payload = _resolved_payload(
+            task_id="t-mt",
+            harness="codex",
+            policy_docs=[],
+            workflows=[],
+            required_skills=[{"name": "workflow-routing", "path": "/gov/workflow-routing/SKILL.md"}],
+        )
+        checkpack = {
+            "schema": "agc-checkpack/v1",
+            "pack_id": "mt-pack",
+            "checks": [
+                {
+                    "id": "final_verify",
+                    "title": "Final verification on complete session",
+                    "stage": "verification",
+                    "applies_when": {"requires_session_complete": True},
+                    "evidence_rule": {"kind": "command_after_last_write", "command_regex": "pytest"},
+                }
+            ],
+        }
+
+        rollout_path = self.tmp / "rollout_mt_incomplete.jsonl"
+        lines = [
+            {"type": "session_meta", "payload": {"id": "codex-mt-2", "cwd": "/tmp/ws"}},
+            {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t1"}},
+            {
+                "type": "event_msg",
+                "payload": {
+                    "type": "item_completed",
+                    "item": {
+                        "id": "cmd-agc",
+                        "type": "CommandExecution",
+                        "command": ["agc", "resolve", "--task-json", "{\"task_id\":\"t-mt\"}", "--harness", "codex"],
+                        "aggregated_output": json.dumps(res_payload),
+                        "exit_code": 0,
+                        "status": "Completed",
+                    },
+                },
+            },
+            {"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t1"}},
+            {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t2"}},
+        ]
+        rollout_path.write_text("\n".join(json.dumps(x) for x in lines) + "\n", encoding="utf-8")
+
+        report = analyze_trace(load_trace(rollout_path), checks=checkpack)
+        self.assertEqual(report["observed"]["truncation_and_completeness"]["terminal_status"], "incomplete")
+        by_id = _opp_by_id(report)
+        self.assertEqual(by_id["resolved_required_skills_read:workflow-routing"]["status"], "U")
+        self.assertEqual(by_id["resolved_required_skills_read:workflow-routing"]["reason_code"], "TRUNCATED_OR_INCOMPLETE_TRACE")
+        self.assertEqual(by_id["final_verify"]["status"], "U")
+        self.assertEqual(by_id["final_verify"]["reason_code"], "INCOMPLETE_SESSION")
+
 
 if __name__ == "__main__":
     unittest.main()

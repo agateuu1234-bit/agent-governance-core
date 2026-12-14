@@ -724,6 +724,8 @@ def _check_integration_skill_read(observed: dict[str, Any], term_status: str, ha
         rc = "INCOMPLETE_OR_TRUNCATED_SESSION" if st == "AU" else "READ_ONLY_OR_QA_SESSION"
         return _opp("integration_skill_read", "Read canonical agc-integration SKILL.md", "startup_resolution", st, rc)
     if agc_calls:
+        if has_trunc or term_status != "completed":
+            return _opp("integration_skill_read", "Read canonical agc-integration SKILL.md", "startup_resolution", "U", "TRUNCATED_OR_INCOMPLETE_TRACE", [agc_calls[0]["evidence_ref"]])
         return _opp("integration_skill_read", "Read canonical agc-integration SKILL.md", "startup_resolution", "M", "AGC_INVOKED_WITHOUT_INTEGRATION_SKILL_READ", [agc_calls[0]["evidence_ref"]])
     return _opp("integration_skill_read", "Read canonical agc-integration SKILL.md", "startup_resolution", "U", "NO_AGC_TRIGGER_OBSERVED_ON_WRITES", [writes[0]["evidence_ref"]])
 
