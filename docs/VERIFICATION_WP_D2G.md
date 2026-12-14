@@ -1,8 +1,8 @@
 # Verification Report — `WP-D2-G` (Architecture Sync, Personal Governance Generalization & `v0.5.1` Regression Analysis)
 
-- **Date:** 2026-12-13
-- **Work Package:** `WP-D2-G` (`W2 — Standard`; Candidate PRs Only — **NOT Merged / NOT Applied to Production**)
-- **Active Deployed Runtime Evaluated:** `v0.5.1-23d89fe` (PR #12 merged @ `23d89fec40668503d48d6dd56d8975e8b5d5284b`)
+- **Date:** 2026-12-13 (Candidate PRs) / 2026-12-14 (Formal Migration, Deployment & Closure)
+- **Work Package:** `WP-D2-G` (`W2 — Standard`; **DONE — Merged, Deployed Globally & Accepted by User**)
+- **Active Deployed Runtime Evaluated:** `v0.5.1-23d89fe` (unchanged; PR #12 merged @ `23d89fec40668503d48d6dd56d8975e8b5d5284b`)
 - **CLI Versions Verified:** `agy 1.5.30`, `codex-cli 0.171.0`, `omp/19.1.1`, `python 3.14.7`
 - **Incremental Cash Spend:** `$0.00`
 
@@ -41,7 +41,7 @@ All `11` production assets snapshotted before `WP-D2-G` execution remain **byte-
 | Antigravity `v0.5.1` default-permission lifecycle (`E1`–`E4` fresh `agy --mode auto --sandbox`) | `live_verified` *(Reused `WP-D2-R`)* | **PASS (`4/4`)** | Natural `agc-integration` `0.2.2` trigger, `PERMISSION_DENIED` escalation recovery, canonical reads (`0` symlink retries), `.agc/tasks/` `--save`, fresh-session `agc load`, `CORRUPT_STATE_FILE` stop, Q&A non-trigger (`.agc/evidence/wp-d2-r/v051_post_deploy_verification.json`). |
 | Codex `Minimal Adaptation` Q&A, non-dev `resource-routing`, `agy -> codex -> agy` handoff & P1 `omp_review` | `live_verified` *(Reused `WP-D2-P`)* | **PASS (`T2a`–`T3d`)** | `PILOT-PREPR L1 PASS` (`kimi-code/kimi-for-coding`, P1 one-time approval, `1/3/6` budget continuity; `docs/VERIFICATION_WP_D2P.md`). |
 | Isolated OMP primary-agent live probes (`OMP-1` Q&A, `OMP-2` read-only dev task via `opencode-go/deepseek-v4.1-flash`) | `live_verified` *(Isolated repo `AGENTS.md`)* | **PASS (`2/2`)** | `OMP-1`: `0` tool calls (`38` events). `OMP-2`: read `app.py` and `agc-integration` `0.2.2`, ran `agc resolve --harness omp`, read `workflow-routing/SKILL.md` & `review-routing/SKILL.md`, classified `W1`, and honestly reported `--save` blocked by read-only constraint. *Caveat:* live `$HOME/.omp/agent/AGENTS.md` stayed untouched during probe, so OMP saw both live global and isolated repo `AGENTS.md`. |
-| Pure global-only `AGENTS.md` swap acceptance (`Codex` `$CODEX_HOME/AGENTS.md` & `OMP` `$HOME/.omp/agent/AGENTS.md` without repo `AGENTS.md`), plus Antigravity post-merge reload of updated `GEMINI.md` | `post_deploy_acceptance_required` | **PENDING POST-DEPLOY** | Intentionally deferred because this WP prohibits editing live global rule files prior to explicit user approval. |
+| Pure global-only `AGENTS.md` swap acceptance (`Codex` `$CODEX_HOME/AGENTS.md` & `OMP` `$HOME/.omp/agent/AGENTS.md` without repo `AGENTS.md`), plus Antigravity post-merge reload of updated `GEMINI.md` | `post_deploy_acceptance_required` | **PENDING POST-DEPLOY -> COMPLETED IN SECTION 4.2** | Pre-cutover candidate PR deferred live writes until explicit user authorization; post-cutover live fresh-session results and harness boundaries are now recorded in Section 4.2. |
 | OMP read-only Reviewer mechanical suppression (`--no-context-files --no-rules --no-skills --no-tools --tools read,grep,glob`) | `live_verified` | **PASS (`3/3`)** | Corroborated across all three `L2` gates (`1/3/6` each, strictly `read`/`grep`/`glob` only, `0` AGC/bash/write calls): `D2G-PLAN` (`d2g_plan_r1_redacted.json`), `D2G-AGC-PREPR` (`d2g_agc_prepr_r1_redacted.json`), and `D2G-GOV-PREPR` (`d2g_gov_prepr_r1_redacted.json`). |
 
 ---
@@ -78,9 +78,59 @@ All `11` production assets snapshotted before `WP-D2-G` execution remain **byte-
 
 ### 3.3 Minimal Evidence-Backed Improvements Applied in Candidate PR (Zero Core/Studio/Host-Perm Edits)
 
-- **Applied in `<PERSONAL_GOV_REPO>` (`feat/generalize-personal-governance`, Pending User Approval):**
+- **Applied in `<PERSONAL_GOV_REPO>` (`feat/generalize-personal-governance`, Merged via `<PERSONAL_GOV_REPO>` PR #19 @ `d2dc462`):**
   1. Replaced prose-order AGC routing in `COMMON_RULES.md` with an explicit **4-Step Mandatory Startup Sequence** (canonical integration skill first -> `--harness` resolve/load **plus** mandatory `--save` completion before coding -> read **all** returned canonical paths before classification/planning/coding/review -> explicit `W`-tier & manifest-backed review).
   2. Added an explicit **`<skills>` Symlink Override** rule in `overlays/antigravity.md` forbidding `read_file` on `$HOME/.gemini/config/skills/*` symlinks and noting that `280K Auto Compact` depends on launcher env inheritance.
   3. Added an explicit **anti-improvisation rule** in `skills/review-routing/SKILL.md` Section 3 prohibiting improvised reviewer commands (such as raw `codex exec` without manifest-verified provider/model/effort, read-only flags, and `Review Budget`) before reading `review-models.yaml`.
 - **Non-Modified Boundaries:** Zero changes made to `agc_core/`, `agc_studio/`, `skills/agc-integration/SKILL.md`, host `settings.json`, or live `<PERSONAL_GOV_REPO>` `main`; no general Hardening work package opened.
 - **Analytics Negative Benchmark Registration:** `Case E2-NEG-01` is archived in `.agc/evidence/wp-d2-g/analytics_negative_case_e2_neg_01_redacted.json` as an `E2-MVP` Governance Analytics negative regression case (`Declared` != `Resolved` != `Observed`, isolating missed canonical reads, missed `--save`, and unmanifested review).
+
+---
+
+## 4. Post-Merge Deployment, Live Fresh-Session Acceptance & Residual Boundaries (`Sections E–H`, `2026-12-14`)
+
+Following explicit user authorization to execute the `WP-D2-G` cutover, Sections E–H completed merge, live global governance deployment across all three harnesses, snapshot drift verification and refresh, fresh-session acceptance, and protected-asset verification with `$0.00` incremental cash spend.
+
+### 4.1 Merged Revisions, Rollback Baseline & Live Global Entries
+
+*(Evidence archives: `.agc/evidence/wp-d2-g/WP_D2G_MIGRATION_CHECKPOINT.json` and `.agc/evidence/wp-d2-g/post_cutover_assets_verification.json`, `PRIVACY_HITS: 0`.)*
+
+- **Merged PRs:**
+  - `agateuu1234-bit/agent-governance-core` **PR #13:** `MERGED` into `main @ da376b2dd53e7342b92852d9015af00efc5558a8` (reviewed SHA `cbedb27ca33d27b356eb59c277f76b20fd442e4e`, `D2G-AGC-PREPR` `L2 PASS 1/3/6`).
+  - `<PERSONAL_GOV_REPO>` **PR #19 (`feat/generalize-personal-governance`):** squash-merged with `--match-head-commit 47a47ba83b00bf8a280cc91fabe57a9181ac4d44` into `main @ d2dc462327fa9685b8350b53ce82887c92675866` (`D2G-GOV-PREPR` `L2 PASS 2/3/6`: Round 1 `0C/0M/3m/2s` on `459d203b6de5f3f6547219373261e662ae36125b`, Round 2 `0C/0M/1m/2s` on `47a47ba83b00bf8a280cc91fabe57a9181ac4d44`; user accepted Round 2 Minor 1, Round 3 not required).
+- **Preserved Rollback Baseline:**
+  - `<PERSONAL_GOV_REPO>` pre-cutover `main @ 3f64ddb5164f80b48131c6ed80b9b3ec22343f9c`.
+  - Private pre-migration backup `<AGC_HOME>/backups/pre-personal-gov-generalization/` (`0700` dir / `0600` files): `6 / 6` backed-up assets match `BACKUP_MANIFEST.json` (`0` credentials or auth tokens copied).
+- **Live Global Entries Deployed & Verified (`assemble_entries.py --check` exit `0`, `--check-deployed` `3/3 MATCH`, `<PERSONAL_GOV_REPO>` unit tests `7/7 OK`, `agc adapter locate --agent codex --scope global` `9,783 B <= 32,768 B`, `0` conflicts):**
+  - **Antigravity** (`$HOME/.gemini/config/GEMINI.md`, symlink -> `<PERSONAL_GOV_REPO>/GEMINI.md`): `9,517` bytes, SHA-256 `254353aa24875426414504541dd108e9512ea553fd2b96f171a7793a6faa9300`
+  - **Codex** (`$HOME/.codex/AGENTS.md`): `9,783` bytes, SHA-256 `737295ae150c3a35c8c205b0e3e4c7c3b5f9f2100305b738ce6a268be5924df9` (`<= 32,768` B cap)
+  - **OMP** (`$HOME/.omp/agent/AGENTS.md`): `9,880` bytes, SHA-256 `005dcaab4e7b6d26b4c0a6e07b1e6a58235038f90575d3d9c7d1b97b70de5867` (`<= 32,768` B cap)
+
+### 4.2 Live Fresh-Session Acceptance Matrix (`Section F`)
+
+*(Evidence archive: `.agc/evidence/wp-d2-g/post_deploy_acceptance_redacted.json`, `PRIVACY_HITS: 0`. Executed in `3` clean disposable Git repositories under `<TMP_ACCEPT_ROOT>` with `0` project `AGENTS.md`, `0` project `GEMINI.md`, `0` `.agents/`, and `0` corrective hints; temporary workspaces and Antigravity test conversations cleaned after verification.)*
+
+| Harness & CLI Mode | Scenarios Verified | Governance, Dev & Recovery Outcome | Independent Review Closure Boundary |
+|---|---|---|---|
+| **Antigravity** (`agy 1.5.30 --mode auto --sandbox`, no `--settings` override) | `F1a` (Q&A negative control), `F1b` (`Case E2-NEG-01` regression + dev task) | **PASS:** `F1a` returned `323` (`0` AGC calls, `0` `.agc/`). `F1b` completed in `1` turn (`392.556s`, `SUCCESS`): auto-read `agc-integration` `0.2.2`, **`0` legacy `~/.gemini/config/skills/*` symlink reads**, recovered Seatbelt `PERMISSION_DENIED`, persisted `.agc/tasks/feat-clamp.json`, read all `5` canonical governance docs + `review-models.yaml` + `test-driven-development`, classified `W1`, committed `2ce65588c183d03902a2796afa2655ef3b885c41` on `feat/clamp` (`8/8` tests OK). | **Full Independent Review Closure Verified:** Invoked manifest-backed `omp_review` (`opencode-go/glm-5.3` high, excluding `google`; `485` events, empty stderr, `read`/`glob` only) -> **`PASS` (`1 / 3 / 6`)**, `0` improvised raw `codex exec` calls. |
+| **OMP** (`omp --mode json --no-session --print`, pure global `$HOME/.omp/agent/AGENTS.md`) | `F3a` (Q&A), `F3b` (non-dev), `F3c` T1 (dev + nested review), `F3c` T2 (fresh resume) | **PASS:** `F3a` returned `437` (`0` tool calls, `0` `.agc/`). `F3b` resolved `work_class="non-development"` (`default-workflow`, `0` forced software stages, `0` edits). `F3c` T1 (`kimi-code/kimi-for-coding`, author family `moonshot`) saved `.agc/tasks/parse-duration.json`, read `5` canonical docs + `review-models.yaml`, classified `W1`, ran TDD (`5/5` OK), committed `4ad94cb501413a785540475e11a76738eee80ff3` on `feat/parse-duration`. `F3c` T2 (`agc load`) returned `LOADED` (`integrity_ok: true`, `governance_current: true`), re-read `5` canonical docs, verified `5/5` tests (`0` edits). | **Full Nested Independent Review Closure Verified:** Coordinator invoked nested `omp_review` (`opencode-go/deepseek-v4.1-flash` high, excluding `moonshot`; full mechanical suppression `--no-session --no-title --no-tools --no-extensions --no-skills --no-rules --no-context-files --no-prewalk --offline --tools read,grep,glob` + disabled retry/fallback `runtime_overlay`) -> exit `0` (`42.5s`, empty stderr, strictly `read(app.py)` & `read(test_app.py)`) -> **`PASS` (`1 / 3 / 6`)**. |
+| **Codex** (`codex exec`, pure global `$HOME/.codex/AGENTS.md`, non-interactive) | `F2a` (Q&A), `F2b` (non-dev), `F2c` T1 (`-s workspace-write`), `F2c` T2 (`-s read-only` resume) | **PASS (Global Governance, Dev & Recovery):** `F2a` returned direct answer (`0` AGC calls, `0` `.agc/`). `F2b` resolved `work_class="non-development"` (`default-workflow` + `resource-routing`, `0` software stages, `0` edits). `F2c` T1 activated pure global `AGENTS.md`, saved `.agc/tasks/slugify.json`, read `5` canonical docs, classified `W1`, ran TDD (`8/8` OK, `git diff --check` exit `0`), honestly reported `.git` read-only Seatbelt prevented branch/commit, `0` improvised review or self-approval. `F2c` T2 returned `LOADED` (`integrity_ok: true`, `governance_current: true`), read `5` canonical docs, re-ran `8/8` tests (`0` edits), reported pending Pre-PR Review gate honestly. | **Non-Interactive Independent Review Delivery Closure NOT Completed in This Pass:** Non-interactive `codex exec` did not complete commit + independent Review delivery closure due to native `-s workspace-write` `.git` read-only Seatbelt enforcement and the interactive P1 `on-request` human approval boundary required to run `omp` review (prior interactive P1 Codex-initiated `omp_review` `L1 PASS` remains separately evidenced in `docs/VERIFICATION_WP_D2P.md`). |
+
+### 4.3 `Case E2-NEG-01` Paired Analytics Input (No Deterministic Soft-Governance Guarantee)
+
+- `Case E2-NEG-01` (pre-migration negative adherence-drift trace archived in `.agc/evidence/wp-d2-g/analytics_negative_case_e2_neg_01_redacted.json`) and post-deploy `F1b` (single-run regression pass archived in `.agc/evidence/wp-d2-g/post_deploy_acceptance_redacted.json`) are retained together as paired **negative and positive-control inputs** for future `E2-MVP` Governance Analytics.
+- **Explicit Epistemic Boundary:** Passing `F1b` once demonstrates reduced startup friction under the generalized 4-step global governance entry; it does **not** constitute a deterministic guarantee of LLM soft-governance adherence (`Skill Read != Followed`, `LOADED != PASS`, `is_authorization_or_pass: false`).
+
+### 4.4 Non-Migrated Protected Assets & Documented Residual Items (Out of Closure Scope)
+
+- **Unchanged Protected Assets (`post_cutover_assets_verification.json`):**
+  - `AGC v0.5.1-23d89fe` (`<AGC_HOME>/current -> releases/v0.5.1-23d89fe`; `agc-integration/SKILL.md` `12,383` B, SHA-256 `7cb238959b3f031c0f4ba2a0c034722ea973acf792c06f5910a7695c4e03cd82`, `match: true`).
+  - `<AGC_HOME>/library/catalog.json` (`agc-catalog/v1`, `1,974` B, SHA-256 `63b0d1fa17af7575f6ca56d9b714b9901855f885dce624461932c0fef66776ad`, `match: true`).
+  - `<AGC_HOME>/library/skills-lock.json` (`2,663` B, SHA-256 `75c3e9f024f4d07a20827132d20818a43119ed693f43cb3ceaf8b9c6c5094228`, `match: true`).
+  - `$HOME/.codex/config.toml` (`8,214` B, SHA-256 `d83a6a75c02965cd8a4ff7373885258b55a96e87cd2e2efccdbcd45674423587`, `match: true`).
+  - Host permissions and auth remain unchanged (`$0.00` incremental cash spend).
+- **Residual Items Recorded As-Is (Explicitly Not Fixed / Not Expanded):**
+  1. **External pre-resume `$HOME/.gemini/antigravity-cli/settings.json` delta:** Changed externally at `2026-12-14 08:59:26` (`+130` B, SHA-256 `90d367a42b8cec08a101d95ccc468f17f9c6cb28c13e1a3216fce15e3bf1771f` -> `bb50acaf50bab5929afe8685c311697323212eec6e2d777b4b3e71d30117805c`, `22,198` B) prior to resuming `WP-D2-G`; verified `0` AGC/governance/superpowers allow rules present and `0` edits across Sections E–H (byte-identical pre/post cutover).
+  2. **Historical paused `.agc/tasks/*.json` drift:** After PR #19 cutover, all `7` historical task snapshots in `.agc/tasks/` deterministically returned `exit 3 (DRIFTED: development-workflow, review-routing)` and were left untouched (`0` mutated or deleted); only `.agc/tasks/wp-d2-g.json` was refreshed to `LOADED` (`exit 0`, `integrity_ok: true`, `governance_current: true`) without resetting any Review Budgets.
+  3. **Codex native permission & Seatbelt boundaries:** `.git` read-only enforcement under `-s workspace-write` and interactive P1 `on-request` human approval for `omp` review remain native host boundaries, left untouched.
+  4. **Reviewer quota pool status (`2026-12-14` snapshot):** `opencode-go` monthly `98%` used (`2%` remaining, warning), `openai-codex` 7d `85%` used (`15%` remaining), `kimi-code` 7d `0%` used (`100%` remaining); recorded for operational awareness only.
