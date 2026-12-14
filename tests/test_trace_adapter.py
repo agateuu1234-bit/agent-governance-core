@@ -286,7 +286,7 @@ class TraceAdapterTests(unittest.TestCase):
             ],
         )
 
-    def test_redact_paths_missing_input_and_codex_deferred(self) -> None:
+    def test_redact_paths_missing_input_and_unsupported_formats(self) -> None:
         from agc_core.trace_adapter import load_trace, write_trace
 
         home_str = str(Path.home())
@@ -327,16 +327,19 @@ class TraceAdapterTests(unittest.TestCase):
             load_trace(self.tmp / "does-not-exist.jsonl")
         self.assertEqual(missing_ctx.exception.reason, "MISSING_TRACE_INPUT")
 
-        codex_path = self.tmp / "rollout.jsonl"
-        _write_jsonl(codex_path, [{"type": "session_meta", "payload": {"id": "c1"}}])
-        with self.assertRaises(AgcBlockedError) as codex_ctx:
-            load_trace(codex_path)
-        self.assertEqual(codex_ctx.exception.reason, "UNSUPPORTED_TRACE_FORMAT")
-        self.assertIn("WP-E2-2", str(codex_ctx.exception.extra.get("detail", "")))
+        with self.assertRaises(AgcBlockedError) as omp_ctx:
+            load_trace(log_path, harness="omp")
+        self.assertEqual(omp_ctx.exception.reason, "UNSUPPORTED_TRACE_FORMAT")
 
-        with self.assertRaises(AgcBlockedError) as explicit_codex_ctx:
-            load_trace(log_path, fmt="codex_rollout")
-        self.assertEqual(explicit_codex_ctx.exception.reason, "UNSUPPORTED_TRACE_FORMAT")
+        unknown_path = self.tmp / "unknown.jsonl"
+        _write_jsonl(unknown_path, [{"foo": "bar"}])
+        with self.assertRaises(AgcBlockedError) as unknown_ctx:
+            load_trace(unknown_path)
+        self.assertEqual(unknown_ctx.exception.reason, "UNSUPPORTED_TRACE_FORMAT")
+
+        with self.assertRaises(AgcBlockedError) as mismatch_ctx:
+            load_trace(log_path, harness="codex", fmt="agy_transcript")
+        self.assertEqual(mismatch_ctx.exception.reason, "UNSUPPORTED_TRACE_FORMAT")
 
     def test_token_usage_metadata_observed_vs_unknown_and_no_fabrication(self) -> None:
         from agc_core.trace_adapter import load_trace
@@ -514,6 +517,404 @@ class TraceAdapterTests(unittest.TestCase):
         self.assertEqual(len(writes), 1)
         self.assertFalse(writes[0]["result_observed"])
         self.assertTrue(writes[0]["truncated"])
+
+    def test_codex_rollout_modern_item_completed_reads_edits_subagent_and_token_accounting(self) -> None:
+        from agc_core.trace_adapter import load_trace
+
+        rollout_path = self.tmp / "rollout-modern.jsonl"
+        _write_jsonl(
+            rollout_path,
+            [
+                {
+                    "timestamp": "2026-12-14T10:00:00Z",
+                    "type": "session_meta",
+                    "payload": {
+                        "id": "codex-sess-1",
+                        "cwd": "/tmp/example-repo",
+                        "cli_version": "0.171.0",
+                        "source": "cli",
+                        "originator": "codex_cli_rs",
+                        "creator_user_id": "sensitive-user-id-should-not-leak",
+                        "creator_account_id": "sensitive-acct-id-should-not-leak",
+                    },
+                },
+                {
+                    "timestamp": "2026-12-14T10:00:01Z",
+                    "type": "turn_context",
+                    "payload": {"model": "gpt-5.4", "cwd": "/tmp/example-repo", "sandbox_policy": {"type": "workspace-write"}},
+                },
+                {
+                    "timestamp": "2026-12-14T10:00:02Z",
+                    "type": "event_msg",
+                    "payload": {"type": "task_started", "turn_id": "t1"},
+                },
+                {
+                    "timestamp": "2026-12-14T10:00:03Z",
+                    "type": "response_item",
+                    "payload": {
+                        "type": "reasoning",
+                        "summary": [{"type": "summary_text", "text": "HIDDEN_SUMMARY_SECRET"}],
+                        "encrypted_content": "ENCRYPTED_BLOB_SECRET",
+                    },
+                },
+                {
+                    "timestamp": "2026-12-14T10:00:04Z",
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "item_completed",
+                        "turn_id": "t1",
+                        "item": {
+                            "type": "Reasoning",
+                            "id": "r1",
+                            "summary_text": ["ITEM_REASONING_SUMMARY_SECRET"],
+                            "raw_content": ["RAW_REASONING_SECRET"],
+                        },
+                    },
+                },
+                {
+                    "timestamp": "2026-12-14T10:00:05Z",
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "item_completed",
+                        "turn_id": "t1",
+                        "item": {
+                            "type": "CommandExecution",
+                            "id": "c1",
+                            "command": ["/bin/zsh", "-lc", "cat .agc/tasks/t1.json /tmp/skills/workflow-routing/SKILL.md"],
+                            "cwd": "/tmp/example-repo",
+                            "parsed_cmd": [
+                                {"type": "read", "name": "t1.json", "path": ".agc/tasks/t1.json"},
+                                {"type": "read", "name": "SKILL.md", "path": "/tmp/skills/workflow-routing/SKILL.md"},
+                            ],
+                            "status": "completed",
+                            "exit_code": 0,
+                            "aggregated_output": "Docs mention path-protection and permission denied rules.",
+                        },
+                    },
+                },
+                {
+                    "timestamp": "2026-12-14T10:00:06Z",
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "item_completed",
+                        "turn_id": "t1",
+                        "item": {
+                            "type": "CommandExecution",
+                            "id": "c2",
+                            "command": ["/bin/zsh", "-lc", "agc load --state .agc/tasks/t1.json --task-id t1 --harness codex"],
+                            "cwd": "/tmp/example-repo",
+                            "parsed_cmd": [{"type": "unknown"}],
+                            "status": "completed",
+                            "exit_code": 0,
+                            "aggregated_output": json.dumps({"status": "LOADED", "task_id": "t1", "integrity_ok": True}),
+                        },
+                    },
+                },
+                {
+                    "timestamp": "2026-12-14T10:00:07Z",
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "item_completed",
+                        "turn_id": "t1",
+                        "item": {
+                            "type": "CommandExecution",
+                            "id": "c3",
+                            "command": ["/bin/zsh", "-lc", "git add -A"],
+                            "cwd": "/tmp/example-repo",
+                            "parsed_cmd": [],
+                            "status": "failed",
+                            "exit_code": 128,
+                            "aggregated_output": "fatal: cannot lock ref 'refs/heads/feat/x': unable to create directory for .git/refs/heads/feat/x",
+                        },
+                    },
+                },
+                {
+                    "timestamp": "2026-12-14T10:00:08Z",
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "item_completed",
+                        "turn_id": "t1",
+                        "item": {
+                            "type": "FileChange",
+                            "id": "fc1",
+                            "status": "completed",
+                            "changes": {
+                                "/tmp/example-repo/app.py": {"type": "update", "unified_diff": "+x=1"},
+                                "/tmp/example-repo/new.py": {"type": "add", "content": "pass"},
+                            },
+                        },
+                    },
+                },
+                {
+                    "timestamp": "2026-12-14T10:00:09Z",
+                    "type": "event_msg",
+                    "payload": {"type": "item_completed", "turn_id": "t1", "item": {"type": "SubAgentActivity", "kind": "started", "id": "sub1", "agent_thread_id": "thread-sub-1"}},
+                },
+                {
+                    "timestamp": "2026-12-14T10:00:10Z",
+                    "type": "event_msg",
+                    "payload": {"type": "item_completed", "turn_id": "t1", "item": {"type": "SubAgentActivity", "kind": "completed", "id": "subagent-completed-thread-sub-1", "agent_thread_id": "thread-sub-1"}},
+                },
+                {
+                    "timestamp": "2026-12-14T10:00:11Z",
+                    "type": "response_item",
+                    "payload": {"type": "compaction", "encrypted_content": "COMPACTION_SECRET"},
+                },
+                {
+                    "timestamp": "2026-12-14T10:00:12Z",
+                    "type": "token_usage_record",
+                    "payload": {
+                        "turn_id": "t1",
+                        "response_id": "resp-1",
+                        "usage": {"input_tokens": 1000, "cached_input_tokens": 600, "output_tokens": 120, "reasoning_output_tokens": 40, "total_tokens": 1120},
+                        "thread_token_usage": {"input_tokens": 1000, "cached_input_tokens": 600, "output_tokens": 120, "reasoning_output_tokens": 40, "total_tokens": 1120},
+                    },
+                },
+                {
+                    "timestamp": "2026-12-14T10:00:13Z",
+                    "type": "token_usage_record",
+                    "payload": {
+                        "turn_id": "t1",
+                        "response_id": "resp-2",
+                        "usage": {"input_tokens": 1500, "cached_input_tokens": 1000, "output_tokens": 80, "reasoning_output_tokens": 20, "total_tokens": 1580},
+                        "thread_token_usage": {"input_tokens": 2500, "cached_input_tokens": 1600, "output_tokens": 200, "reasoning_output_tokens": 60, "total_tokens": 2700},
+                    },
+                },
+                # Duplicate consecutive token_count records emitted by Codex rollout must NOT double-count
+                {
+                    "timestamp": "2026-12-14T10:00:14Z",
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": {
+                            "total_token_usage": {"input_tokens": 2500, "cached_input_tokens": 1600, "output_tokens": 200, "reasoning_output_tokens": 60, "total_tokens": 2700},
+                            "last_token_usage": {"input_tokens": 1500, "cached_input_tokens": 1000, "output_tokens": 80, "reasoning_output_tokens": 20, "total_tokens": 1580},
+                        },
+                    },
+                },
+                {
+                    "timestamp": "2026-12-14T10:00:14Z",
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": {
+                            "total_token_usage": {"input_tokens": 2500, "cached_input_tokens": 1600, "output_tokens": 200, "reasoning_output_tokens": 60, "total_tokens": 2700},
+                            "last_token_usage": {"input_tokens": 1500, "cached_input_tokens": 1000, "output_tokens": 80, "reasoning_output_tokens": 20, "total_tokens": 1580},
+                        },
+                    },
+                },
+                {
+                    "timestamp": "2026-12-14T10:00:15Z",
+                    "type": "event_msg",
+                    "payload": {"type": "task_complete", "turn_id": "t1", "last_agent_message": "Done."},
+                },
+            ],
+        )
+
+        trace = load_trace(rollout_path, redact_paths=True)
+        dumped = json.dumps(trace)
+        self.assertEqual(trace["session"]["harness"], "codex")
+        self.assertEqual(trace["source"]["format"], "codex_rollout")
+        self.assertEqual(trace["session"]["terminal_status"], "completed")
+        self.assertEqual(trace["session"]["session_id"], "codex-sess-1")
+        for secret in (
+            "sensitive-user-id-should-not-leak",
+            "sensitive-acct-id-should-not-leak",
+            "HIDDEN_SUMMARY_SECRET",
+            "ENCRYPTED_BLOB_SECRET",
+            "ITEM_REASONING_SUMMARY_SECRET",
+            "RAW_REASONING_SECRET",
+            "COMPACTION_SECRET",
+        ):
+            self.assertNotIn(secret, dumped)
+
+        reads = [e for e in trace["events"] if e["tool_name"] == "read_file"]
+        self.assertEqual(
+            [e["target_path"] for e in reads],
+            ["/tmp/example-repo/.agc/tasks/t1.json", "/tmp/skills/workflow-routing/SKILL.md"],
+        )
+
+        edits = [e for e in trace["events"] if e["tool_name"] in {"edit_file", "write_file"}]
+        self.assertEqual(
+            [e["target_path"] for e in edits],
+            ["/tmp/example-repo/app.py", "/tmp/example-repo/new.py"],
+        )
+
+        cmds = [e for e in trace["events"] if e["tool_name"] == "run_command"]
+        self.assertEqual(len(cmds), 3)
+        self.assertFalse(cmds[0]["is_error"])
+        self.assertEqual(cmds[0]["error_class"], "none")
+        self.assertEqual(cmds[1]["agc_payload"]["status"], "LOADED")
+        self.assertEqual(cmds[2]["error_class"], "native_permission_or_sandbox")
+
+        subagents = [e for e in trace["events"] if e["tool_name"] == "subagent"]
+        self.assertEqual(len(subagents), 1)
+        self.assertEqual(subagents[0]["actor_provenance"]["agent_thread_id"], "thread-sub-1")
+
+        checkpoints = [e for e in trace["events"] if e["raw_tool_name"] == "CHECKPOINT"]
+        self.assertEqual(len(checkpoints), 1)
+
+        usage = trace["session"]["token_usage"]
+        self.assertEqual(usage["status"], "observed")
+        self.assertEqual(usage["input_tokens"], 2500)
+        self.assertEqual(usage["cache_read_tokens"], 1600)
+        self.assertEqual(usage["output_tokens"], 200)
+        self.assertEqual(usage["accounting"], "cumulative_session_total")
+        self.assertEqual(usage["turns_with_usage"], 2)
+
+    def test_codex_rollout_fallback_function_call_custom_tool_call_and_incomplete_unpaired(self) -> None:
+        from agc_core.trace_adapter import load_trace
+
+        rollout_path = self.tmp / "rollout-fallback.jsonl"
+        _write_jsonl(
+            rollout_path,
+            [
+                {"type": "session_meta", "payload": {"id": "codex-fb-1", "cwd": "/tmp/ws"}},
+                {
+                    "type": "response_item",
+                    "payload": {
+                        "type": "function_call",
+                        "name": "exec_command",
+                        "call_id": "call-1",
+                        "arguments": json.dumps({"cmd": "sed -n '1,20p' docs/SPEC.md", "workdir": "/tmp/ws"}),
+                    },
+                },
+                {
+                    "type": "response_item",
+                    "payload": {
+                        "type": "function_call_output",
+                        "call_id": "call-1",
+                        "output": "Chunk ID: x\nProcess exited with code 0\nOutput:\n# Spec",
+                    },
+                },
+                {
+                    "type": "response_item",
+                    "payload": {
+                        "type": "custom_tool_call",
+                        "name": "apply_patch",
+                        "call_id": "call-2",
+                        "input": "*** Begin Patch\n*** Update File: /tmp/ws/src/main.py\n@@\n+print('hi')\n*** End Patch\n",
+                    },
+                },
+                {
+                    "type": "response_item",
+                    "payload": {
+                        "type": "custom_tool_call_output",
+                        "call_id": "call-2",
+                        "output": json.dumps({"output": "Success. Updated the following files:\nM /tmp/ws/src/main.py\n", "metadata": {"exit_code": 0}}),
+                    },
+                },
+                {
+                    "type": "response_item",
+                    "payload": {
+                        "type": "function_call",
+                        "name": "spawn_agent",
+                        "call_id": "call-3",
+                        "arguments": json.dumps({"agent_type": "default", "message": "check"}),
+                    },
+                },
+                {
+                    "type": "response_item",
+                    "payload": {
+                        "type": "function_call_output",
+                        "call_id": "call-3",
+                        "output": json.dumps({"agent_id": "agent-sub-9"}),
+                    },
+                },
+                {
+                    "type": "response_item",
+                    "payload": {
+                        "type": "function_call",
+                        "name": "exec_command",
+                        "call_id": "call-unpaired",
+                        "arguments": json.dumps({"cmd": "pytest -q"}),
+                    },
+                },
+                {"type": "event_msg", "payload": {"type": "turn_aborted", "reason": "interrupted"}},
+            ],
+        )
+
+        trace = load_trace(rollout_path)
+        self.assertEqual(trace["session"]["terminal_status"], "incomplete")
+        self.assertTrue(trace["session"]["has_truncated_output"])
+        reads = [e for e in trace["events"] if e["tool_name"] == "read_file"]
+        self.assertEqual([e["target_path"] for e in reads], ["/tmp/ws/docs/SPEC.md"])
+        edits = [e for e in trace["events"] if e["tool_name"] in {"edit_file", "write_file"}]
+        self.assertEqual([e["target_path"] for e in edits], ["/tmp/ws/src/main.py"])
+        subs = [e for e in trace["events"] if e["tool_name"] == "subagent"]
+        self.assertEqual(len(subs), 1)
+        cmds = [e for e in trace["events"] if e["tool_name"] == "run_command"]
+        self.assertEqual(len(cmds), 2)
+        self.assertTrue(cmds[0]["result_observed"])
+        self.assertFalse(cmds[1]["result_observed"])
+        self.assertTrue(cmds[1]["truncated"])
+        self.assertEqual(trace["session"]["token_usage"]["status"], "unknown")
+
+    def test_codex_exec_json_commands_file_changes_usage_and_turn_failed_quota(self) -> None:
+        from agc_core.trace_adapter import load_trace
+
+        exec_path = self.tmp / "codex_exec.jsonl"
+        _write_jsonl(
+            exec_path,
+            [
+                {"type": "thread.started", "thread_id": "thread-exec-1"},
+                {"type": "turn.started"},
+                {"type": "item.completed", "item": {"id": "r0", "type": "reasoning", "text": "EXEC_REASONING_SECRET"}},
+                {
+                    "type": "item.completed",
+                    "item": {
+                        "id": "cmd0",
+                        "type": "command_execution",
+                        "command": "/bin/zsh -lc 'cat skills/review-routing/review-models.yaml && pytest -q'",
+                        "aggregated_output": "1 passed",
+                        "exit_code": 0,
+                        "status": "completed",
+                    },
+                },
+                {
+                    "type": "item.completed",
+                    "item": {
+                        "id": "fc0",
+                        "type": "file_change",
+                        "changes": [
+                            {"path": "agc_core/trace_adapter.py", "kind": "update"},
+                            {"path": "tests/test_new.py", "kind": "add"},
+                        ],
+                        "status": "completed",
+                    },
+                },
+                {"type": "item.completed", "item": {"id": "m0", "type": "agent_message", "text": "Turn 1 complete."}},
+                {"type": "turn.completed", "usage": {"input_tokens": 500, "cached_input_tokens": 200, "output_tokens": 50}},
+                {"type": "turn.started"},
+                {"type": "turn.completed", "usage": {"input_tokens": 300, "cached_input_tokens": 100, "output_tokens": 25}},
+                {"type": "turn.failed", "error": {"message": "429 Too Many Requests: rate limit exceeded"}},
+            ],
+        )
+
+        trace = load_trace(exec_path)
+        dumped = json.dumps(trace)
+        self.assertNotIn("EXEC_REASONING_SECRET", dumped)
+        self.assertEqual(trace["session"]["harness"], "codex")
+        self.assertEqual(trace["source"]["format"], "codex_exec_json")
+        self.assertEqual(trace["session"]["session_id"], "thread-exec-1")
+        self.assertEqual(trace["session"]["terminal_status"], "failed")
+
+        reads = [e for e in trace["events"] if e["tool_name"] == "read_file"]
+        self.assertEqual([e["target_path"] for e in reads], ["skills/review-routing/review-models.yaml"])
+        edits = [e for e in trace["events"] if e["tool_name"] in {"edit_file", "write_file"}]
+        self.assertEqual([e["target_path"] for e in edits], ["agc_core/trace_adapter.py", "tests/test_new.py"])
+        cmds = [e for e in trace["events"] if e["tool_name"] == "run_command"]
+        self.assertEqual(len(cmds), 1)
+        self.assertEqual(cmds[0]["exit_code"], 0)
+        self.assertTrue(any(e["error_class"] == "quota_or_rate_limit" for e in trace["events"]))
+
+        usage = trace["session"]["token_usage"]
+        self.assertEqual(usage["status"], "observed")
+        self.assertEqual(usage["input_tokens"], 800)
+        self.assertEqual(usage["cache_read_tokens"], 300)
+        self.assertEqual(usage["output_tokens"], 75)
+        self.assertEqual(usage["turns_with_usage"], 2)
+        self.assertEqual(usage["turns_total"], 2)
 
 
 if __name__ == "__main__":

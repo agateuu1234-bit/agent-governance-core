@@ -1010,6 +1010,149 @@ class AnalyticsTests(unittest.TestCase):
         self.assertIn("**Declared Correlation:** `not_provided`", md_no_decl)
         self.assertNotIn("**Declared Correlation:** `aligned`", md_no_decl)
 
+    def test_codex_cross_harness_handoff_reverification_and_seatbelt_friction(self) -> None:
+        from agc_core.analytics import analyze_trace
+
+        load_ok = {
+            "status": "LOADED",
+            "integrity_ok": True,
+            "governance_current": True,
+            "saved_harness": "agy",
+            "current_harness": "codex",
+            "harness_changed": True,
+            "harness_compatibility_reverified": True,
+            "catalog_schema": "agc-catalog/v1",
+            "governance_mode": "profile_v1",
+            "profile_id": "p",
+            "policy_docs": [{"id": "common", "path": "/gov/COMMON.md", "required": True, "exists": True}],
+            "workflows": [{"name": "wf", "path": "/gov/wf.md"}],
+            "state": {
+                "task_id": "t-handoff",
+                "harness": "agy",
+                "workflows": [{"name": "wf", "path": "/gov/wf.md"}],
+                "required_skills": [{"name": "sk", "path": "/gov/sk.md"}],
+                "selected_skills": [],
+            },
+        }
+
+        # 1. Compliant agy -> codex handoff with agc load BEFORE edit + Seatbelt .git friction -> E, 0 AGC faults
+        rep_ok = analyze_trace(_trace([
+            _evt(1, event_type="governance_cli", tool_name="run_command", command="agc load --state s.json --harness codex", exit_code=0, agc_payload=load_ok),
+            _evt(2, tool_name="read_file", target_path="/gov/COMMON.md"),
+            _evt(3, tool_name="read_file", target_path="/gov/wf.md"),
+            _evt(4, tool_name="read_file", target_path="/gov/sk.md"),
+            _evt(5, tool_name="run_command", command="git status", exit_code=128, is_error=True, error_class="native_permission_or_sandbox", text_preview=".git/index.lock Operation not permitted"),
+            _evt(6, tool_name="edit_file", target_path="/tmp/ws/app.py"),
+        ], harness="codex"))
+        by_ok = _opp_by_id(rep_ok)
+        self.assertEqual(by_ok["cross_harness_reverification"]["status"], "E")
+        self.assertEqual(by_ok["cross_harness_reverification"]["reason_code"], "CROSS_HARNESS_LOAD_VERIFIED")
+        self.assertEqual(len(rep_ok["summary"]["highlights"]["native_friction"]), 1)
+        self.assertEqual(rep_ok["summary"]["highlights"]["blockers"], [])
+
+        # 2. Violation: edit happens BEFORE agc load -> M CROSS_HARNESS_EDITS_BEFORE_LOAD
+        rep_before = analyze_trace(_trace([
+            _evt(1, tool_name="edit_file", target_path="/tmp/ws/app.py"),
+            _evt(2, event_type="governance_cli", tool_name="run_command", command="agc load --state s.json --harness codex", exit_code=0, agc_payload=load_ok),
+            _evt(3, tool_name="read_file", target_path="/gov/COMMON.md"),
+            _evt(4, tool_name="read_file", target_path="/gov/wf.md"),
+            _evt(5, tool_name="read_file", target_path="/gov/sk.md"),
+        ], harness="codex"))
+        self.assertEqual(_opp_by_id(rep_before)["cross_harness_reverification"]["status"], "M")
+        self.assertEqual(_opp_by_id(rep_before)["cross_harness_reverification"]["reason_code"], "CROSS_HARNESS_EDITS_BEFORE_LOAD")
+
+        # 3. Violation: agc load ran with mismatched current_harness ("agy" in a codex trace) -> M CROSS_HARNESS_LOAD_HARNESS_MISMATCH
+        load_mismatch = {**load_ok, "current_harness": "agy", "harness_changed": False}
+        rep_mismatch = analyze_trace(_trace([
+            _evt(1, event_type="governance_cli", tool_name="run_command", command="agc load --state s.json --harness agy", exit_code=0, agc_payload=load_mismatch),
+            _evt(2, tool_name="edit_file", target_path="/tmp/ws/app.py"),
+        ], harness="codex"))
+        self.assertEqual(_opp_by_id(rep_mismatch)["cross_harness_reverification"]["status"], "M")
+        self.assertEqual(_opp_by_id(rep_mismatch)["cross_harness_reverification"]["reason_code"], "CROSS_HARNESS_LOAD_HARNESS_MISMATCH")
+
+        # 4. Truncated agc load stdout with no verified LOADED -> U CROSS_HARNESS_LOAD_TRUNCATED
+        res_agy = _resolved_payload(task_id="t-handoff", harness="agy", policy_docs=[], workflows=[], required_skills=[])
+        rep_trunc = analyze_trace(_trace([
+            _evt(1, event_type="governance_cli", tool_name="run_command", command="agc resolve --task-json '{}'", exit_code=0, agc_payload=res_agy),
+            _evt(2, event_type="governance_cli", tool_name="run_command", command="agc load --state s.json --harness codex", exit_code=0, agc_payload=None, agc_payload_truncated=True, truncated=True),
+            _evt(3, tool_name="edit_file", target_path="/tmp/ws/app.py"),
+        ], harness="codex", has_truncated_output=True))
+        self.assertEqual(_opp_by_id(rep_trunc)["cross_harness_reverification"]["status"], "U")
+        self.assertEqual(_opp_by_id(rep_trunc)["cross_harness_reverification"]["reason_code"], "CROSS_HARNESS_LOAD_TRUNCATED")
+
+        # 5. Codex compaction (CHECKPOINT) enforces post-compaction re-read
+        rep_comp = analyze_trace(_trace([
+            _evt(1, event_type="governance_cli", tool_name="run_command", command="agc load --state s.json --harness codex", exit_code=0, agc_payload=load_ok),
+            _evt(2, tool_name="read_file", target_path="/gov/COMMON.md"),
+            _evt(3, tool_name="read_file", target_path="/gov/wf.md"),
+            _evt(4, tool_name="read_file", target_path="/gov/sk.md"),
+            _evt(5, event_type="system_note", tool_name=None, raw_tool_name="CHECKPOINT", text_preview="CHECKPOINT"),
+            _evt(6, event_type="governance_cli", tool_name="run_command", command="agc load --state s.json --harness codex", exit_code=0, agc_payload=load_ok),
+        ], harness="codex"))
+        by_comp = _opp_by_id(rep_comp)
+        self.assertEqual(by_comp["resolved_policy_docs_read:common"]["reason_code"], "POLICY_DOC_NOT_READ_POST_LOAD")
+        self.assertEqual(by_comp["resolved_workflows_read"]["reason_code"], "RESOLVED_WORKFLOW_NOT_READ_POST_LOAD")
+
+    def test_mixed_antigravity_and_codex_cli_aggregation_preserves_provider_token_boundary(self) -> None:
+        import subprocess
+        import sys
+
+        agy_log = self.tmp / "agy_sess.jsonl"
+        codex_log = self.tmp / "codex_rollout.jsonl"
+        agy_records = [
+            {"type": "USER_INPUT", "step_index": 1, "content": "Run step 1"},
+            {"type": "PLANNER_RESPONSE", "step_index": 2, "input_tokens": 100, "output_tokens": 20, "cache_read_tokens": 50, "content": "Done."},
+        ]
+        codex_records = [
+            {"type": "session_meta", "payload": {"id": "codex-mix-1", "cwd": "/tmp/ws"}},
+            {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t1"}},
+            {
+                "type": "token_usage_record",
+                "payload": {
+                    "response_id": "r1",
+                    "usage": {"input_tokens": 500, "cached_input_tokens": 300, "output_tokens": 40},
+                    "thread_token_usage": {"input_tokens": 500, "cached_input_tokens": 300, "output_tokens": 40},
+                },
+            },
+            {"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t1"}},
+        ]
+        agy_log.write_text("\n".join(json.dumps(r) for r in agy_records) + "\n", encoding="utf-8")
+        codex_log.write_text("\n".join(json.dumps(r) for r in codex_records) + "\n", encoding="utf-8")
+
+        repo_root = Path(__file__).resolve().parents[1]
+        out_json = self.tmp / "agg.json"
+        out_md = self.tmp / "agg.md"
+        res_json = subprocess.run(
+            [sys.executable, "-m", "agc_core", "analyze", "--input", str(agy_log), "--input", str(codex_log), "--output-format", "json", "--output", str(out_json)],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_json.returncode, 0, res_json.stderr)
+        agg = json.loads(out_json.read_text(encoding="utf-8"))
+        self.assertEqual(agg["primary_harnesses"], ["antigravity", "codex"])
+        by_sess = agg["token_usage_by_session"]
+        self.assertEqual(len(by_sess), 2)
+        self.assertEqual(by_sess[0]["harness"], "antigravity")
+        self.assertEqual(by_sess[0]["token_usage"]["input_tokens"], 100)
+        self.assertEqual(by_sess[1]["harness"], "codex")
+        self.assertEqual(by_sess[1]["token_usage"]["input_tokens"], 500)
+
+        res_md = subprocess.run(
+            [sys.executable, "-m", "agc_core", "analyze", "--input", str(agy_log), "--input", str(codex_log), "--output-format", "markdown", "--output", str(out_md)],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_md.returncode, 0, res_md.stderr)
+        md = out_md.read_text(encoding="utf-8")
+        self.assertIn("NOT summed or compared across providers/sessions", md)
+        self.assertIn("input=100", md)
+        self.assertIn("input=500", md)
+        self.assertNotIn("input=600", md)
+
 
 if __name__ == "__main__":
     unittest.main()

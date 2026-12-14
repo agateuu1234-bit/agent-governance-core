@@ -1,6 +1,6 @@
-# AGC Governance Execution Observability & Analytics (E2-MVP Phase 1 — `WP-E2-1`)
+# AGC Governance Execution Observability & Analytics (E2-MVP — `WP-E2-1` + `WP-E2-2`)
 
-**Status:** Phase 1 Implementation (`WP-E2-1`, Antigravity Offline Adapter & Core Analytics)  
+**Status:** E2-MVP Complete (`WP-E2-1` Merged PR `#15` @ `e6fa2600`; `WP-E2-2` Codex CLI Adapter & Cross-Harness Verification)
 **Accepted Plan Baseline:** [docs/E2_MVP_IMPLEMENTATION_PLAN.md](E2_MVP_IMPLEMENTATION_PLAN.md) (`E2MVP-PLAN L2 PASS 3/3/6`)  
 **Runtime Dependencies Added:** `0` (Python `>= 3.11` stdlib only)
 
@@ -37,8 +37,8 @@
 Both `python3 -m agc_core` and the installed `agc` wrapper expose `trace` and `analyze` as passthrough offline commands (no `INSTALL_MANIFEST.json` lookup and no forced `--library` injection):
 
 ```bash
-# Normalize an explicit local Antigravity log to agc-trace/v1
-agc trace --input <PATH> [--harness antigravity] [--format auto|agy_transcript|agy_stream_json] [--redact-paths] [--output <FILE>]
+# Normalize an explicit local Antigravity or Codex log to agc-trace/v1
+agc trace --input <PATH> [--harness antigravity|codex] [--format auto|agy_transcript|agy_stream_json|codex_rollout|codex_exec_json] [--redact-paths] [--output <FILE>]
 
 # Raw Offline Mode (without --library; does NOT assert current catalog against trace)
 agc analyze --input <PATH> [--input <PATH2> ...] [--state <SNAP.json>] [--checks <CHECKS.json>] [--output-format json|markdown] [--redact-paths] [--output <FILE>]
@@ -56,11 +56,11 @@ Exit behavior follows AGC fail-closed semantics: `agc analyze` exits `0` wheneve
 ### 4.1 `agc-trace/v1` (`agc_core/trace_adapter.py`)
 
 - `schema`: `"agc-trace/v1"`
-- `source`: `{ path, format ("agy_transcript" | "agy_stream_json"), sha256, line_count, malformed_lines, truncated_records }`
-- `session`: `{ session_id, harness ("antigravity"), cwd, terminal_status ("completed" | "incomplete" | "failed" | "unknown"), model, governance_version, has_truncated_output, token_usage }`
-  - `token_usage`: When native logs explicitly contain integer usage metadata (`PLANNER_RESPONSE.{input_tokens, output_tokens, cache_read_tokens}` in `agy_transcript` or `result.usage` in `agy_stream_json`), `{ status: "observed", source: "native_log_metadata", accounting ("sum_of_per_turn_usage" | "terminal_result_summary"), scope: "session_api_total_not_agc_overhead", input_tokens, output_tokens, cache_read_tokens, turns_with_usage, turns_total, coverage_ratio, checkpoint_turns_excluded }` (missing individual fields remain `null`; `CHECKPOINT` compaction summarizer turns are excluded from planner totals). Otherwise `{ status: "unknown", source: null, accounting: null, scope: "session_api_total_not_agc_overhead", input_tokens: null, output_tokens: null, cache_read_tokens: null, turns_with_usage: 0, turns_total, coverage_ratio, checkpoint_turns_excluded }`. Never estimated from character counts and never attributed as AGC overhead.
+- `source`: `{ path, format ("agy_transcript" | "agy_stream_json" | "codex_rollout" | "codex_exec_json"), sha256, line_count, malformed_lines, truncated_records }`
+- `session`: `{ session_id, harness ("antigravity" | "codex"), cwd, terminal_status ("completed" | "incomplete" | "failed" | "unknown"), model, governance_version, has_truncated_output, token_usage }`
+  - `token_usage`: Extracted strictly from explicit native integer usage metadata (`PLANNER_RESPONSE.{input_tokens, output_tokens, cache_read_tokens}` in `agy_transcript`, `result.usage` in `agy_stream_json`, deduplicated cumulative `token_usage_record` / `token_count` `thread_token_usage` / `total_token_usage` with `accounting: "cumulative_session_total"` in `codex_rollout`, or incremental `turn.completed.usage` with `accounting: "sum_of_per_turn_usage"` in `codex_exec_json`). Maps Codex `cached_input_tokens` to `cache_read_tokens`, preserves `null` for unseen fields, excludes Antigravity `CHECKPOINT` summarizer turns, never double-counts Codex `token_usage_record` + `token_count` snapshots, and keeps `status: "unknown"` when absent. Never estimated from character counts and never attributed as AGC overhead.
 - `events[]`: `{ event_id, seq, session_id, harness, timestamp_utc, event_type ("user_input" | "assistant_message" | "tool_call" | "governance_cli" | "subagent_invocation" | "system_note" | "session_end"), evidence_ref, truncated, result_observed, tool_name, raw_tool_name, call_id, target_path, command, bypass_sandbox, exit_code, is_error, error_class, agc_payload, agc_payload_truncated, command_output_preview?, text_preview, actor_provenance }` (tool results and error metadata fold directly into call events rather than emitting separate `tool_result`/`error` records).
-- **Ingest-Time Redaction:** `thinking`, `reasoning`, and `encrypted_content` keys are recursively stripped during JSONL parsing and never appear in `agc-trace/v1`.
+- **Ingest-Time Redaction:** `thinking`, `reasoning`, `encrypted_content`, `summary_text`, `raw_content` keys and objects with `type == "reasoning"` (case-insensitive) are recursively stripped during JSONL parsing and never appear in `agc-trace/v1`. Sensitive Codex `session_meta` account/user IDs (`creator_user_id`, `creator_account_id`) are never extracted.
 
 ### 4.2 `agc-analytics-checks/v1`
 
@@ -71,11 +71,8 @@ Exit behavior follows AGC fail-closed semantics: `agc analyze` exits `0` wheneve
 ### 4.3 `agc-analytics-report/v1` (`agc_core/analytics.py`)
 
 - `schema`: `"agc-analytics-report/v1"`
-- `report_unit`: `{ unit_type: "task_or_work_package", task_id, work_package_ref, session_ids[], primary_harnesses[] }`
-- `declared`, `resolved`, `observed` (includes `token_usage`, `native_permission_or_sandbox_events`, `agc_core_events`, `runtime_or_quota_events`, `subagent_invocations`, `truncation_and_completeness`)
-- `stages[]`: stage-level `{ stage, counts, deviations[], unknowns[] }`
-- `summary`: `{ counts: { total, A, E, M, U, NA, AU }, metrics, highlights: { deviations, blockers, unknowns, native_friction, key_evidence_refs } }`
-- `opportunities[]`: individual checks with `status` in `{"E", "M", "U", "NA", "AU"}` and `reason_code`.
+- Single-session reports expose `report_unit` (`task_id`, `session_ids[]`, `primary_harnesses[]`), `declared`, `resolved`, `observed` (includes `token_usage`, `native_permission_or_sandbox_events`, `agc_core_events`, `runtime_or_quota_events`, `subagent_invocations`, `truncation_and_completeness`), `stages[]`, `summary`, and `opportunities[]` (`status` in `{"E", "M", "U", "NA", "AU"}`).
+- Multi-session aggregated reports (`aggregate_reports`) expose `task_ids`, `session_ids`, `primary_harnesses`, `token_usage_by_session` (strictly per-session non-summed/non-compared provider entries), `stages`, `counts`, `metrics`, and `highlights`. Never sums or compares provider cache counts or subscription token totals across heterogeneous harnesses.
 
 ---
 
@@ -95,24 +92,25 @@ All classification and aggregation obey `TRACK_D0_ARCHITECTURE_AND_REUSE.md` §7
 6. **Absence of Evidence != Violation:** Missing/truncated output (`has_truncated_output`, `agc_payload_truncated`), `incomplete` sessions, unlogged child subagents, and raw sessions lacking an `--library` baseline map to `U` or `AU`, never `M`.
 7. **Valid Optional Skips & Unreached Stages:** Empty `workflows` (`skills_only`) or downstream coding/verification stages with zero workspace writes map cleanly to `NA`.
 8. **Historical Governance Correlation Guard:** Selects strictly the latest coherent `agc load` or `agc resolve` snapshot without mixing resources across older/newer calls. `historical_governance_correlation` checks `task_id` alignment between `--state` and in-trace `resolve`/`load` (`AU` `TASK_CORRELATION_MISMATCH`), `catalog_schema`/`profile_id` match (`U` `GOVERNANCE_VERSION_MISMATCH`), and complete content-version proof: `_verify_resolved_asset_hashes` evaluates every referenced resolved asset (`matched` only when `checked > 0` and zero applicable references remain `unverifiable`, returning `partial` or `mismatch` instead of masking missing hashes; external `state_verified` never short-circuits trace asset checks or replaces in-trace `resolve`/`load`, and matching `profile_sha256` alone never implies `aligned`). Matching schema/profile IDs without full hash proof report `U` (`HISTORICAL_GOVERNANCE_UNVERIFIED`); supplying no external `--library` declared config reports `correlation_status="not_provided"` (`NA` `NO_EXTERNAL_DECLARED_CONFIG`), never `"aligned"`. Mismatched/unverified states suppress false current-rule `M` verdicts and skip Layer B rules where applicable. Also enforces a consistent recovery boundary (latest post-load/post-checkpoint boundary across workflows, required skills, and policy docs, without requiring mechanical re-reads during continuous execution) and requires completed, untruncated, post-block-clean evidence for `STOPPED_FAIL_CLOSED` (`U` otherwise).
-9. **Native Friction vs AGC Core Faults:** Antigravity `SYSTEM` path-protection symlink blocks (`native_protection_boundary`) and wrapper/sandbox `PERMISSION_DENIED` (`native_permission_or_sandbox`) are tracked separately (`agc_core_fault: false`) from `agc_core_events` (`agc_io_or_corrupt`).
-10. **No Hidden Reasoning Inspection:** `thinking` / `reasoning` / `encrypted_content` are stripped on ingest.
-11. **Non-Fabrication & Scope of Token Counts:** Token statistics are emitted only from explicit native numeric metadata (`source: "native_log_metadata"`), preserve `null` for unseen fields, report turn coverage (`turns_with_usage`/`turns_total`) and `accounting` semantics, and denote session API totals rather than AGC overhead. They stay `UNKNOWN` otherwise.
+9. **Native Friction vs AGC Core Faults:** Antigravity `SYSTEM` path-protection symlink blocks (`native_protection_boundary`), wrapper/sandbox `PERMISSION_DENIED` (`native_permission_or_sandbox`), and Codex Seatbelt `.git` lock / `SQLITE_READONLY` / read-only rejections (`native_permission_or_sandbox`) are tracked separately (`agc_core_fault: false`) from `agc_core_events` (`agc_io_or_corrupt`). Successful commands (`exit_code == 0`, non-AGC) never scan read file contents for error keywords.
+10. **No Hidden Reasoning Inspection:** `thinking`, `reasoning`, `encrypted_content`, `summary_text`, `raw_content` and `type == "reasoning"` objects are stripped on ingest.
+11. **Non-Fabrication & Scope of Token Counts:** Token statistics are emitted only from explicit native numeric metadata (`source: "native_log_metadata"`), preserve `null` for unseen fields, report turn coverage (`turns_with_usage`/`turns_total`) and `accounting` semantics (`sum_of_per_turn_usage`, `terminal_result_summary`, or `cumulative_session_total`), denote session API totals rather than AGC overhead, and are never summed across providers in multi-session aggregation. They stay `UNKNOWN` otherwise.
 
 ---
 
-## 6. Capability Boundaries (`WP-E2-1`)
+## 6. Capability Boundaries (`E2-MVP`)
 
 | Capability | Status | Details & Limits |
 |---|---|---|
 | Antigravity `transcript_full.jsonl` & compact `transcript.jsonl` (`agy_transcript`) | **Supported & Verified** | Unquotes JSON-stringified args, pairs positional `PLANNER_RESPONSE.tool_calls` with `GENERIC` across `SYSTEM_MESSAGE`/`CHECKPOINT`, detects truncated JSON payloads, extracts native numeric `token_usage`. |
-| Antigravity `--output-format stream-json` (`agy_stream_json`) | **Supported (Unit Tested)** | Parses `init`, tool records, errors, `result` terminal status, and `result.usage`. Not yet validated against a live multi-turn real `agy` CLI `stream-json` capture in `WP-E2-1`. |
-| Layer A protocol checks + Historical Correlation Guard | **Supported & Verified** | 9 generic protocol checks (`historical_governance_correlation` + 8 AGC protocol checks); tested on real transcripts and `E2-NEG-01`/`F1b`/`T5`/`D2-R` cases. |
-| Optional Layer B Checkpacks (`agc-analytics-checks/v1`) | **Supported & Verified** | Deterministic pattern/ordering/epistemic-cap checks without becoming a second SSOT. |
-| Codex CLI traces (`codex_rollout`, `codex_exec_json`) | **Unsupported (Deferred to `WP-E2-2`)** | Fails closed with `AgcBlockedError("UNSUPPORTED_TRACE_FORMAT")` referencing `WP-E2-2`. |
-| Oh My Pi (`omp`) & other harness traces | **Unsupported (Future Backlog)** | Not implemented; see Section 7.2 for the multi-harness roadmap matrix. |
-| Subtask governance inheritance (`subagent` internal steps) | **Unobservable** | Antigravity parent transcripts record `invoke_subagent` dispatch without inline child tool histories; tracked strictly as `U` when child logs are absent. |
-| Token attribution per governance phase / reasoning tokens | **Unobservable / Out of Scope** | Only session-total non-sensitive `input_tokens`, `output_tokens`, `cache_read_tokens` (plus turn coverage & accounting metadata) are collected in `WP-E2-1`; A/B/C attribution and hidden reasoning tokens are out of scope. |
+| Antigravity `--output-format stream-json` (`agy_stream_json`) | **Supported (Unit Tested)** | Parses `init`, tool records, errors, `result` terminal status, and `result.usage`. Live multi-turn CLI `stream-json` capture outside offline unit tests remains unexecuted. |
+| Codex CLI rollout JSONL (`codex_rollout`) | **Supported & Verified** | Normalizes modern `item_completed` (`CommandExecution`, `FileChange`, `SubAgentActivity`, `UserMessage`, `AgentMessage`), fallback `function_call`/`custom_tool_call` pairing, `compaction` checkpoints, Seatbelt `.git`/`SQLITE_READONLY` friction, and deduplicated `cumulative_session_total` token accounting across real local `D2-P`/`D2-G` logs. |
+| Codex CLI `codex exec --json` (`codex_exec_json`) | **Supported (Unit Tested)** | Parses `thread.started`, `turn.started`/`completed`/`failed`, `item.completed` (`command_execution`, `file_change`, `agent_message`, `collab_tool_call`, `error`), and per-turn `usage`. Schema verified against local `codex 0.171.0` binary; live `codex exec --json` run omitted to avoid unnecessary `$0` model calls. |
+| Layer A protocol checks + Historical Correlation Guard + Cross-Harness Check 8 | **Supported & Verified** | 9 generic protocol checks, post-compaction recovery boundary, strict `agy <-> codex` handoff `agc load` re-verification (`CROSS_HARNESS_LOAD_VERIFIED`, `BEFORE_LOAD`, `HARNESS_MISMATCH`, `LOAD_TRUNCATED`), and non-summed multi-session aggregation. |
+| Optional Layer B Checkpacks (`agc-analytics-checks/v1`) | **Supported & Verified** | Deterministic pattern/ordering/epistemic-cap checks without becoming a second SSOT. Redirected reviewer stdout (e.g., `omp ... > file.jsonl`) reports `U` (`MISSING_VERDICT_OUTPUT`) without fabricating `PASS`. |
+| Oh My Pi (`omp`) & other harness traces | **Unsupported (Future Backlog)** | Fails closed with `AgcBlockedError("UNSUPPORTED_TRACE_FORMAT")`; see Section 7.2 for the multi-harness roadmap matrix. |
+| Subtask governance inheritance (`subagent` internal steps) | **Partial / Unobservable** | Parent logs track `invoke_subagent` / `SubAgentActivity` / `spawn_agent` dispatch provenance without inline child histories; absent child logs yield `U` (`SUBTASK_LOG_NOT_OBSERVED`). |
+| Token attribution per governance phase / reasoning tokens | **Unobservable / Out of Scope** | Only session-total non-sensitive `input_tokens`, `output_tokens`, `cache_read_tokens` (plus coverage & accounting) are extracted; A/B/C attribution and hidden reasoning tokens are out of scope. |
 | Post-`read_file` cognitive adherence ("Skill Followed") | **Unobservable** | Behavioral adherence is approximated via downstream tool/stage artifacts (`E`), never inferred from `read_file` alone or hidden reasoning. |
 
 ---
@@ -147,8 +145,8 @@ Two compatibility axes are tracked independently across five states: **`verified
 | Harness | Governance Integration | Analytics Integration | Scope & Ordering Notes |
 |---|---|---|---|
 | **Antigravity (`agy`)** | `verified` | `verified` (`agy_transcript`) / `implemented` (`agy_stream_json`) | Active `WP-E2-1` baseline; real local `transcript_full.jsonl` & `transcript.jsonl` offline runs verified. |
-| **Codex CLI (`codex`)** | `partial` (interactive Review / `-s workspace-write` `.git` boundaries documented in `WP-D2-G`) | `unsupported` *(Next: `WP-E2-2`)* | Deferred to `WP-E2-2` (2nd PR); fails closed in `WP-E2-1`. |
-| **Oh My Pi (`omp`)** | `verified` (`WP-D2-G`) | `unsupported` *(Recommended Priority Next After `WP-E2-2`)* | Primary priority candidate following Codex `WP-E2-2` when separately authorized. |
+| **Codex CLI (`codex`)** | `partial` (interactive Review / `-s workspace-write` `.git` boundaries documented in `WP-D2-G`) | `verified` (`codex_rollout`) / `implemented` (`codex_exec_json`) | Implemented in `WP-E2-2`; offline verified against real local `D2-P` / `D2-G` rollout JSONLs (`0` double counting, Seatbelt `.git` separated). |
+| **Oh My Pi (`omp`)** | `verified` (`WP-D2-G`) | `unsupported` *(Recommended Priority Next After `E2-MVP`)* | Primary priority candidate following `E2-MVP` when separately authorized. |
 | **Kimi Code CLI** | `unknown` | `unsupported` | Pending future authorization as needed. |
 | **Claude Code** | `unknown` | `unsupported` | Pending future authorization as needed. |
 | **OpenCode** | `unknown` | `unsupported` | Pending future authorization as needed. |
@@ -158,15 +156,12 @@ Two compatibility axes are tracked independently across five states: **`verified
 
 ---
 
-## 8. Minimal `WP-E2-2` Codex Adapter Handoff Notes
+## 8. E2-MVP Consolidated Acceptance & Minimal Deployment Recommendations
 
-1. **Extension Hook (`agc_core/trace_adapter.py`):**
-   - `DEFERRED_CODEX_FORMATS = frozenset({"codex_rollout", "codex_exec_json"})` and the early `harness == "codex"` guard in `load_trace` intentionally isolate Codex deferral.
-   - `_FORMAT_PARSERS` already dispatches `fmt -> parser(records, source_label) -> (session, events, truncated_records)`. Register `_parse_codex_rollout` and `_parse_codex_exec_json` there without changing `analytics.py` core evaluation logic.
-2. **Contract Invariants for `WP-E2-2`:**
-   - Emit `session.harness = "codex"` (`analytics.py` Check 8 already uses `normalize_harness` to equate `"codex"` / `"codex-cli"` cleanly against `saved_harness`).
-   - Strip `"thinking"`, `"reasoning"`, and `"encrypted_content"` (already enforced globally by `_parse_jsonl_records` via `_strip_reasoning`).
-   - Populate `token_usage` strictly from explicit native numeric usage fields or emit `status: "unknown"`.
-   - Map Codex Seatbelt read-only `.git` / sandbox rejections to `native_permission_or_sandbox` (`agc_core_fault: false`) so native friction stays distinct from AGC Core errors.
-3. **Remaining `WP-E2-2` Verification Needed:**
-   - Real local Codex rollout JSONL & `codex exec --json` captures, cross-harness `agy -> codex -> agy` Check 8 trace validation (`E` vs `M`), and `--redact-paths` verification across Codex workspace metadata.
+With `WP-E2-1` (Antigravity adapter & core analytics, PR `#15`) and `WP-E2-2` (Codex adapter & cross-harness verification), the `E2-MVP` track satisfies all plan requirements in [docs/E2_MVP_IMPLEMENTATION_PLAN.md](E2_MVP_IMPLEMENTATION_PLAN.md) (`Tasks 1–7`) while preserving `0` extra runtime dependencies, strict epistemic boundaries, and cross-harness reuse.
+
+### Minimal Deployment Recommendations (Do Not Auto-Deploy Without Authorization)
+
+1. **Zero-Risk Immediate Offline Use (No Production Change Required):** Run `python3 -m agc_core trace` / `python3 -m agc_core analyze` directly from a tagged/merged checkout against explicit local traces — keeping production `v0.5.1-23d89fe` untouched.
+2. **Controlled Local Upgrade (When Explicitly Authorized):** After PR merge, cut a point release (e.g. `v0.6.0-<sha>`) preserving `v0.5.1-23d89fe` as rollback snapshot, keeping `Catalog v1`, central `skills-lock.json`, `GEMINI.md` / `AGENTS.md`, host permissions, and auth untouched.
+3. **Future Separate Work Packages (Unstarted):** `omp` trace adapter, Governance Overhead Benchmark (Section 7.1), `D3`, and `E1/E3` remain out of `E2-MVP` scope and require dedicated future authorization.

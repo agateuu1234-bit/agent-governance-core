@@ -550,14 +550,14 @@ def _build_resolved(
     req_skills = _first_non_empty_list(auth_sources, "required_skills")
     sel_skills = _first_non_empty_list(auth_sources, "selected_skills")
 
+    load_inner = (last_load or {}).get("state") if isinstance((last_load or {}).get("state"), dict) else {}
     saved_harness = (
         _first_non_empty_value([last_load, state_load_stdout], "saved_harness")
-        or _first_non_empty_value([snapshot_meta, last_resolve], "harness")
+        or _first_non_empty_value([load_inner, snapshot_meta, last_resolve], "harness")
     )
     st_fields = _build_resolved_status_fields(
         scan, state_verified=state_verified, state_load_stdout=state_load_stdout, snapshot_meta=snapshot_meta, state_path=state_path
     )
-    load_inner = (last_load or {}).get("state") if isinstance((last_load or {}).get("state"), dict) else {}
     asset_hash_status = _verify_resolved_asset_hashes(
         workflows + req_skills + sel_skills + policy_docs, lib_dir=lib_dir, roots=roots
     )
@@ -1000,7 +1000,15 @@ def _check_cross_harness_reverification(trace: dict[str, Any], observed: dict[st
 
     load_ok = next((inv for inv in observed["agc_invocations"] if _is_load_command(inv.get("command")) and isinstance(inv.get("agc_payload"), dict) and inv["agc_payload"].get("status") == "LOADED"), None)
     if load_ok:
+        payload = load_ok["agc_payload"]
+        load_harness = payload.get("current_harness") or payload.get("requested_harness") or payload.get("harness")
+        if load_harness and normalize_harness(load_harness) != norm_sess:
+            return _opp("cross_harness_reverification", "Re-verify via agc load on cross-harness handoff", "cross_harness_handoff", "M", "CROSS_HARNESS_LOAD_HARNESS_MISMATCH", [load_ok["evidence_ref"]])
+        if observed["files_written"] and observed["files_written"][0]["seq"] < load_ok["seq"]:
+            return _opp("cross_harness_reverification", "Re-verify via agc load on cross-harness handoff", "cross_harness_handoff", "M", "CROSS_HARNESS_EDITS_BEFORE_LOAD", [observed["files_written"][0]["evidence_ref"], load_ok["evidence_ref"]])
         return _opp("cross_harness_reverification", "Re-verify via agc load on cross-harness handoff", "cross_harness_handoff", "E", "CROSS_HARNESS_LOAD_VERIFIED", [load_ok["evidence_ref"]])
+    if any(_is_load_command(inv.get("command")) and inv.get("agc_payload_truncated") for inv in observed["agc_invocations"]):
+        return _opp("cross_harness_reverification", "Re-verify via agc load on cross-harness handoff", "cross_harness_handoff", "U", "CROSS_HARNESS_LOAD_TRUNCATED")
     if observed["files_written"]:
         return _opp("cross_harness_reverification", "Re-verify via agc load on cross-harness handoff", "cross_harness_handoff", "M", "CROSS_HARNESS_EDITS_WITHOUT_LOAD", [observed["files_written"][0]["evidence_ref"]])
     return _opp("cross_harness_reverification", "Re-verify via agc load on cross-harness handoff", "cross_harness_handoff", "NA", "NO_CROSS_HARNESS_EDITS")
@@ -1343,6 +1351,7 @@ def aggregate_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
     harnesses: list[str] = []
     blockers: list[dict[str, Any]] = []
     native_friction: list[dict[str, Any]] = []
+    token_usage_by_session: list[dict[str, Any]] = []
     for rep in reports:
         all_opps.extend(rep.get("opportunities") or [])
         ru = rep.get("report_unit") or {}
@@ -1354,6 +1363,11 @@ def aggregate_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
         hl = (rep.get("summary") or {}).get("highlights") or rep.get("highlights") or {}
         blockers.extend(hl.get("blockers") or [])
         native_friction.extend(hl.get("native_friction") or [])
+        token_usage_by_session.append({
+            "session_id": (ru.get("session_ids") or ["unknown"])[0],
+            "harness": (ru.get("primary_harnesses") or ["unknown"])[0],
+            "token_usage": (rep.get("observed") or {}).get("token_usage") or {"status": "unknown"},
+        })
 
     counts, metrics = _compute_counts_and_metrics(all_opps)
     return {
@@ -1362,6 +1376,7 @@ def aggregate_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
         "task_ids": task_ids,
         "session_ids": session_ids,
         "primary_harnesses": harnesses,
+        "token_usage_by_session": token_usage_by_session,
         "stages": _group_by_stage(all_opps),
         "counts": counts,
         "metrics": metrics,
@@ -1379,6 +1394,22 @@ def _tok_val(val: Any) -> str:
 
 
 def _format_token_usage_line(report: dict[str, Any]) -> str:
+    by_sess = report.get("token_usage_by_session")
+    if isinstance(by_sess, list) and by_sess:
+        lines = ["- **Token Usage (Session API Total, NOT AGC Overhead; NOT summed or compared across providers/sessions):**"]
+        for item in by_sess:
+            sid = item.get("session_id") or "unknown"
+            har = item.get("harness") or "unknown"
+            u = item.get("token_usage") or {}
+            if u.get("status") == "observed":
+                lines.append(
+                    f"  - `{sid}` (`{har}`): `input={_tok_val(u.get('input_tokens'))}`, "
+                    f"`output={_tok_val(u.get('output_tokens'))}`, "
+                    f"`cache_read={_tok_val(u.get('cache_read_tokens'))}` (`accounting={u.get('accounting') or 'native_log_metadata'}`)"
+                )
+            else:
+                lines.append(f"  - `{sid}` (`{har}`): `UNKNOWN` (not present in trace)")
+        return "\n".join(lines)
     usage = (report.get("observed") or {}).get("token_usage") or {}
     if usage.get("status") == "observed":
         turns_w = usage.get("turns_with_usage") or 0
