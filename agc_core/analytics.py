@@ -16,6 +16,7 @@ import shlex
 from typing import Any
 
 from .resolver import STATE_SCHEMA, AgcBlockedError, load_state, normalize_harness
+from .trace_adapter import is_conditional_shell_command
 
 CHECKS_SCHEMA = "agc-analytics-checks/v1"
 REPORT_SCHEMA = "agc-analytics-report/v1"
@@ -1133,6 +1134,8 @@ def _eval_single_command_event(
     out_prev = str(ev.get("command_output_preview") or "")
     if verdict_pat and not verdict_pat.search(out_prev):
         return _opp(cid, title, stage, "U" if ev.get("exit_code") == 0 else "M", "MISSING_VERDICT_OUTPUT", [ref])
+    if rule.get("require_exit_zero") and not verdict_pat and is_conditional_shell_command(cmd):
+        return _opp(cid, title, stage, "U", "CONDITIONAL_SHELL_EXIT_UNVERIFIED", [ref])
     return _opp(cid, title, stage, _apply_epistemic_cap("E", cap), "COMMAND_VERIFIED", [ref])
 
 
@@ -1168,12 +1171,19 @@ def _eval_layer_b_command_match(
     verdict_pat = re.compile(str(rule["require_stdout_verdict_regex"])) if rule.get("require_stdout_verdict_regex") else None
     last_write_seq = max((int(w["seq"]) for w in observed["files_written"]), default=0)
 
+    pending_unverified: dict[str, Any] | None = None
     for ev in cmd_evts:
         res = _eval_single_command_event(
             chk, ev, observed, last_write_seq=last_write_seq, dis_pat=dis_pat, pre_read_pat=pre_read_pat, verdict_pat=verdict_pat
         )
         if res is not None:
+            if res.get("status") == "U" and res.get("reason_code") == "CONDITIONAL_SHELL_EXIT_UNVERIFIED":
+                pending_unverified = res
+                continue
             return res
+
+    if pending_unverified is not None:
+        return pending_unverified
 
     return _opp(
         cid,

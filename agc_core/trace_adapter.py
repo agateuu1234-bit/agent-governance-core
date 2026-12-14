@@ -833,8 +833,9 @@ def _strip_heredoc_bodies(shell_cmd: str) -> str:
     return "\n".join(kept)
 
 
-def _is_conditional_shell_command(shell_cmd: str) -> bool:
-    masked = re.sub(r"'[^']*'|\"(?:\\.|[^\"\\])*\"", '""', shell_cmd)
+def is_conditional_shell_command(shell_cmd: str) -> bool:
+    cleaned = _strip_heredoc_bodies(shell_cmd)
+    masked = re.sub(r"'[^']*'|\"(?:\\.|[^\"\\])*\"", '""', cleaned)
     if "||" in masked or any(ch in masked for ch in ("(", ")", "{", "}", "`")):
         return True
     if "&&" in masked and (";" in masked or "\n" in masked):
@@ -887,6 +888,8 @@ def _extract_shell_reads_with_confidence(shell_cmd: str, cwd: str | None) -> tup
             tokens = shlex.split(seg)
         except ValueError:
             tokens = seg.split()
+        while tokens and tokens[0] in {"then", "else", "do"}:
+            tokens = tokens[1:]
         if not tokens:
             continue
         prog = os.path.basename(tokens[0])
@@ -894,7 +897,7 @@ def _extract_shell_reads_with_confidence(shell_cmd: str, cwd: str | None) -> tup
             continue
         raw_args: list[str] = []
         for tok in tokens[1:]:
-            if tok in {">", ">>", "1>", "2>"} or tok.startswith(">"):
+            if any(op in tok for op in (">", "<", "&")):
                 break
             raw_args.append(tok)
         targets = [a for a in raw_args if not a.startswith("-")] if prog == "cat" else _extract_sed_or_head_targets(prog, raw_args)
@@ -903,12 +906,7 @@ def _extract_shell_reads_with_confidence(shell_cmd: str, cwd: str | None) -> tup
             if norm and norm not in seen:
                 seen.add(norm)
                 reads.append(norm)
-    return reads, _is_conditional_shell_command(cleaned_cmd)
-
-
-def _extract_shell_read_paths(shell_cmd: str, cwd: str | None) -> list[str]:
-    reads, _ = _extract_shell_reads_with_confidence(shell_cmd, cwd)
-    return reads
+    return reads, is_conditional_shell_command(cleaned_cmd)
 
 
 def _extract_apply_patch_paths(patch_text: str, cwd: str | None) -> list[tuple[str, str]]:
@@ -1429,7 +1427,7 @@ def _handle_rollout_event_msg(
     cwd: str | None,
     seen_subagents: set[str],
     token_counts: list[dict[str, Any]],
-) -> tuple[int, str | None, int, bool, bool]:
+) -> tuple[int, str | None, int, str | None]:
     sub = str(pl.get("type", ""))
     if sub == "token_count":
         token_counts.append(pl)

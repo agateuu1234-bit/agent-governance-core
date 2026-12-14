@@ -1279,6 +1279,62 @@ class AnalyticsTests(unittest.TestCase):
         self.assertEqual(by_id["final_verify"]["status"], "U")
         self.assertEqual(by_id["final_verify"]["reason_code"], "INCOMPLETE_SESSION")
 
+    def test_conditional_shell_command_exit_zero_does_not_award_command_verified(self) -> None:
+        from agc_core.analytics import analyze_trace
+
+        checkpack = {
+            "schema": "agc-checkpack/v1",
+            "pack_id": "cond-cmd-pack",
+            "checks": [
+                {
+                    "id": "tests_pass",
+                    "title": "Tests pass",
+                    "stage": "verification",
+                    "evidence_rule": {
+                        "kind": "command_after_last_write",
+                        "command_regex": r"\bpytest\b",
+                        "require_exit_zero": True,
+                    },
+                }
+            ],
+        }
+
+        for harness in ("codex", "antigravity"):
+            for cond_cmd in ("pytest -q || true", "false && pytest -q; true"):
+                rep = analyze_trace(
+                    _trace([
+                        _evt(1, tool_name="write_file", target_path="/tmp/ws/app.py"),
+                        _evt(2, tool_name="run_command", command=cond_cmd, exit_code=0),
+                    ], harness=harness),
+                    checks=checkpack,
+                )
+                opp = _opp_by_id(rep)["tests_pass"]
+                self.assertEqual(opp["status"], "U")
+                self.assertEqual(opp["reason_code"], "CONDITIONAL_SHELL_EXIT_UNVERIFIED")
+
+        # Conditional failure followed by a clean unconditional run still achieves E.
+        rep_recovered = analyze_trace(
+            _trace([
+                _evt(1, tool_name="write_file", target_path="/tmp/ws/app.py"),
+                _evt(2, tool_name="run_command", command="pytest -q || true", exit_code=0),
+                _evt(3, tool_name="run_command", command="pytest -q", exit_code=0),
+            ], harness="codex"),
+            checks=checkpack,
+        )
+        self.assertEqual(_opp_by_id(rep_recovered)["tests_pass"]["status"], "E")
+        self.assertEqual(_opp_by_id(rep_recovered)["tests_pass"]["reason_code"], "COMMAND_VERIFIED")
+
+        # Pure unconditional && chain with exit_code == 0 remains E.
+        rep_and = analyze_trace(
+            _trace([
+                _evt(1, tool_name="write_file", target_path="/tmp/ws/app.py"),
+                _evt(2, tool_name="run_command", command="cat /gov/a.md && pytest -q", exit_code=0),
+            ], harness="codex"),
+            checks=checkpack,
+        )
+        self.assertEqual(_opp_by_id(rep_and)["tests_pass"]["status"], "E")
+        self.assertEqual(_opp_by_id(rep_and)["tests_pass"]["reason_code"], "COMMAND_VERIFIED")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1002,6 +1002,17 @@ class TraceAdapterTests(unittest.TestCase):
                         "status": "completed",
                     },
                 },
+                {
+                    "type": "item.completed",
+                    "item": {
+                        "id": "cmd-redir",
+                        "type": "command_execution",
+                        "command": "cat /gov/redir.md 2>&1",
+                        "aggregated_output": "ok",
+                        "exit_code": 0,
+                        "status": "completed",
+                    },
+                },
                 {"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 5}},
             ],
         )
@@ -1011,15 +1022,16 @@ class TraceAdapterTests(unittest.TestCase):
         reads = [e for e in trace["events"] if e["tool_name"] == "read_file"]
         by_path = {e["target_path"]: e for e in reads}
 
-        for cond_path in ("/gov/review-routing/SKILL.md", "/gov/if-skill/SKILL.md", "/gov/semi-skill/SKILL.md"):
+        for cond_path in ("/gov/review-routing/SKILL.md", "/gov/if-skill/SKILL.md", "/gov/if-inline/SKILL.md", "/gov/semi-skill/SKILL.md"):
             self.assertIn(cond_path, by_path)
             self.assertEqual(by_path[cond_path]["raw_tool_name"], "shell_read_unverified")
             self.assertFalse(by_path[cond_path]["result_observed"])
             self.assertTrue(by_path[cond_path]["truncated"])
 
         self.assertNotIn("=", by_path)
-        self.assertNotIn("/gov/if-inline/SKILL.md", by_path)
-        for ok_path in ("/gov/simple.md", "/gov/sed.md", "/gov/and.md"):
+        self.assertNotIn("2>&1", by_path)
+        self.assertNotIn("/gov/2>&1", by_path)
+        for ok_path in ("/gov/simple.md", "/gov/sed.md", "/gov/and.md", "/gov/redir.md"):
             self.assertIn(ok_path, by_path)
             self.assertEqual(by_path[ok_path]["raw_tool_name"], "shell_read")
             self.assertTrue(by_path[ok_path]["result_observed"])
