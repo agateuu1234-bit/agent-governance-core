@@ -59,4 +59,4 @@ All synthetic fixtures are explicitly isolated inside unit tests:
 | [agc_core/analytics.py](../agc_core/analytics.py) | `1,485` | `18` | `0` | Minimal 31-net-LOC delta across `_build_resolved`, `_check_cross_harness_reverification`, `aggregate_reports`, `_format_token_usage_line` |
 
 - Production `AGC v0.5.1-23d89fe`, `Catalog v1`, central `skills-lock.json`, global personal governance entries, `cli.py`, `resolver.py`, `skills_manager.py`, `config_adapter.py`, `agc_studio/`, host permissions, and auth remain untouched (`$0.00` cash spend).
-- Pre-PR Gate: `E2MVP-P2-PREPR` (`L2`, fresh `0 / 3 / 6` budget) — pending review execution on committed branch HEAD.
+- Pre-PR Gate: `E2MVP-P2-PREPR` (`L2`, fresh `0 / 3 / 6` budget) — **`PASS (1/3/6)`** on reviewed SHA `e7e47ccbd9b5cc554d96f441f23adf2c5afd8c3f` (`omp/19.1.1 opencode-go/glm-5.3`, `high`, read-only `read/grep/glob`, `7,889` events, `0` stderr, `47` tool calls, raw stdout SHA-256 `1d3fbf54dfa7b615fdac582ee2ba88f1de8a4507b8abf48f098e6031d8843167`; `0` Critical, `0` Major, `4` non-blocking Minor, `7` Observations).
