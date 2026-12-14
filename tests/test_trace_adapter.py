@@ -430,6 +430,45 @@ class TraceAdapterTests(unittest.TestCase):
             },
         )
 
+    def test_unpaired_transcript_tool_call_marked_unobserved_and_plain_text_not_truncated(self) -> None:
+        from agc_core.trace_adapter import load_trace
+
+        # N=2 tool_calls with N-1=1 GENERIC + non-JSON crashed AGC command
+        log_path = self.tmp / "unpaired_and_crash.jsonl"
+        _write_jsonl(
+            log_path,
+            [
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "step_index": 1,
+                    "tool_calls": [
+                        {"name": "run_command", "args": {"CommandLine": json.dumps("agc resolve --task-json '{}'")}},
+                        {"name": "write_file", "args": {"Path": json.dumps("/tmp/ws/unconfirmed.py")}},
+                    ],
+                },
+                {
+                    "type": "GENERIC",
+                    "step_index": 2,
+                    "exit_code": 127,
+                    "status": "ERROR",
+                    "content": "Command exited with code 127.\n\nCommand output:\nzsh: command not found: agc (hint {path})",
+                },
+            ],
+        )
+
+        trace = load_trace(log_path)
+        self.assertEqual(trace["session"]["terminal_status"], "incomplete")
+        self.assertTrue(trace["session"]["has_truncated_output"])
+        cmds = [e for e in trace["events"] if e["tool_name"] == "run_command"]
+        self.assertEqual(len(cmds), 1)
+        self.assertTrue(cmds[0]["is_error"])
+        self.assertFalse(cmds[0]["agc_payload_truncated"])
+
+        writes = [e for e in trace["events"] if e["tool_name"] == "write_file"]
+        self.assertEqual(len(writes), 1)
+        self.assertFalse(writes[0]["result_observed"])
+        self.assertTrue(writes[0]["truncated"])
+
 
 if __name__ == "__main__":
     unittest.main()

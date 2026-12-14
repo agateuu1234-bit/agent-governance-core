@@ -147,12 +147,12 @@ def _extract_json_payload(content: str, *, truncated: bool) -> tuple[dict[str, A
         return None, truncated
     marker = "Command output:"
     search_text = content.split(marker, 1)[1] if marker in content else content
-    idx = search_text.find("{")
-    if idx < 0:
+    stripped = search_text.lstrip()
+    if not stripped.startswith("{"):
         return None, truncated
     decoder = json.JSONDecoder()
     try:
-        obj, _ = decoder.raw_decode(search_text[idx:])
+        obj, _ = decoder.raw_decode(stripped)
     except ValueError:
         return None, True
     if not isinstance(obj, dict):
@@ -274,6 +274,7 @@ def _make_event(
     error_class: str = "none",
     agc_payload: dict[str, Any] | None = None,
     agc_payload_truncated: bool = False,
+    result_observed: bool = True,
     command_output_preview: str | None = None,
     text_preview: str | None = None,
     actor_provenance: dict[str, Any] | None = None,
@@ -287,6 +288,7 @@ def _make_event(
         "event_type": event_type,
         "evidence_ref": {"source_label": source_label, "line_number": line_number, "step_index": step_index},
         "truncated": truncated,
+        "result_observed": result_observed,
         "tool_name": tool_name,
         "raw_tool_name": raw_tool_name,
         "call_id": call_id,
@@ -456,17 +458,20 @@ def _build_transcript_tool_event(
     if not has_pair:
         ev["is_error"] = False
         ev["error_class"] = "none"
+        ev["result_observed"] = False
+        ev["truncated"] = True
     return ev, gov_ver
 
 
 def _infer_transcript_terminal_status(
     records: list[tuple[int, dict[str, Any]]],
     saw_end_message: bool,
+    has_unpaired_trailing_tool: bool = False,
 ) -> str:
     if not records:
         return "unknown"
     last_rec = records[-1][1]
-    if str(last_rec.get("type", "")) == "PLANNER_RESPONSE" and bool(last_rec.get("tool_calls")):
+    if has_unpaired_trailing_tool or (str(last_rec.get("type", "")) == "PLANNER_RESPONSE" and bool(last_rec.get("tool_calls"))):
         return "incomplete"
     if saw_end_message or str(last_rec.get("status", "")).upper() == "DONE":
         return "completed"
@@ -484,6 +489,7 @@ def _parse_agy_transcript(
     gov_version = "unknown"
     saw_end_message = False
     usage_acc = _init_token_usage_acc()
+    last_planner_unpaired = False
 
     for idx, (line_no, rec) in enumerate(records):
         rtype = str(rec.get("type", ""))
@@ -495,6 +501,7 @@ def _parse_agy_transcript(
             truncated_records += 1
 
         if rtype == "USER_INPUT":
+            last_planner_unpaired = False
             seq += 1
             events.append(_make_event(
                 seq,
@@ -517,6 +524,7 @@ def _parse_agy_transcript(
         tool_calls = rec.get("tool_calls") if isinstance(rec.get("tool_calls"), list) else []
 
         if not tool_calls:
+            last_planner_unpaired = False
             content = str(rec.get("content", "")).strip()
             if content:
                 saw_end_message = True
@@ -534,6 +542,7 @@ def _parse_agy_transcript(
             continue
 
         paired_generics = _pair_transcript_tool_results(records, idx, len(tool_calls))
+        last_planner_unpaired = len(paired_generics) < len(tool_calls)
         for k, raw_tc in enumerate(tool_calls):
             if not isinstance(raw_tc, dict):
                 continue
@@ -557,7 +566,7 @@ def _parse_agy_transcript(
         "session_id": source_label,
         "harness": "antigravity",
         "cwd": None,
-        "terminal_status": _infer_transcript_terminal_status(records, saw_end_message),
+        "terminal_status": _infer_transcript_terminal_status(records, saw_end_message, last_planner_unpaired),
         "model": model_name,
         "governance_version": gov_version,
         "has_truncated_output": truncated_records > 0 or any(e["truncated"] for e in events),

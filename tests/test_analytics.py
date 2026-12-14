@@ -593,6 +593,118 @@ class AnalyticsTests(unittest.TestCase):
         self.assertIn("input=500", md)
         self.assertIn("native_log_metadata", md)
 
+    def test_prepr_r1_fixes_unpaired_incomplete_verified_load_and_aggregate_markdown(self) -> None:
+        from agc_core.analytics import aggregate_reports, analyze_trace, load_checkpack, render_markdown_report
+        from agc_core.resolver import AgcBlockedError
+        from agc_core.trace_adapter import load_trace
+
+        # Major 1: Unpaired write_file + unpaired agc resolve --save must NOT fabricate E/M or observed write!
+        unpaired_log = self.tmp / "unpaired_transcript.jsonl"
+        unpaired_records = [
+            {
+                "type": "PLANNER_RESPONSE",
+                "step_index": 1,
+                "tool_calls": [
+                    {"name": "read_file", "args": {"Path": json.dumps("/abs/skills/agc-integration/SKILL.md")}},
+                    {"name": "run_command", "args": {"CommandLine": json.dumps("agc resolve --task-json '{}' --save .agc/tasks/t-unpaired.json")}},
+                    {"name": "write_file", "args": {"Path": json.dumps("/tmp/ws/app.py")}},
+                ],
+            },
+            {"type": "GENERIC", "step_index": 2, "status": "DONE", "content": "1: ok"},
+            # Deliberately drop GENERICs for step 3 (resolve) and step 4 (write_file)
+        ]
+        unpaired_log.write_text("\n".join(json.dumps(r) for r in unpaired_records) + "\n", encoding="utf-8")
+        unpaired_trace = load_trace(unpaired_log)
+        write_chk = {
+            "schema": "agc-analytics-checks/v1",
+            "checks_id": "write-check",
+            "checks": [
+                {
+                    "id": "must_write_app",
+                    "title": "App written",
+                    "stage": "implementation",
+                    "applies_when": {},
+                    "evidence_rule": {"kind": "file_write_match", "path_regex": r"app\.py$"},
+                }
+            ],
+        }
+        rep_unpaired = analyze_trace(unpaired_trace, checks=write_chk)
+        self.assertEqual(rep_unpaired["observed"]["files_written"], [])
+        self.assertNotEqual(_opp_by_id(rep_unpaired)["snapshot_persistence"]["status"], "E")
+        # Major 2: incomplete trace without requires_session_complete yields U, never M.
+        self.assertEqual(_opp_by_id(rep_unpaired)["must_write_app"]["status"], "U")
+
+        # Major 2 direct check: killed stream-json trace (terminal_status="unknown", has_truncated_output=False) -> Layer B missing is U, never M.
+        killed_trace = _trace(
+            [_evt(1, tool_name="read_file", target_path="/abs/skills/agc-integration/SKILL.md")],
+            terminal_status="unknown",
+            has_truncated_output=False,
+        )
+        rep_killed = analyze_trace(killed_trace, checks=write_chk)
+        self.assertEqual(_opp_by_id(rep_killed)["must_write_app"]["status"], "U")
+
+        # Major 3: Verified Mode load_state failure (MISSING_STATE_FILE & DRIFTED) must NOT report LOADED / state_verified=True.
+        repo_root = Path(__file__).resolve().parents[1]
+        example_lib = repo_root / "examples" / "library"
+        clean_trace = _trace([_evt(1, tool_name="read_file", target_path="/abs/skills/agc-integration/SKILL.md")])
+        rep_missing = analyze_trace(clean_trace, state_path=self.tmp / "nonexistent-state.json", lib_dir=example_lib)
+        self.assertFalse(rep_missing["resolved"]["state_verified"])
+        self.assertFalse(rep_missing["resolved"]["resolution_complete"])
+        self.assertEqual(rep_missing["resolved"]["status"], "BLOCKED")
+        self.assertEqual(rep_missing["resolved"]["final_agc_status"], "BLOCKED")
+        self.assertTrue(rep_missing["summary"]["highlights"]["blockers"])
+
+        from agc_core.resolver import resolve_task
+        drifted_snap = self.tmp / "drifted.json"
+        resolve_task(
+            example_lib,
+            {"library": example_lib},
+            json.dumps({"task_id": "t-drift", "work_class": "development", "domains": ["software-development"], "harness": "agy"}),
+            save_path=drifted_snap,
+        )
+        snap_data = json.loads(drifted_snap.read_text(encoding="utf-8"))
+        snap_data["workflows"][0]["sha256"] = "0" * 64
+        drifted_snap.write_text(json.dumps(snap_data), encoding="utf-8")
+        rep_drifted = analyze_trace(clean_trace, state_path=drifted_snap, lib_dir=example_lib)
+        self.assertFalse(rep_drifted["resolved"]["state_verified"])
+        self.assertEqual(rep_drifted["resolved"]["status"], "DRIFTED")
+        self.assertEqual(rep_drifted["resolved"]["final_agc_status"], "DRIFTED")
+        self.assertTrue(rep_drifted["summary"]["highlights"]["blockers"])
+        self.assertEqual(_opp_by_id(rep_drifted)["fail_closed_on_blocked_or_drifted"]["status"], "U")
+
+        # Minor 4: raw-mode session reads agc-integration/SKILL.md (session governance context) and writes without agc resolve/load -> M.
+        ctx_no_res = _trace([
+            _evt(1, tool_name="read_file", target_path="/abs/skills/agc-integration/SKILL.md"),
+            _evt(2, tool_name="write_file", target_path="/tmp/ws/no_resolve.py"),
+        ])
+        rep_ctx_no_res = analyze_trace(ctx_no_res)
+        self.assertEqual(_opp_by_id(rep_ctx_no_res)["governance_resolution_or_recovery"]["status"], "M")
+        self.assertEqual(_opp_by_id(rep_ctx_no_res)["governance_resolution_or_recovery"]["reason_code"], "WRITES_WITHOUT_AGC_RESOLUTION")
+
+        # Major 4: Multi-input aggregate markdown MUST include highlighted deviations!
+        rep_with_m = analyze_trace(_trace([
+            _evt(1, tool_name="read_file", target_path="/abs/skills/agc-integration/SKILL.md"),
+            _evt(2, event_type="governance_cli", tool_name="run_command", command="agc resolve --task-json '{}'", exit_code=0, agc_payload=_resolved_payload(task_id="t-agg")),
+            _evt(3, tool_name="write_file", target_path="/tmp/ws/a.py"),
+        ]))
+        agg_payload = {**aggregate_reports([rep_with_m, rep_killed]), "reports": [rep_with_m, rep_killed]}
+        agg_md = render_markdown_report(agg_payload)
+        self.assertNotIn("- None observed.", agg_md)
+        self.assertIn("snapshot_persistence", agg_md)
+
+        # Minor 3: duplicate check IDs fail closed cleanly.
+        dup_path = self.tmp / "dup-checks.json"
+        dup_path.write_text(json.dumps({
+            "schema": "agc-analytics-checks/v1",
+            "checks_id": "dup",
+            "checks": [
+                {"id": "c1", "stage": "s", "evidence_rule": {"kind": "file_read_match", "path_regex": "a"}},
+                {"id": "c1", "stage": "s", "evidence_rule": {"kind": "file_read_match", "path_regex": "b"}},
+            ],
+        }), encoding="utf-8")
+        with self.assertRaises(AgcBlockedError):
+            load_checkpack(dup_path)
+
 
 if __name__ == "__main__":
     unittest.main()

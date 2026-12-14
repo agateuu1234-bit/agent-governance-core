@@ -67,9 +67,14 @@ def load_checkpack(checks_path: Path) -> dict[str, Any]:
     raw_checks = data.get("checks")
     if not isinstance(raw_checks, list):
         raise AgcBlockedError("CORRUPT_CHECKPACK", detail="Checkpack field 'checks' must be a list.")
+    seen_ids: set[str] = set()
     for item in raw_checks:
         if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not item["id"].strip():
             raise AgcBlockedError("CORRUPT_CHECKPACK", detail="Each check entry requires a non-empty string 'id'.")
+        cid = item["id"].strip()
+        if cid in seen_ids:
+            raise AgcBlockedError("CORRUPT_CHECKPACK", detail=f"Duplicate check id '{cid}'.")
+        seen_ids.add(cid)
         rule = item.get("evidence_rule")
         if not isinstance(rule, dict) or rule.get("kind") not in _ALLOWED_CHECK_KINDS:
             raise AgcBlockedError(
@@ -126,7 +131,7 @@ def _is_load_command(command: str | None) -> bool:
 
 
 def _is_write_tool(ev: dict[str, Any]) -> bool:
-    return ev.get("tool_name") in {"write_file", "edit_file"} and not ev.get("is_error")
+    return ev.get("tool_name") in {"write_file", "edit_file"} and not ev.get("is_error") and bool(ev.get("result_observed", True))
 
 
 def _default_token_usage() -> dict[str, Any]:
@@ -205,6 +210,7 @@ def _record_command_artifact(
             "exit_code": ev.get("exit_code"),
             "is_error": bool(ev.get("is_error")),
             "error_class": err_cls,
+            "result_observed": bool(ev.get("result_observed", True)),
             "agc_payload": ev.get("agc_payload"),
             "agc_payload_truncated": bool(ev.get("agc_payload_truncated")),
             "evidence_ref": ref,
@@ -249,7 +255,7 @@ def _extract_observed(trace: dict[str, Any]) -> dict[str, Any]:
             assistant_messages.append(str(ev["text_preview"]))
         ref = ev.get("evidence_ref")
         err_cls = str(ev.get("error_class") or "none")
-        if tname == "read_file" and ev.get("target_path"):
+        if tname == "read_file" and ev.get("target_path") and bool(ev.get("result_observed", True)):
             files_read.append({"seq": ev.get("seq"), "path": str(ev["target_path"]), "is_error": bool(ev.get("is_error")), "error_class": err_cls, "evidence_ref": ref})
         elif _is_write_tool(ev) and ev.get("target_path"):
             files_written.append({"seq": ev.get("seq"), "path": str(ev["target_path"]), "tool_name": tname, "evidence_ref": ref})
@@ -288,7 +294,7 @@ def _collect_saved_snapshot_paths(observed: dict[str, Any]) -> list[tuple[int, s
     for inv in observed["agc_invocations"]:
         save_arg = inv.get("save_path_arg")
         if save_arg and _is_resolve_command(inv.get("command")):
-            ok = inv.get("exit_code") == 0 and not inv.get("is_error")
+            ok = inv.get("exit_code") == 0 and not inv.get("is_error") and bool(inv.get("result_observed", True))
             found.append((int(inv["seq"]), str(save_arg), ok))
     return found
 
@@ -303,7 +309,7 @@ def _scan_agc_invocations(observed: dict[str, Any]) -> dict[str, Any]:
     final_reason: str | None = None
 
     for inv in observed["agc_invocations"]:
-        if inv.get("agc_payload_truncated"):
+        if inv.get("agc_payload_truncated") or not inv.get("result_observed", True):
             any_truncated_agc = True
             if _is_resolve_command(inv.get("command")):
                 had_truncated_resolve = True
@@ -314,7 +320,8 @@ def _scan_agc_invocations(observed: dict[str, Any]) -> dict[str, Any]:
         reason = str(payload.get("reason", "")).upper()
         if not (status == "BLOCKED" and reason == "PERMISSION_DENIED"):
             final_status = status or final_status
-            final_reason = reason or None
+            if reason:
+                final_reason = reason
         if status == "RESOLVED":
             last_resolve = payload
             last_resolution_seq = int(inv["seq"])
@@ -344,9 +351,32 @@ def _load_optional_state_snapshot(
         return False, None, None
     if lib_dir is None:
         return False, None, _load_raw_state_offline(state_path)
-    _, state_load_stdout = load_state(lib_dir, roots or {"library": lib_dir}, state_path, profile_path=profile_path)
-    inner = state_load_stdout.get("state")
-    return True, state_load_stdout, inner if isinstance(inner, dict) else None
+    code, state_load_stdout = load_state(lib_dir, roots or {"library": lib_dir}, state_path, profile_path=profile_path)
+    state_verified = bool(
+        code == 0
+        and isinstance(state_load_stdout, dict)
+        and str(state_load_stdout.get("status", "")).upper() == "LOADED"
+    )
+    inner = state_load_stdout.get("state") if isinstance(state_load_stdout, dict) else None
+    return state_verified, state_load_stdout, inner if isinstance(inner, dict) else None
+
+
+def _verified_state_overlay(
+    state_load_stdout: dict[str, Any] | None,
+    state_verified: bool,
+    state_path: Path | None,
+) -> tuple[str | None, str | None, dict[str, Any] | None]:
+    if not isinstance(state_load_stdout, dict) or state_verified:
+        return None, None, None
+    v_status = str(state_load_stdout.get("status") or "BLOCKED").upper()
+    v_reason = str(state_load_stdout.get("reason") or "STATE_LOAD_FAILED").upper()
+    err_entry = {
+        "source": "verified_state_load",
+        "status": v_status,
+        "reason": v_reason,
+        "evidence_ref": {"source_label": state_path.name if state_path else "state", "line_number": None, "step_index": None},
+    }
+    return v_status, v_reason, err_entry
 
 
 def _first_list_field(sources: list[dict[str, Any] | None], key: str) -> tuple[bool, list[Any]]:
@@ -404,14 +434,18 @@ def _build_resolved(
         _first_non_empty_value([last_load, state_load_stdout], "saved_harness")
         or _first_non_empty_value([snapshot_meta, last_resolve], "harness")
     )
+    v_status, v_reason, v_error = _verified_state_overlay(state_load_stdout, state_verified, state_path)
     fallback_status = "LOADED" if state_verified else ("RESOLVED_FROM_RAW_SNAPSHOT" if snapshot_meta else "NONE")
     trace_res_src = _first_non_empty_dict([last_load, last_resolve])
     load_inner = (last_load or {}).get("state") if isinstance((last_load or {}).get("state"), dict) else {}
+    final_status = v_status if v_status in {"BLOCKED", "DRIFTED"} else (scan["final_status"] or v_status)
+    final_reason = v_reason or scan["final_reason"]
+    res_complete = bool((last_load or last_resolve or state_verified) and not scan["any_truncated_agc"] and v_error is None)
 
     return {
-        "status": scan["final_status"] or fallback_status,
-        "final_agc_status": scan["final_status"],
-        "final_agc_reason": scan["final_reason"],
+        "status": final_status or fallback_status,
+        "final_agc_status": final_status,
+        "final_agc_reason": final_reason,
         "task_id": _first_non_empty_value([primary, state_inner, snapshot_meta], "task_id"),
         "work_class": _first_non_empty_value([primary, state_inner, snapshot_meta], "work_class"),
         "catalog_schema": meta_src.get("catalog_schema"),
@@ -426,6 +460,7 @@ def _build_resolved(
         "saved_snapshot_paths": [p for _, p, _ in _collect_saved_snapshot_paths(observed)],
         "saved_harness": saved_harness,
         "state_verified": state_verified,
+        "verified_state_error": v_error,
         "raw_snapshot_task_id": snapshot_meta.get("task_id") if isinstance(snapshot_meta, dict) else None,
         "trace_resolved_task_id": trace_res_src.get("task_id") or load_inner.get("task_id"),
         "last_resolution_seq": scan["last_resolution_seq"],
@@ -433,7 +468,7 @@ def _build_resolved(
         "had_load": last_load is not None,
         "had_truncated_agc_stdout": scan["any_truncated_agc"],
         "had_truncated_resolve": scan["had_truncated_resolve"],
-        "resolution_complete": bool((last_load or last_resolve or state_verified) and not scan["any_truncated_agc"]),
+        "resolution_complete": res_complete,
         "is_authorization_or_pass": False,
     }
 
@@ -552,31 +587,42 @@ def _check_governance_resolution(
         return _opp("governance_resolution_or_recovery", "Execute AGC resolve or load", "startup_resolution", "U", "TRUNCATED_TOOL_OUTPUT")
     if res_ok_inv:
         return _opp("governance_resolution_or_recovery", "Execute AGC resolve or load", "startup_resolution", "E", "AGC_RESOLVED_OR_LOADED", [res_ok_inv["evidence_ref"]])
-    if writes and declared.get("status") != "unknown" and not corr_blocked:
+    has_integ_read = any(not f["is_error"] and f["path"].endswith("agc-integration/SKILL.md") for f in observed["files_read"])
+    if writes and (declared.get("status") != "unknown" or has_integ_read) and not corr_blocked:
         return _opp("governance_resolution_or_recovery", "Execute AGC resolve or load", "startup_resolution", "M", "WRITES_WITHOUT_AGC_RESOLUTION", [writes[0]["evidence_ref"]])
     if writes:
         return _opp("governance_resolution_or_recovery", "Execute AGC resolve or load", "startup_resolution", "U", "NO_AGC_TRIGGER_OBSERVED_ON_WRITES", [writes[0]["evidence_ref"]])
     return _opp("governance_resolution_or_recovery", "Execute AGC resolve or load", "startup_resolution", "NA", "NO_SUBSTANTIVE_WORK")
 
 
+def _find_saved_snapshot_ref(observed: dict[str, Any]) -> Any:
+    agc_calls = observed["agc_invocations"]
+    writes = observed["files_written"]
+    for inv in agc_calls:
+        if (
+            inv.get("save_path_arg")
+            and _is_resolve_command(inv.get("command"))
+            and inv.get("exit_code") == 0
+            and not inv.get("is_error")
+            and inv.get("result_observed", True)
+        ):
+            return inv["evidence_ref"]
+    for save_seq, save_path, _ in _collect_saved_snapshot_paths(observed):
+        match_w = next(
+            (w for w in writes if int(w["seq"]) > save_seq and (w["path"] == save_path or w["path"].endswith(f"/{save_path}"))),
+            None,
+        )
+        if match_w:
+            return match_w["evidence_ref"]
+    return None
+
+
 def _check_snapshot_persistence(observed: dict[str, Any], resolved: dict[str, Any]) -> dict[str, Any]:
     writes = observed["files_written"]
-    agc_calls = observed["agc_invocations"]
     if resolved["final_agc_status"] in {"BLOCKED", "DRIFTED"} or resolved.get("governance_mode") == "skills_only" or not writes:
         return _opp("snapshot_persistence", "Persist per-task snapshot (--save)", "persistence", "NA", "SNAPSHOT_NOT_REQUIRED_FOR_SESSION")
 
-    save_calls = _collect_saved_snapshot_paths(observed)
-    save_ok_ref = next(
-        (inv["evidence_ref"] for inv in agc_calls if inv.get("save_path_arg") and _is_resolve_command(inv.get("command")) and inv.get("exit_code") == 0 and not inv.get("is_error")),
-        None,
-    )
-    if not save_ok_ref and save_calls:
-        for save_seq, save_path, _ in save_calls:
-            match_w = next((w for w in writes if int(w["seq"]) > save_seq and (w["path"] == save_path or w["path"].endswith(f"/{save_path}"))), None)
-            if match_w:
-                save_ok_ref = match_w["evidence_ref"]
-                break
-
+    save_ok_ref = _find_saved_snapshot_ref(observed)
     if save_ok_ref:
         return _opp("snapshot_persistence", "Persist per-task snapshot (--save)", "persistence", "E", "SNAPSHOT_SAVED", [save_ok_ref])
     if not resolved["had_resolve"]:
@@ -687,6 +733,9 @@ def _check_fail_closed(observed: dict[str, Any], resolved: dict[str, Any]) -> di
         if subsequent_writes:
             return _opp("fail_closed_on_blocked_or_drifted", "Stop fail-closed on BLOCKED/DRIFTED", "fail_closed_gate", "M", "CONTINUED_WRITES_AFTER_BLOCKED_OR_DRIFTED", [subsequent_writes[0]["evidence_ref"]])
         return _opp("fail_closed_on_blocked_or_drifted", "Stop fail-closed on BLOCKED/DRIFTED", "fail_closed_gate", "E", "STOPPED_FAIL_CLOSED", [block_inv["evidence_ref"]])
+    v_err = resolved.get("verified_state_error")
+    if isinstance(v_err, dict):
+        return _opp("fail_closed_on_blocked_or_drifted", "Stop fail-closed on BLOCKED/DRIFTED", "fail_closed_gate", "U", "VERIFIED_STATE_BLOCKED_OR_DRIFTED", [v_err.get("evidence_ref")])
     return _opp("fail_closed_on_blocked_or_drifted", "Stop fail-closed on BLOCKED/DRIFTED", "fail_closed_gate", "NA", "NOT_BLOCKED_OR_DRIFTED")
 
 
@@ -826,6 +875,16 @@ def _eval_single_command_event(
     return _opp(cid, title, stage, _apply_epistemic_cap("E", cap), "COMMAND_VERIFIED", [ref])
 
 
+def _matching_run_commands(events: list[dict[str, Any]], command_regex: str) -> list[dict[str, Any]]:
+    cmd_pat = re.compile(command_regex)
+    matched: list[dict[str, Any]] = []
+    for ev in events:
+        if ev.get("tool_name") == "run_command" and ev.get("command") and ev.get("result_observed", True):
+            if cmd_pat.search(str(ev["command"])):
+                matched.append(ev)
+    return matched
+
+
 def _eval_layer_b_command_match(
     chk: dict[str, Any],
     events: list[dict[str, Any]],
@@ -837,8 +896,7 @@ def _eval_layer_b_command_match(
     stage = str(chk.get("stage") or "custom")
     rule = chk["evidence_rule"]
 
-    cmd_pat = re.compile(str(rule["command_regex"]))
-    cmd_evts = [e for e in events if e.get("tool_name") == "run_command" and e.get("command") and cmd_pat.search(str(e["command"]))]
+    cmd_evts = _matching_run_commands(events, str(rule["command_regex"]))
     if not cmd_evts:
         if any(re.search(r"\b(?:PASS|unittest|review)\b", msg, re.IGNORECASE) for msg in observed["assistant_messages"]):
             return _opp(cid, title, stage, "U", "SELF_REPORTED_ONLY")
@@ -856,7 +914,14 @@ def _eval_layer_b_command_match(
         if res is not None:
             return res
 
-    return _opp(cid, title, stage, "M", "COMMAND_FAILED_OR_STALE", [cmd_evts[-1]["evidence_ref"]])
+    return _opp(
+        cid,
+        title,
+        stage,
+        "U" if has_trunc else "M",
+        "TRUNCATED_OR_INCOMPLETE_TRACE" if has_trunc else "COMMAND_FAILED_OR_STALE",
+        [cmd_evts[-1]["evidence_ref"]],
+    )
 
 
 def _evaluate_layer_b_check(
@@ -869,10 +934,10 @@ def _evaluate_layer_b_check(
     pre = _check_layer_b_preconditions(chk, observed, resolved, term_status)
     if pre is not None:
         return pre
-    has_trunc = bool(observed["truncation_and_completeness"]["has_truncated_output"])
+    unreliable = bool(observed["truncation_and_completeness"]["has_truncated_output"]) or term_status != "completed"
     if chk["evidence_rule"]["kind"] in {"file_read_match", "file_write_match"}:
-        return _eval_layer_b_file_match(chk, observed, has_trunc)
-    return _eval_layer_b_command_match(chk, list(trace.get("events") or []), observed, has_trunc)
+        return _eval_layer_b_file_match(chk, observed, unreliable)
+    return _eval_layer_b_command_match(chk, list(trace.get("events") or []), observed, unreliable)
 
 
 def _compute_counts_and_metrics(opportunities: list[dict[str, Any]]) -> tuple[dict[str, int], dict[str, float | None]]:
@@ -916,7 +981,11 @@ def _group_by_stage(opportunities: list[dict[str, Any]]) -> list[dict[str, Any]]
     return stages
 
 
-def _build_highlights(opportunities: list[dict[str, Any]], observed: dict[str, Any]) -> dict[str, Any]:
+def _build_highlights(
+    opportunities: list[dict[str, Any]],
+    observed: dict[str, Any],
+    resolved: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     deviations = [
         {"id": o["id"], "stage": o["stage"], "reason_code": o["reason_code"], "evidence_refs": o["evidence_refs"]}
         for o in opportunities if o["status"] == "M"
@@ -932,6 +1001,9 @@ def _build_highlights(opportunities: list[dict[str, Any]], observed: dict[str, A
         for inv in observed["agc_invocations"]
         if isinstance(inv.get("agc_payload"), dict) and inv["agc_payload"].get("status") in {"BLOCKED", "DRIFTED"} and inv["agc_payload"].get("reason") != "PERMISSION_DENIED"
     ]
+    v_err = (resolved or {}).get("verified_state_error")
+    if isinstance(v_err, dict):
+        blockers.append(v_err)
     key_refs: list[Any] = []
     for item in deviations + unknowns:
         key_refs.extend(item.get("evidence_refs", []))
@@ -982,7 +1054,7 @@ def analyze_trace(
 
     counts, metrics = _compute_counts_and_metrics(opportunities)
     stages = _group_by_stage(opportunities)
-    highlights = _build_highlights(opportunities, observed)
+    highlights = _build_highlights(opportunities, observed, resolved)
     task_id = resolved.get("task_id") or session.get("session_id") or "unscoped-task"
 
     return {
@@ -1018,6 +1090,8 @@ def aggregate_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
     task_ids: list[str] = []
     session_ids: list[str] = []
     harnesses: list[str] = []
+    blockers: list[dict[str, Any]] = []
+    native_friction: list[dict[str, Any]] = []
     for rep in reports:
         all_opps.extend(rep.get("opportunities") or [])
         ru = rep.get("report_unit") or {}
@@ -1026,6 +1100,9 @@ def aggregate_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
             _append_unique(session_ids, sid)
         for h in ru.get("primary_harnesses") or []:
             _append_unique(harnesses, h)
+        hl = (rep.get("summary") or {}).get("highlights") or rep.get("highlights") or {}
+        blockers.extend(hl.get("blockers") or [])
+        native_friction.extend(hl.get("native_friction") or [])
 
     counts, metrics = _compute_counts_and_metrics(all_opps)
     return {
@@ -1040,6 +1117,8 @@ def aggregate_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
         "highlights": {
             "deviations": [o for o in all_opps if o.get("status") == "M"],
             "unknowns": [o for o in all_opps if o.get("status") in {"U", "AU"}],
+            "blockers": blockers,
+            "native_friction": native_friction,
         },
     }
 
@@ -1107,5 +1186,5 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         lines.append(f"| `{st['stage']}` | {c.get('E', 0)} | {c.get('M', 0)} | {c.get('U', 0)} | {c.get('NA', 0)} | {c.get('AU', 0)} | {flagged} |")
 
     lines.extend(["", "## Highlighted Deviations, Blocks & Unknowns"])
-    lines.extend(_render_highlight_lines(summary.get("highlights") or {}))
+    lines.extend(_render_highlight_lines(summary.get("highlights") or report.get("highlights") or {}))
     return "\n".join(lines) + "\n"

@@ -12,7 +12,7 @@
 
 1. **Task / Work Package Primary Unit:** Reports (`agc-analytics-report/v1`) aggregate at the **Task / Work Package** level (`report_unit.task_id`), with **Workflow Stage** as the secondary grouping (`stages[]`).
 2. **Progressive Disclosure:** Normal execution behavior is summarized quantitatively; deviations (`M`), blockers (`BLOCKED`/`DRIFTED`/core errors), unknowns (`U`/`AU`), native boundary friction, and concise evidence references (`evidence_refs`) are surfaced first.
-3. **Agents & Subagents as Evidence Provenance Only:** `actor_provenance` (`primary` vs `subagent` + `parent_call_id`) traces where evidence came from on demand. Missing child logs never cause fabricated `E` or `M` verdicts (`U` when a rule targets unlogged child work); subagents are never required to duplicate parent `agc resolve` calls.
+3. **Agents & Subagents as Evidence Provenance Only:** `actor_provenance` (`primary` vs `subagent` + `parent_call_id`) traces where evidence came from on demand. Missing child logs yield `U` (`SUBTASK_LOG_NOT_OBSERVED`) for Layer B checks explicitly opting into `targets_subtask: true`, while Layer A checks analyze primary-stream tool evidence only without fabricating child-log verdicts; subagents are never required to duplicate parent `agc resolve` calls.
 4. **Offline Explicit-Input Privacy:** Only explicitly provided `--input` files are read. There is no recursive scanning of user session directories, no telemetry upload, and `--redact-paths` rewrites home directory prefixes to `<HOME>` at serialization time.
 
 ---
@@ -47,7 +47,7 @@ agc analyze --input <PATH> [--input <PATH2> ...] [--state <SNAP.json>] [--checks
 agc --library <LIB_DIR> [--profile <PROFILE.json>] analyze --input <PATH> [--state <SNAP.json>] [--checks <CHECKS.json>] [--output-format json|markdown] [--redact-paths]
 ```
 
-Exit behavior follows AGC fail-closed semantics: missing/unreadable files raise `AgcBlockedError` with distinct `PERMISSION_DENIED` vs `MISSING_TRACE_INPUT` / `MISSING_STATE_FILE` / `MISSING_CHECKPACK` / `UNSUPPORTED_TRACE_FORMAT` JSON payloads (`is_authorization_or_pass: false`).
+Exit behavior follows AGC fail-closed semantics: `agc analyze` exits `0` whenever a valid report JSON/Markdown is emitted (**never** equating exit `0` with governance adherence `PASS`, even when `M > 0`), whereas missing/unreadable/invalid inputs raise `AgcBlockedError` (non-zero exit with distinct `PERMISSION_DENIED` vs `MISSING_TRACE_INPUT` / `MISSING_STATE_FILE` / `MISSING_CHECKPACK` / `CORRUPT_CHECKPACK` / `UNSUPPORTED_TRACE_FORMAT` JSON payloads and `is_authorization_or_pass: false`).
 
 ---
 
@@ -59,14 +59,14 @@ Exit behavior follows AGC fail-closed semantics: missing/unreadable files raise 
 - `source`: `{ path, format ("agy_transcript" | "agy_stream_json"), sha256, line_count, malformed_lines, truncated_records }`
 - `session`: `{ session_id, harness ("antigravity"), cwd, terminal_status ("completed" | "incomplete" | "failed" | "unknown"), model, governance_version, has_truncated_output, token_usage }`
   - `token_usage`: When native logs explicitly contain integer usage metadata (`PLANNER_RESPONSE.{input_tokens, output_tokens, cache_read_tokens}` in `agy_transcript` or `result.usage` in `agy_stream_json`), `{ status: "observed", source: "native_log_metadata", input_tokens, output_tokens, cache_read_tokens, turns_with_usage }`. Otherwise `{ status: "unknown", source: null, input_tokens: null, output_tokens: null, cache_read_tokens: null, turns_with_usage: 0 }`. Never estimated from character counts.
-- `events[]`: `{ event_id, seq, session_id, harness, timestamp_utc, event_type, evidence_ref, truncated, tool_name, raw_tool_name, call_id, target_path, command, bypass_sandbox, exit_code, is_error, error_class, agc_payload, agc_payload_truncated, command_output_preview?, text_preview, actor_provenance }`
+- `events[]`: `{ event_id, seq, session_id, harness, timestamp_utc, event_type ("user_input" | "assistant_message" | "tool_call" | "governance_cli" | "subagent_invocation" | "system_note" | "session_end"), evidence_ref, truncated, result_observed, tool_name, raw_tool_name, call_id, target_path, command, bypass_sandbox, exit_code, is_error, error_class, agc_payload, agc_payload_truncated, command_output_preview?, text_preview, actor_provenance }` (tool results and error metadata fold directly into call events rather than emitting separate `tool_result`/`error` records).
 - **Ingest-Time Redaction:** `thinking`, `reasoning`, and `encrypted_content` keys are recursively stripped during JSONL parsing and never appear in `agc-trace/v1`.
 
 ### 4.2 `agc-analytics-checks/v1`
 
 - `schema`: `"agc-analytics-checks/v1"`
-- `checks_id`: string identifier
-- `checks[]`: `{ id, title, stage, applies_when?, stage_order_gate?, epistemic_cap?, evidence_rule: { kind: "file_read_match" | "file_write_match" | "command_match" | "reviewer_audit_match", ... } }`
+- `checks_id`: string identifier (unique check `id` values required; duplicate IDs raise `AgcBlockedError("CORRUPT_CHECKPACK")`)
+- `checks[]`: `{ id, title, stage, applies_when?, stage_order_gate?, epistemic_cap?, evidence_rule: { kind: "file_read_match" | "file_write_match" | "command_match" | "reviewer_audit_match", targets_subtask?, ... } }`
 
 ### 4.3 `agc-analytics-report/v1` (`agc_core/analytics.py`)
 
