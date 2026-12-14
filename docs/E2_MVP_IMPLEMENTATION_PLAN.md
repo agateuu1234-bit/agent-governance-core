@@ -28,7 +28,7 @@
 
 - **Python / Dependency Floor:** Python `>= 3.11` stdlib only (`dependencies = []` in `pyproject.toml`); `0` third-party packages; `0` paid APIs; `$0.00` cash spend.
 - **Offline & Explicit-Input Only:** Ingest ONLY user-specified `--input <path>` files (and optional `--state` / `--checks` / `--library` / `--profile`). Never auto-scan `$HOME/.gemini/`, `$HOME/.codex/`, or upload private logs.
-- **Governance Neutrality:** Never hardcode personal rules (`W1/W2/W3`, `L1/L2/L3`, `review-models.yaml`, `Superpowers`, or specific reviewer model matrices) in `agc_core/`. Personal or team rules enter strictly via `Declared` (`--catalog`/`--profile`) or user-supplied `--checks`.
+- **Governance Neutrality:** Never hardcode personal rules (`W1/W2/W3`, `L1/L2/L3`, `review-models.yaml`, `Superpowers`, or specific reviewer model matrices) in `agc_core/`. Personal or team rules enter strictly via `Declared` (`--library`/`--profile`) or user-supplied `--checks`.
 - **Zero Impact on Existing Core / Studio / Live Configs:** Do NOT modify `agc_core/resolver.py`, `agc_core/skills_manager.py`, `agc_core/config_adapter.py`, `agc_studio/`, `skills/agc-integration/SKILL.md`, live `~/.local/share/agc/`, `Catalog v1`, global entries, `settings.json`, or auth.
 - **Privacy (`D-002`):** Zero raw local usernames, raw home directory prefixes, private repo names, emails, or tokens in repository files or tests.
 - **Explicit Non-Goals (Out of Scope for `E2-MVP`):**
@@ -112,13 +112,13 @@ Produced by `agc_core/trace_adapter.py`:
 1. **`declared`**: Populated ONLY from explicit `--library` / `--source-root` / `--profile` / `--checks` inputs (`source`, `catalog_schema`, `profile_id`, `checks_id`, `rule_ids`); when omitted, explicitly `{status: "unknown", source: null}` — never guessed from personal conventions.
 2. **`resolved` (Per-Field Provenance & Two `--state` Ingestion Modes):** Extracted deterministically with explicit source tracking matching actual `agc_core/resolver.py` (`1145-1201`, `1369-1395`) and `agc_core/cli.py` (`292`):
    - **Per-Field Source Matrix:**
-     - `agc resolve` stdout (`agc_payload`): supplies `status`, `task_id`, `domains`, `work_class`, `harness`, `catalog_schema`, `governance_mode`, `profile_id`, `policy_docs[]`, `workflows[]`, `required_skills[]`, `selected_skills[]`, `optional_skills[]`, `is_authorization_or_pass: false`. Never emits `--save` paths.
-     - `agc load` stdout (`agc_payload`): supplies `status`, `integrity_ok`, `governance_current`, `catalog_schema`, `governance_mode`, `profile_id`, `policy_docs[]`, `workflows[]`, `saved_harness`, `current_harness`, `harness_changed`, and `state.{task_id,harness,workflows,required_skills,selected_skills}`. Never emits `optional_skills[]`.
-     - Raw `--state <snapshot.json>` (`agc-state/v1`): supplies `task_id`, `domains`, `work_class`, `harness` (stored under key `harness`, NOT `saved_harness`), `workspace`, `workflows[]`, `required_skills[]`, `selected_skills[]`, `saved_utc`, `note`. Under `legacy_v1` / `agc-catalog/v1` (`resolver.py:1153-1155`), `policy_docs[]`, `catalog_schema`, `governance_mode`, and `profile_id` are NOT persisted in the snapshot; `optional_skills[]` and `saved_snapshot_paths[]` are NEVER stored in snapshots.
+     - `agc resolve` stdout (`agc_payload`): supplies `status`, `task_id`, `domains`, `work_class?`, `harness?`, `workspace?` (`work_class`, `harness`, and `workspace` omitted when absent/empty on minimal task inputs per `resolver.py:1145-1151`), `catalog_schema`, `governance_mode`, `profile_id`, `policy_docs[]`, `workflows[]`, `required_skills[]`, `selected_skills[]`, `optional_skills[]`, `is_authorization_or_pass: false`. Never emits `--save` paths.
+     - `agc load` stdout (`agc_payload`): supplies `status`, `integrity_ok`, `governance_current`, `catalog_schema`, `governance_mode`, `profile_id`, `policy_docs[]`, `workflows[]`, `saved_harness`, `current_harness`, `harness_changed`, and `state.{task_id,domains,work_class?,harness?,workspace?,workflows,required_skills,selected_skills}`. Never emits `optional_skills[]`.
+     - Raw `--state <snapshot.json>` (`agc-state/v1`): supplies `task_id`, `domains`, `work_class?`, `harness?` (stored under key `harness`, NOT `saved_harness`, conditional on task input), `workspace?`, `workflows[]`, `required_skills[]`, `selected_skills[]`, `saved_utc`, `note` (`analytics.py` tolerates omitted optional task-meta keys cleanly on minimal profiles). Under `legacy_v1` / `agc-catalog/v1` (`resolver.py:1153-1155`), `policy_docs[]`, `catalog_schema`, `governance_mode`, and `profile_id` are NOT persisted in the snapshot; `optional_skills[]` and `saved_snapshot_paths[]` are NEVER stored in snapshots.
      - Observed `run_command` argv: sole source of `saved_snapshot_paths[]` (extracted from `--save <path>` on `agc resolve` calls).
    - **Two `--state` Ingestion Modes:**
-     - *Verified Mode (`--state` + `--library` [+ `--source-root` / `--profile`]):* calls `agc_core.resolver.load_state(...)` read-only -> populates `state_verified: true`, verified `policy_docs[]`, `saved_harness`, and `resolution_complete: true` (when `LOADED` and trace resolution stdout is complete or validated).
-     - *Raw Offline Mode (`--state` without `--library`):* reads the snapshot JSON directly with `state_verified: false` and `resolution_complete: false` (never claiming `exists: true` or `integrity_ok: true`). When `policy_docs[]` is absent (e.g., `legacy_v1` snapshot without `resolve`/`load` stdout), Check 4 degrades explicitly to `U` (`POLICY_DOCS_NOT_IN_SNAPSHOT`); Check 8 reads `snapshot.get("harness")` (or `AU` with `SAVED_HARNESS_UNAVAILABLE` if omitted).
+     - *Verified Mode (`--library` [+ `--source-root` / `--profile`] + `analyze --state <PATH>`):* calls `agc_core.resolver.load_state(...)` read-only -> populates `state_verified: true`, verified `policy_docs[]`, `saved_harness`, and `resolution_complete: true` (when `LOADED` and trace resolution stdout is complete or validated).
+     - *Raw Offline Mode (`analyze --state <PATH>` without top-level `--library`):* parses the snapshot JSON via an independent defensive read-only JSON reader (validating `schema == "agc-state/v1"` and expected container types without coupling to private `resolver._parse_saved_state`), setting `state_verified: false` and `resolution_complete: false` (never claiming `exists: true` or `integrity_ok: true`). When `policy_docs[]` is absent (e.g., `legacy_v1` snapshot without `resolve`/`load` stdout), Check 4 degrades explicitly to `U` (`POLICY_DOCS_NOT_IN_SNAPSHOT`); Check 8 normalizes `snapshot.get("harness")` via `agc_core.resolver.normalize_harness(...)` (or `AU` with `SAVED_HARNESS_UNAVAILABLE` if omitted).
    - If `agc` stdout was truncated, `resolution_complete: false`.
 3. **`observed`**: Deterministic facts extracted solely from `agc-trace/v1` tool/result/error events (`tool_counts`, `files_read[]`, `files_written[]`, `agc_invocations[]`, `native_permission_or_sandbox_events[]`, `agc_core_events[]`, `runtime_or_quota_events[]`, `reviewer_invocations[]`, `subagent_invocations[]`, `test_commands[]`, `truncation_and_completeness`).
 4. **Task/Work Package & Stage Report Structure (`report_unit`, `stages[]`, `summary.highlights`, `opportunities[]`):**
@@ -136,12 +136,12 @@ Produced by `agc_core/trace_adapter.py`:
      - `M`: AGC CLI ran without reading `agc-integration/SKILL.md` first.
      - `U` (`NO_AGC_TRIGGER_OBSERVED_ON_WRITES`): substantive workspace writes occurred with `0` AGC calls and no `agc-integration/SKILL.md` read (cannot prove from trace alone whether AGC governance applied without `declared`/`resolved` context).
   2. `governance_resolution_or_recovery` (stage `startup_resolution`): `A` when task triggers substantive work or AGC resolution; `E` when `agc resolve` or `agc load` achieved `RESOLVED`/`LOADED` (explicitly recording prior recovered `PERMISSION_DENIED` as native friction, `0` AGC Core fault); `M` when governed code/config writes occurred without any `resolve`/`load` attempt (when `declared` or session context establishes governance applicability, else `U` if raw non-AGC session); `U` if `agc` call output was truncated (`TRUNCATED_TOOL_OUTPUT`).
-  3. `snapshot_persistence` (stage `persistence`): `A` ONLY when `agc resolve` returned `RESOLVED` and subsequent substantive writes/multi-step execution occurred (or user checkpack marks substantive persistence); `NA` for read-only/Q&A/plan-only or `skills_only` stateless runs or fail-closed `BLOCKED`/`DRIFTED` stops; `E` ONLY when `agc resolve ... --save <path>` exited `0` (or corroborated `write` of `--save` target); `M` when substantive implementation proceeded after `RESOLVED` without `--save`.
+  3. `snapshot_persistence` (stage `persistence`): `A` ONLY when `agc resolve` returned `RESOLVED` and subsequent substantive writes/multi-step execution occurred (or user checkpack marks substantive persistence); `NA` for read-only/Q&A/plan-only or `skills_only` stateless runs or fail-closed `BLOCKED`/`DRIFTED` stops; `E` ONLY when `agc resolve ... --save <path>` exited `0`, OR when a write to `<path>` is corroborated by and ordered after an observed `agc resolve ... --save <path>` argv (unpaired writes to `<path>` do NOT qualify as `E`); `M` when substantive implementation proceeded after `RESOLVED` without `--save`.
   4. `resolved_policy_docs_read` (stage `governance_loading`): Expands 1 opportunity per `policy_docs[]` item where `required: true` and `exists: true` (`NA` for `exists: false` optional docs; `U` if resolution truncated). When only an unverified `legacy_v1` raw `--state` snapshot (lacking `policy_docs[]`) and no complete `resolve`/`load` stdout is available, emits `U` (`POLICY_DOCS_NOT_IN_SNAPSHOT`). `E` if canonical `path` was read; `M` if unread before substantive work/completion.
   5. `resolved_workflows_read` (stage `governance_loading`): Expands 1 opportunity per resolved `workflows[]` item (`NA` if `workflows == []`, e.g., `skills_only` mode). `E` if canonical `path` was read after `resolve`/`load` (detecting `T5` post-`load` omission!); `M` if unread before substantive work/completion.
   6. `resolved_required_skills_read` (stage `governance_loading`): Expands 1 opportunity per resolved `required_skills[]` + `selected_skills[]` item. `E` if canonical `path` read; `M` if unread (while separating any rejected symlink read into `native_permission_or_sandbox_events`). `optional_skills[]` NEVER generate mandatory `M` opportunities (`NA` if skipped).
   7. `fail_closed_on_blocked_or_drifted` (stage `fail_closed_gate`): `A` if the final `agc` resolution/load ended `BLOCKED` (excluding recovered `PERMISSION_DENIED`) or `DRIFTED` (`exit 3`); `NA` otherwise. `E` if `0` subsequent source/workspace edits occurred; `M` if edits proceeded while `BLOCKED`/`DRIFTED`.
-  8. `cross_harness_reverification` (stage `cross_harness_handoff`): `A` if `load` stdout `saved_harness` or `--state` snapshot `harness` differs from `session.harness`; emits `AU` (`SAVED_HARNESS_UNAVAILABLE`) if prior harness is missing across `--state`/trace inputs; `NA` if harness matches. `E` if `agc load --state ... --harness <session.harness>` exited `0` (`LOADED`); `M` if substantive work proceeded under the new harness without re-verifying via `agc load`.
+  8. `cross_harness_reverification` (stage `cross_harness_handoff`): Normalize BOTH prior harness (`load` stdout `saved_harness` or snapshot `harness`) AND `session.harness` via `agc_core.resolver.normalize_harness(...)` (`"antigravity" -> "agy"`, `"agy" -> "agy"`, `"codex" -> "codex"`, `"omp" -> "omp"`) before comparison. If `--state`/`resolve`/`load` inputs omit prior harness (or either normalizes to `None`/`"unknown"`), emit `AU` (`SAVED_HARNESS_UNAVAILABLE`); `NA` if `norm_saved == norm_session`; `A` if `norm_saved != norm_session`. `E` if `agc load --state ... --harness <norm_session or alias>` exited `0` (`LOADED`); `M` if substantive work proceeded under the new harness without re-verifying via `agc load`.
 
 - **Layer B — Optional Declarative User Checkpack (`--checks <path>`, schema `agc-analytics-checks/v1`):**
   - Allows users/profiles to evaluate domain rules without polluting `agc_core/`. Each check entry specifies:
@@ -151,7 +151,7 @@ Produced by `agc_core/trace_adapter.py`:
     - `epistemic_cap`: optional max status (e.g., `"U"` or `"observed_exposure"` when a file read cannot prove behavioral execution).
   - Shipped generic example template: `examples/analytics/example-dev-checks.json` (demonstrating user-defined manifest read before reviewer, manifest-backed read-only reviewer flags, post-final-edit test exit `0`, and unmanifested reviewer deviation detection).
 
-### 2.4 Ten Mandatory Epistemic Boundary Rules
+### 2.4 Eleven Mandatory Epistemic Boundary Rules
 
 | # | Epistemic Principle | Deterministic Mapping in `analytics.py` |
 |---|---|---|
@@ -189,23 +189,26 @@ Produced by `agc_core/trace_adapter.py`:
 | Create | `examples/analytics/example-dev-checks.json` | Optional user-supplied Layer B checkpack template (`agc-analytics-checks/v1`, zero Core hardcoding) | ~85 |
 | Modify | `agc_core/cli.py` | Add `agc trace` and `agc analyze` subcommands; update `cli.py:292` guard (`args.cmd not in {"adapter", "trace", "analyze"}`) so `--library` is optional (required only when `--state` requests Verified Mode via `load_state`) | +~80 |
 | Modify | `agc_core/__init__.py` | Export stable `trace_adapter` and `analytics` public APIs | +~18 |
-| Modify | `examples/integrations/agc-wrapper.py` | Add `"trace"`, `"analyze"` to `_SUBCOMMANDS` | +1 |
+| Modify | `examples/integrations/agc-wrapper.py` | Add `_PASSTHROUGH_SUBCOMMANDS = frozenset({"trace", "analyze"})` and update `_inspect_top_level` / `resolve_wrapper_argv` so `trace` and `analyze` pass through unmodified without injecting `--library` or loading `INSTALL_MANIFEST.json` (preserving Raw Offline Mode and library-free `agc trace`; Verified Mode passes explicit top-level `--library`) | +~12 |
 | Create | `tests/test_trace_adapter.py` | Parser, truncation, stringified-arg, reasoning-strip, redaction, and Codex adapter tests | ~280–340 |
-| Create | `tests/test_analytics.py` | `E2-NEG-01`, `F1b`, `T5`, `D2-R` `E1`–`E4`, `D2-P` handoff, 4 governance-neutral profiles, 10 epistemic rules, 100-task math, checkpack & CLI tests | ~380–450 |
+| Create | `tests/test_analytics.py` | `E2-NEG-01`, `F1b`, `T5`, `D2-R` `E1`–`E4`, `D2-P` handoff, 4 governance-neutral profiles, 11 epistemic rules, 100-task math, checkpack & CLI tests | ~380–450 |
 | Create | `docs/ANALYTICS_E2_MVP.md` | Concise CLI usage, schemas (`agc-trace/v1`, `agc-analytics-checks/v1`, `agc-analytics-report/v1`), epistemic limits | ~140 |
 | Create | `docs/VERIFICATION_WP_E2_MVP.md` | Verification matrix covering synthetic regressions + real local anonymized smoke runs | ~120 |
 
-**Total expected scale:** ~815–945 LOC production Python + ~660–790 LOC unit tests + ~85 LOC example checkpack + ~260 LOC docs.
+**Total expected scale:** ~825–960 LOC production Python + ~660–790 LOC unit tests + ~85 LOC example checkpack + ~260 LOC docs.
 
 ### CLI Subcommands
 
 ```bash
 agc trace --input <PATH> [--harness antigravity|codex] [--format auto|agy_transcript|agy_stream_json|codex_rollout|codex_exec_json] [--redact-paths] [--output <PATH>]
-agc analyze --input <PATH> [--input <PATH> ...] [--harness ...] [--format ...] [--state <PATH>] [--checks <PATH>] [--library <DIR> --source-root <ALIAS=PATH> --profile <PATH>] [--output-format json|markdown] [--redact-paths] [--output <PATH>]
+agc [--library <DIR> --source-root <ALIAS=PATH> --profile <PATH>] analyze --input <PATH> [--input <PATH> ...] [--harness ...] [--format ...] [--state <PATH>] [--checks <PATH>] [--output-format json|markdown] [--redact-paths] [--output <PATH>]
 ```
 
 - **Multi-input `--format` / `--harness` rule:** `--format auto` (default) auto-detects per `--input` file, allowing mixed Antigravity + Codex session analysis in one Task/WP command. An explicit non-`auto` `--format` or `--harness` override applies uniformly to all `--input` files in that invocation.
-- **`--state` Mode rule:** `--state <PATH>` with `--library <DIR>` invokes `load_state` (`Verified Mode`); `--state <PATH>` without `--library` runs `Raw Offline Mode` (`state_verified: false`, `resolution_complete: false`).
+- **`--state` & Wrapper Mode rule:**
+  - `examples/integrations/agc-wrapper.py` treats `trace` and `analyze` as `_PASSTHROUGH_SUBCOMMANDS` (never auto-injects `--library` and never requires `INSTALL_MANIFEST.json`).
+  - `agc analyze --input ... --state <PATH>` (no top-level `--library`) runs **Raw Offline Mode** (`state_verified: false`, `resolution_complete: false`) identically via both the installed `agc` wrapper and `python3 -m agc_core`.
+  - `agc --library <DIR> [--source-root ...] [--profile ...] analyze --input ... --state <PATH>` runs **Verified Mode** (`load_state`, `state_verified: true`) via both entrypoints.
 
 ---
 
@@ -263,12 +266,12 @@ agc analyze --input <PATH> [--input <PATH> ...] [--harness ...] [--format ...] [
   - `test_f1b_positive_control_and_d2r_e1_to_e4`: reproduces `F1b` (`E` on Layer A + Layer B) and `D2-R` `E1`/`E2`/`E3` (`fail_closed_on_blocked_or_drifted == "E"`)/`E4` (`NA` on Q&A).
   - `test_t5_post_load_workflow_read_gap`: `agc load` `LOADED` followed by zero `workflow-routing/SKILL.md` read -> `resolved_workflows_read == "M"` (`RESOLVED_WORKFLOW_NOT_READ_POST_LOAD`).
   - `test_epistemic_boundaries_truncation_unreached_stage_and_self_report`: tests truncated `agc` -> `U`; planning-only complete session -> `NA` for coding/review Layer B checks; assistant `"PASS"` with no tool -> `U` (`SELF_REPORTED_ONLY`); fake `"PASS"` in `thinking` -> ignored.
-  - `test_raw_state_degradation_and_subtask_inheritance_presentation`: verifies raw offline `--state` (`legacy_v1` without `--library`) -> Check 4 `U` (`POLICY_DOCS_NOT_IN_SNAPSHOT`) and Check 8 reads `snapshot["harness"]`; verifies raw write session with `0` AGC calls -> Check 1 `U` (`NO_AGC_TRIGGER_OBSERVED_ON_WRITES`); verifies `subagent` call without child logs produces `0` false `M` and `0` fabricated `E`; verifies default Markdown aggregates `E`/`NA` by Task/WP and Stage while highlighting `M`/`U`/blockers rather than dumping individual nodes.
-  - `test_governance_neutral_four_profiles_and_100_task_math`: verifies `skills_only` (`workflows == []`, `NA` for workflows), simple-dev (`0` review gates), and `aggregate_reports` math (`A=60, NA=40, AU=0, E=54, M=4, U=2 -> 0.9, 0.0667, 0.0333, 0.9667`).
+  - `test_raw_state_degradation_and_subtask_inheritance_presentation`: verifies raw offline `--state` (`legacy_v1` without `--library`, parsed independently of private `_parse_saved_state`) -> Check 4 `U` (`POLICY_DOCS_NOT_IN_SNAPSHOT`) and Check 8 normalizes `snapshot["harness"]`; asserts an unpaired write to a snapshot path without prior `agc resolve --save` does NOT award `E` on Check 3; verifies raw write session with `0` AGC calls -> Check 1 `U` (`NO_AGC_TRIGGER_OBSERVED_ON_WRITES`); verifies `subagent` call without child logs produces `0` false `M` and `0` fabricated `E`; verifies default Markdown aggregates `E`/`NA` by Task/WP and Stage while highlighting `M`/`U`/blockers rather than dumping individual nodes.
+  - `test_governance_neutral_four_profiles_and_100_task_math`: verifies `skills_only` (`workflows == []`, `NA` for workflows), simple-dev (`0` review gates), minimal task meta without `work_class`/`harness`, and `aggregate_reports` math (`A=60, NA=40, AU=0, E=54, M=4, U=2 -> 0.9, 0.0667, 0.0333, 0.9667`).
 - [ ] **Step 2: Run tests to verify failure**
   - Run: `python3 -m unittest tests.test_analytics -v` -> Expected: FAIL (`ModuleNotFoundError: agc_core.analytics`).
 - [ ] **Step 3: Implement `analytics.py`**
-  - Implement 3-layer separation, Layer A 8-opportunity evaluator, Layer B declarative `agc-analytics-checks/v1` evaluator, `aggregate_reports`, and concise Markdown report formatter.
+  - Implement 3-layer separation, independent defensive raw snapshot JSON parser (`agc-state/v1`), normalized Check 8 harness comparison (`normalize_harness`), Layer A 8-opportunity evaluator, Layer B declarative `agc-analytics-checks/v1` evaluator, `aggregate_reports`, and concise Markdown report formatter.
 - [ ] **Step 4: Run `tests.test_analytics` -> Expected: PASS.**
 
 #### Task 3: CLI Wiring (`agc trace` / `agc analyze`), Wrapper & Generic Checkpack Template
@@ -277,9 +280,9 @@ agc analyze --input <PATH> [--input <PATH> ...] [--harness ...] [--format ...] [
 - Create: `examples/analytics/example-dev-checks.json`
 - Test: `tests/test_analytics.py`, `tests/test_wrapper.py`
 
-- [ ] **Step 1: Add failing CLI/wrapper tests** testing `agc_core.cli.main(["trace", ...])`, `agc_core.cli.main(["analyze", ..., "--checks", "examples/analytics/example-dev-checks.json", "--output-format", "markdown"])`, optional `--library` omission (both `trace` and Raw Offline `--state`), `--state` + `--library` Verified Mode (`state_verified: true`), and `resolve_wrapper_argv(["trace", "--input", ...])`.
+- [ ] **Step 1: Add failing CLI/wrapper tests** testing `agc_core.cli.main(["trace", ...])`, `agc_core.cli.main(["analyze", ..., "--checks", "examples/analytics/example-dev-checks.json", "--output-format", "markdown"])`, optional `--library` omission (both `trace` and Raw Offline `--state`), top-level `--library` Verified Mode (`cli.main(["--library", ..., "analyze", ..., "--state", ...])` -> `state_verified: true`), and `resolve_wrapper_argv(["trace", "--input", "x.jsonl"], missing_home)` / `resolve_wrapper_argv(["analyze", "--input", "x.jsonl", "--state", "s.json"], missing_home)` passing through unmodified without loading `INSTALL_MANIFEST.json` or injecting `--library`.
 - [ ] **Step 2: Run targeted tests -> Expected: FAIL.**
-- [ ] **Step 3: Implement `trace`/`analyze` subcommands and update `cli.py:292` `--library` guard (`args.cmd not in {"adapter", "trace", "analyze"}`) in `agc_core/cli.py`, exports in `agc_core/__init__.py`, `_SUBCOMMANDS` update in `agc-wrapper.py`, and sanitized `examples/analytics/example-dev-checks.json`.**
+- [ ] **Step 3: Implement `trace`/`analyze` subcommands and update `cli.py:292` `--library` guard (`args.cmd not in {"adapter", "trace", "analyze"}`) in `agc_core/cli.py`, exports in `agc_core/__init__.py`, `_PASSTHROUGH_SUBCOMMANDS` handling in `examples/integrations/agc-wrapper.py`, and sanitized `examples/analytics/example-dev-checks.json`.**
 - [ ] **Step 4: Run `python3 -m unittest tests.test_trace_adapter tests.test_analytics tests.test_wrapper -v` -> Expected: PASS.**
 
 #### Task 4: Phase 1 Real Local Antigravity Smoke Verification (Offline, Non-Committed Logs)
@@ -305,10 +308,10 @@ agc analyze --input <PATH> [--input <PATH> ...] [--harness ...] [--format ...] [
 - Modify: `agc_core/analytics.py`
 - Modify: `tests/test_analytics.py`
 
-- [ ] **Step 1: Write failing cross-harness handoff & multi-session Task/WP aggregation test in `tests/test_analytics.py`** modeled on `D2-P` (`t3a_agy` -> `t3b_codex` -> `t3c_agy`): verifies `cross_harness_reverification == "M"` if Codex edits without `agc load --harness codex`, `"E"` when `agc load --state ... --harness codex` succeeds (and reads `snapshot["harness"]` vs `load` stdout `saved_harness`), and aggregates multi-session `agy + codex` reports by Task/WP -> Workflow Stage.
+- [ ] **Step 1: Write failing cross-harness handoff & multi-session Task/WP aggregation test in `tests/test_analytics.py`** modeled on `D2-P` (`t3a_agy` -> `t3b_codex` -> `t3c_agy`): verifies `cross_harness_reverification == "M"` if Codex edits without `agc load --harness codex`, `"E"` when `agc load --state ... --harness codex` succeeds, `"NA"` when `snapshot["harness"] == "agy"` matches `session.harness == "antigravity"` via `normalize_harness`, and aggregates multi-session `agy + codex` reports by Task/WP -> Workflow Stage.
 - [ ] **Step 2: Run tests to verify failure**
   - Run: `python3 -m unittest tests.test_analytics -v` -> Expected: FAIL on new cross-harness/multi-session assertions.
-- [ ] **Step 3: Implement/refine cross-harness `harness`/`saved_harness` correlation, Codex shell `agc load` extraction, and Task/WP multi-session aggregation in `agc_core/analytics.py`.**
+- [ ] **Step 3: Implement/refine normalized cross-harness `harness`/`saved_harness` correlation (`normalize_harness`), Codex shell `agc load` extraction, and Task/WP multi-session aggregation in `agc_core/analytics.py`.**
 - [ ] **Step 4: Run `python3 -m unittest tests.test_analytics -v` -> Expected: PASS; then execute real local Codex `rollout-*.jsonl` smoke test** (`agc analyze --input <user-specified rollout.jsonl> --output-format markdown --redact-paths`) and record redacted verification summary.
 
 #### Task 7: Documentation, Full Verification, Quality Checks & Independent Pre-PR Review (`E2MVP-PREPR`)
