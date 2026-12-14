@@ -8,9 +8,9 @@
 
 ---
 
-## 1. Protected Production Assets (11-Asset Invariance Scope)
+## 1. Protected Production Assets (Pre-Cutover Candidate PR 11-Asset Invariance Scope, `2026-12-13`)
 
-All `11` production assets snapshotted before `WP-D2-G` execution remain **byte-for-byte untouched** (`0` edits to host permissions, `config.toml`, auth DBs, `v1` catalog, live symlinks, or global `AGENTS.md` / `GEMINI.md`), verified `11/11` pre/post SHA-256 match in `.agc/evidence/wp-d2-g/protected_assets_11_verification.json`:
+All `11` production assets snapshotted before `WP-D2-G` execution **remained byte-for-byte untouched prior to cutover** at the candidate PR stage (`2026-12-13`, `0` edits to host permissions, `config.toml`, auth DBs, `v1` catalog, live symlinks, or global `AGENTS.md` / `GEMINI.md`), verified `11/11` pre/post SHA-256 match in `.agc/evidence/wp-d2-g/protected_assets_11_verification.json`. Following user cutover authorization on `2026-12-14`, Sections E–H intentionally migrated items 3–8 below and observed an external pre-resume delta on item 1 (`settings.json`), while items 2 and 9–11 remained unchanged (see Section 4):
 
 1. `$HOME/.gemini/antigravity-cli/settings.json` (`permissions.allow` untouched; 4 optional read-only rules explicitly not added)
 2. `$HOME/.codex/config.toml`
@@ -40,9 +40,9 @@ All `11` production assets snapshotted before `WP-D2-G` execution remain **byte-
 | Isolated `CODEX_HOME` Config Adapter lifecycle (`locate` / `preview` / `deploy --confirm` / `verify` / `restore`) | `static_verified` | **PASS** | `AGENTS.codex.md` (`8,140` B -> `9,507` B deployed with managed block `<= 32,768` B cap); unmanaged `COMMON_RULES` + `codex` overlay preserved verbatim; `restore` matched pre-deploy SHA-256 byte-for-byte. Zero auth copied. |
 | Antigravity `v0.5.1` default-permission lifecycle (`E1`–`E4` fresh `agy --mode auto --sandbox`) | `live_verified` *(Reused `WP-D2-R`)* | **PASS (`4/4`)** | Natural `agc-integration` `0.2.2` trigger, `PERMISSION_DENIED` escalation recovery, canonical reads (`0` symlink retries), `.agc/tasks/` `--save`, fresh-session `agc load`, `CORRUPT_STATE_FILE` stop, Q&A non-trigger (`.agc/evidence/wp-d2-r/v051_post_deploy_verification.json`). |
 | Codex `Minimal Adaptation` Q&A, non-dev `resource-routing`, `agy -> codex -> agy` handoff & P1 `omp_review` | `live_verified` *(Reused `WP-D2-P`)* | **PASS (`T2a`–`T3d`)** | `PILOT-PREPR L1 PASS` (`kimi-code/kimi-for-coding`, P1 one-time approval, `1/3/6` budget continuity; `docs/VERIFICATION_WP_D2P.md`). |
-| Isolated OMP primary-agent live probes (`OMP-1` Q&A, `OMP-2` read-only dev task via `opencode-go/deepseek-v4.1-flash`) | `live_verified` *(Isolated repo `AGENTS.md`)* | **PASS (`2/2`)** | `OMP-1`: `0` tool calls (`38` events). `OMP-2`: read `app.py` and `agc-integration` `0.2.2`, ran `agc resolve --harness omp`, read `workflow-routing/SKILL.md` & `review-routing/SKILL.md`, classified `W1`, and honestly reported `--save` blocked by read-only constraint. *Caveat:* live `$HOME/.omp/agent/AGENTS.md` stayed untouched during probe, so OMP saw both live global and isolated repo `AGENTS.md`. |
+| Isolated OMP primary-agent live probes (`OMP-1` Q&A, `OMP-2` read-only dev task via `opencode-go/deepseek-v4.1-flash`) | `live_verified` *(Isolated repo `AGENTS.md`)* | **PASS (`2/2`)** | `OMP-1`: `0` tool calls (`38` events). `OMP-2`: archived tool calls read `app.py`, `agc-integration` `0.2.2`, ran `agc resolve --harness omp`, read `workflow-routing/SKILL.md` & `review-routing/SKILL.md` (with truncated `response_preview` in JSON; full session output reported `W1` classification and `--save` blocked by read-only constraint). *Caveat:* live `$HOME/.omp/agent/AGENTS.md` stayed untouched during probe, so OMP saw both live global and isolated repo `AGENTS.md`. |
 | Pure global-only `AGENTS.md` swap acceptance (`Codex` `$CODEX_HOME/AGENTS.md` & `OMP` `$HOME/.omp/agent/AGENTS.md` without repo `AGENTS.md`), plus Antigravity post-merge reload of updated `GEMINI.md` | `post_deploy_acceptance_required` | **PENDING POST-DEPLOY -> COMPLETED IN SECTION 4.2** | Pre-cutover candidate PR deferred live writes until explicit user authorization; post-cutover live fresh-session results and harness boundaries are now recorded in Section 4.2. |
-| OMP read-only Reviewer mechanical suppression (`--no-context-files --no-rules --no-skills --no-tools --tools read,grep,glob`) | `live_verified` | **PASS (`3/3`)** | Corroborated across all three `L2` gates (`1/3/6` each, strictly `read`/`grep`/`glob` only, `0` AGC/bash/write calls): `D2G-PLAN` (`d2g_plan_r1_redacted.json`), `D2G-AGC-PREPR` (`d2g_agc_prepr_r1_redacted.json`), and `D2G-GOV-PREPR` (`d2g_gov_prepr_r1_redacted.json`). |
+| OMP read-only Reviewer mechanical suppression (`--no-context-files --no-rules --no-skills --no-tools --tools read,grep,glob`) | `live_verified` | **PASS (`3/3`)** | Corroborated across all three `L2` gates (strictly `read`/`grep`/`glob` only, `0` AGC/bash/write calls): `D2G-PLAN` (`1/3/6`, `d2g_plan_r1_redacted.json`), `D2G-AGC-PREPR` (`1/3/6`, `d2g_agc_prepr_r1_redacted.json`), and `D2G-GOV-PREPR` (`2/3/6`, Round 1 `d2g_gov_prepr_r1_redacted.json` + Round 2 `d2g_gov_prepr_r2_redacted.json`). |
 
 ---
 
@@ -82,7 +82,7 @@ All `11` production assets snapshotted before `WP-D2-G` execution remain **byte-
   1. Replaced prose-order AGC routing in `COMMON_RULES.md` with an explicit **4-Step Mandatory Startup Sequence** (canonical integration skill first -> `--harness` resolve/load **plus** mandatory `--save` completion before coding -> read **all** returned canonical paths before classification/planning/coding/review -> explicit `W`-tier & manifest-backed review).
   2. Added an explicit **`<skills>` Symlink Override** rule in `overlays/antigravity.md` forbidding `read_file` on `$HOME/.gemini/config/skills/*` symlinks and noting that `280K Auto Compact` depends on launcher env inheritance.
   3. Added an explicit **anti-improvisation rule** in `skills/review-routing/SKILL.md` Section 3 prohibiting improvised reviewer commands (such as raw `codex exec` without manifest-verified provider/model/effort, read-only flags, and `Review Budget`) before reading `review-models.yaml`.
-- **Non-Modified Boundaries:** Zero changes made to `agc_core/`, `agc_studio/`, `skills/agc-integration/SKILL.md`, host `settings.json`, or live `<PERSONAL_GOV_REPO>` `main`; no general Hardening work package opened.
+- **Non-Modified Boundaries:** Zero changes made to `agc_core/`, `agc_studio/`, `skills/agc-integration/SKILL.md`, host `settings.json`, or live `<PERSONAL_GOV_REPO>` `main` at the pre-merge candidate-PR stage (subsequently merged via `<PERSONAL_GOV_REPO>` PR #19 @ `d2dc462`); no general Hardening work package opened.
 - **Analytics Negative Benchmark Registration:** `Case E2-NEG-01` is archived in `.agc/evidence/wp-d2-g/analytics_negative_case_e2_neg_01_redacted.json` as an `E2-MVP` Governance Analytics negative regression case (`Declared` != `Resolved` != `Observed`, isolating missed canonical reads, missed `--save`, and unmanifested review).
 
 ---
@@ -93,7 +93,7 @@ Following explicit user authorization to execute the `WP-D2-G` cutover, Sections
 
 ### 4.1 Merged Revisions, Rollback Baseline & Live Global Entries
 
-*(Evidence archives: `.agc/evidence/wp-d2-g/WP_D2G_MIGRATION_CHECKPOINT.json` and `.agc/evidence/wp-d2-g/post_cutover_assets_verification.json`, `PRIVACY_HITS: 0`.)*
+*(Evidence archives: `.agc/evidence/wp-d2-g/WP_D2G_MIGRATION_CHECKPOINT.json` [gitignored local checkpoint] and `.agc/evidence/wp-d2-g/post_cutover_assets_verification.json` [`PRIVACY_HITS: 0`].)*
 
 - **Merged PRs:**
   - `agateuu1234-bit/agent-governance-core` **PR #13:** `MERGED` into `main @ da376b2dd53e7342b92852d9015af00efc5558a8` (reviewed SHA `cbedb27ca33d27b356eb59c277f76b20fd442e4e`, `D2G-AGC-PREPR` `L2 PASS 1/3/6`).
@@ -128,9 +128,9 @@ Following explicit user authorization to execute the `WP-D2-G` cutover, Sections
   - `<AGC_HOME>/library/catalog.json` (`agc-catalog/v1`, `1,974` B, SHA-256 `63b0d1fa17af7575f6ca56d9b714b9901855f885dce624461932c0fef66776ad`, `match: true`).
   - `<AGC_HOME>/library/skills-lock.json` (`2,663` B, SHA-256 `75c3e9f024f4d07a20827132d20818a43119ed693f43cb3ceaf8b9c6c5094228`, `match: true`).
   - `$HOME/.codex/config.toml` (`8,214` B, SHA-256 `d83a6a75c02965cd8a4ff7373885258b55a96e87cd2e2efccdbcd45674423587`, `match: true`).
-  - Host permissions and auth remain unchanged (`$0.00` incremental cash spend).
+  - Host permissions (`settings.json` pre/post cutover SHA-256 unchanged; `0` AGC/gov/superpowers allow rules) and auth scope remain untouched by operator/coordinator policy (`credentials_or_auth_copied: false` in `BACKUP_MANIFEST.json`, `$0.00` incremental cash spend; no auth-DB file hash snapshot stored).
 - **Residual Items Recorded As-Is (Explicitly Not Fixed / Not Expanded):**
   1. **External pre-resume `$HOME/.gemini/antigravity-cli/settings.json` delta:** Changed externally at `2026-12-14 08:59:26` (`+130` B, SHA-256 `90d367a42b8cec08a101d95ccc468f17f9c6cb28c13e1a3216fce15e3bf1771f` -> `bb50acaf50bab5929afe8685c311697323212eec6e2d777b4b3e71d30117805c`, `22,198` B) prior to resuming `WP-D2-G`; verified `0` AGC/governance/superpowers allow rules present and `0` edits across Sections E–H (byte-identical pre/post cutover).
   2. **Historical paused `.agc/tasks/*.json` drift:** After PR #19 cutover, all `7` historical task snapshots in `.agc/tasks/` deterministically returned `exit 3 (DRIFTED: development-workflow, review-routing)` and were left untouched (`0` mutated or deleted); only `.agc/tasks/wp-d2-g.json` was refreshed to `LOADED` (`exit 0`, `integrity_ok: true`, `governance_current: true`) without resetting any Review Budgets.
   3. **Codex native permission & Seatbelt boundaries:** `.git` read-only enforcement under `-s workspace-write` and interactive P1 `on-request` human approval for `omp` review remain native host boundaries, left untouched.
-  4. **Reviewer quota pool status (`2026-12-14` snapshot):** `opencode-go` monthly `98%` used (`2%` remaining, warning), `openai-codex` 7d `85%` used (`15%` remaining), `kimi-code` 7d `0%` used (`100%` remaining); recorded for operational awareness only.
+  4. **Reviewer quota pool status (session-observed `2026-12-14 ~15:25 CST` via `omp usage --no-extensions --json`; not separately archived in `.agc/evidence/`):** `opencode-go` monthly `98%` used (`2%` remaining, warning), `openai-codex` 7d `85%` used (`15%` remaining), `kimi-code` 7d `0%` used (`100%` remaining); recorded for operational awareness only.
