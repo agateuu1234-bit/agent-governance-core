@@ -1,6 +1,6 @@
 # AGC Governance Execution Observability & Analytics (E2-MVP — `WP-E2-1` + `WP-E2-2`)
 
-**Status:** E2-MVP Complete (`WP-E2-1` Merged PR `#15` @ `e6fa2600`; `WP-E2-2` Codex CLI Adapter & Cross-Harness Verification)
+**Status:** E2-MVP Complete & Deployed (`v0.6-d4a8d47`; `WP-E2-1` Merged PR `#15` @ `e6fa2600`; `WP-E2-2` Merged PR `#16` @ `d4a8d47`)
 **Accepted Plan Baseline:** [docs/E2_MVP_IMPLEMENTATION_PLAN.md](E2_MVP_IMPLEMENTATION_PLAN.md) (`E2MVP-PLAN L2 PASS 3/3/6`)  
 **Runtime Dependencies Added:** `0` (Python `>= 3.11` stdlib only)
 
