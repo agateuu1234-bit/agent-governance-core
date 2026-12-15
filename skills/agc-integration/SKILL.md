@@ -1,11 +1,11 @@
 ---
 name: agc-integration
-version: 0.2.2
+version: 0.2.3
 kind: integration-skill
 description: Shared AGC integration skill for governance-neutral resolution, open-ended skill discovery, proportionate persistence, and safe recovery.
 ---
 
-# AGC Integration Skill (v0.2.2)
+# AGC Integration Skill (v0.2.3)
 
 Use this skill when your workspace governance entry directs you to resolve, discover, persist, or recover task governance via the local AGC CLI (`agc` wrapper, or `python3 -m agc_core` with explicit `--library` and optional `--profile <PATH>`).
 
@@ -15,9 +15,9 @@ Call `resolve` when:
 - Starting a new substantive task whose governance configuration has not yet been resolved.
 - Task domain, task classification (for example `work_class` or another profile-defined field), risk, role, or scope changes materially.
 
-You may skip calling AGC for:
+You may skip calling AGC (and avoid repeating identical `resolve`, `load`, or `discover` calls or mechanically re-reading valid, undrifted `policy_docs`, workflows, and skills already in context) for:
 - Casual conversation, simple Q&A, or tiny self-contained micro-tasks that do not require specialized skills or workflow governance.
-- Genuinely continuous, unchanged steps within the same already-resolved task.
+- Genuinely continuous, unchanged steps within the same already-resolved task, provided those governance documents remain in the active session context (never assume rules from a static cache marker or compressed memory).
 
 **Recovery Precedence:** When session switch, context compaction (e.g., native summary markers such as `CONTEXT_SUMMARY`), context loss, or uncertain continuity occurs, recovery takes precedence—do NOT skip recovery as an unchanged or routine continuation step. Follow Section 4 before continuing affected substantive work (native compaction detection is best-effort and not guaranteed deterministic across harnesses).
 
@@ -39,8 +39,9 @@ When a task may benefit from domain-specific professional skills beyond workflow
 Command templates (standard local installs resolve the central library and trusted source roots automatically via `agc`; pass explicit `--library <CENTRAL_LIB_PATH> [SOURCE_ROOT_FLAGS]` and optional `--profile <PROFILE_JSON>` when targeting a custom/isolated configuration):
 ```bash
 agc [--profile <PROFILE_JSON>] discover [--domain <domain>] [--harness <harness>] [--query <keyword>]
-agc [--profile <PROFILE_JSON>] resolve --task-json '<JSON>' [--save .agc/tasks/<task_id>.json]
+agc [--profile <PROFILE_JSON>] resolve [--compact] --task-json '<JSON>' [--save .agc/tasks/<task_id>.json]
 ```
+Pass `--compact` on `resolve` (or `load`) to emit minified governance-preserving output (`policy_docs`, canonical paths, classification, compact `optional_skills`); default full JSON (when `--compact` is omitted) and full `--save` snapshots remain unchanged.
 If any initial `discover` or `resolve` call encounters `PERMISSION_DENIED` (or legacy wrapper sandbox denials), follow the read-only vs. mutating command permission recovery rules in Section 4 immediately rather than treating AGC as absent or skipping governance.
 
 ## 3. Proportionate Automatic Persistence
@@ -56,15 +57,15 @@ These permission-handling and fail-closed rules apply uniformly across **all** i
 
 When resuming pending work or recovering after session switch, context compaction (e.g., native summary markers such as `CONTEXT_SUMMARY`), context loss, or uncertain continuity (recovery takes precedence over routine continuation; native compaction detection is best-effort and not guaranteed deterministic across harnesses):
 1. Use the known task snapshot path if available; otherwise locate it via project records (e.g., `PROJECT_STATUS.md`) or `.agc/tasks/`. Prefer `load` when a valid snapshot exists rather than needlessly re-running `resolve`; if no valid snapshot exists, re-resolve per applicable governance without expanding authorization or resetting Review Budget.
-2. Run (`--state` and `--task-id` syntax unchanged; omit `--library` on standard wrapper installs or pass explicit flags for custom libraries, and re-supply `--profile <PROFILE_JSON>` if an explicit `--profile` was used during `resolve`, otherwise profile drift causes fail-closed exit `3`):
-   `agc [--profile <PROFILE_JSON>] load --state <state_path> --task-id <task_id>`
+2. Run (`--state` and `--task-id` syntax unchanged; omit `--library` on standard wrapper installs or pass explicit flags for custom libraries, and re-supply `--profile <PROFILE_JSON>` if an explicit `--profile` was used during `resolve`, otherwise profile drift causes fail-closed exit `3`; optional `--compact` flattens `state` to top-level canonical paths while preserving drift details):
+   `agc [--profile <PROFILE_JSON>] load [--compact] --state <state_path> --task-id <task_id>`
 3. Handle the exit status (for `discover`, `resolve`, or `load`):
    - Exit `3` (`DRIFTED`) or exit `1` (`BLOCKED`):
      - **Sandbox permission recovery (`PERMISSION_DENIED`) — read-only vs. mutating boundary:** If `agc` returns `BLOCKED` with `reason: "PERMISSION_DENIED"` (or, on un-updated runtimes such as `v0.5-f66e70d`, `MISSING_INSTALL_MANIFEST`, `MISSING_AGC_CURRENT_RELEASE`, or `UNKNOWN_SOURCE_ROOT` alongside a sandbox access error), do **not** treat AGC as uninstalled or skip governance:
        - *Strictly read-only AGC commands* (`agc discover ...`, `agc resolve ...` **without `--save`**, and `agc load --state ...`): unless read-only sandbox allowlists already grant access, retry that **single read-only** `agc` command **once** using your native single-command escalation (`BypassSandbox: true` / native command approval), without modifying global settings, disabling sandboxing globally, or chaining unrelated commands.
        - *Mutating AGC commands* (`agc resolve ... --save .agc/tasks/<task_id>.json`, `agc skill install|adopt|update|rollback|uninstall`, `agc adapter deploy|verify --record|restore`): **never** treat mutating commands as read-only commands for mechanical out-of-sandbox retry. For required substantive-task `resolve --save .agc/tasks/<task_id>.json`, first verify/resolve governance read-only if needed, then use authorized workspace-write permissions or request explicit native user/command approval identifying the exact single workspace-write snapshot target `.agc/tasks/<task_id>.json` (never chaining unrelated commands or writing outside the workspace); if authorized snapshot persistence cannot complete, report `BLOCKED` and stop affected work.
      - **Fail-closed hard stop:** For any other `BLOCKED` or `DRIFTED` exit—or if permission escalation or required `--save` persistence is denied/fails—**STOP** affected substantive work immediately. Report the exact blocked/drifted reason, missing/drifted items, or unreadable path(s) (`missing_workflows`, `missing_required_skills`, `path_drifted`, `drifted`, `path`) before proceeding, or re-resolve via `resolve` if authorized.
-   - Exit `0` (`LOADED`, `integrity_ok: true`, `governance_current: true`): read every existing canonical `path` in `policy_docs` (all `required: true` entries plus any existing applicable optional entries; never skip missing, drifted, or unreadable required `policy_docs`), along with the canonical `path` of `state.workflows`, `state.required_skills`, and `state.selected_skills` (avoiding needless re-reads while resources remain valid, undrifted, and continuously in context). Always read the canonical `path` returned by AGC—never fall back to or repeatedly retry broken harness skill symlink paths rejected by native protection boundaries. Handle `optional_skills` and durable state recovery according to the active profile and resolved workflows (under `legacy_v1` or personal development profiles that resolve `workflow-routing` / `review-routing`, keep all on-demand optional-skill stage selection, durable Project State recovery per `workflow-routing` Section 6, stage gates, and independent Review records/budgets intact without weakening them).
+   - Exit `0` (`LOADED`, `integrity_ok: true`, `governance_current: true`): read every existing canonical `path` in `policy_docs` (all `required: true` entries plus any existing applicable optional entries; never skip missing, drifted, or unreadable required `policy_docs`), along with the canonical `path` of `workflows`, `required_skills`, and `selected_skills` (under `state.*` in default JSON, or top-level in `load --compact`; avoiding needless re-reads while resources remain valid, undrifted, and continuously in context). Always read the canonical `path` returned by AGC—never fall back to or repeatedly retry broken harness skill symlink paths rejected by native protection boundaries. Handle `optional_skills` and durable state recovery according to the active profile and resolved workflows (under `legacy_v1` or personal development profiles that resolve `workflow-routing` / `review-routing`, keep all on-demand optional-skill stage selection, durable Project State recovery per `workflow-routing` Section 6, stage gates, and independent Review records/budgets intact without weakening them).
 
 ## 5. Execution, Coexistence & Boundaries
 
