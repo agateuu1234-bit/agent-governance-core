@@ -1563,3 +1563,147 @@ def load_state(
         "note": ADVISORY_NOTE,
         "state": clean_state,
     }
+
+
+def _compact_asset_ref(ref: dict[str, Any]) -> dict[str, Any]:
+    return {"name": ref["name"], "path": ref["path"]}
+
+
+def _compact_policy_doc(doc: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "id": doc["id"],
+        "required": doc["required"],
+        "exists": doc["exists"],
+        "path": doc["path"],
+    }
+    if doc.get("label") and doc["label"] != doc["id"]:
+        out["label"] = doc["label"]
+    return out
+
+
+def _compact_optional_skill(item: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {"name": item["name"], "path": item["path"]}
+    for key in ("description", "domains", "tags", "requires"):
+        if item.get(key):
+            out[key] = item[key]
+    compat = item.get("harness_compatibility")
+    if compat and compat != "undeclared":
+        out["harness_compatibility"] = compat
+    if item.get("integrity_ok") is False:
+        out["integrity_ok"] = False
+    return out
+
+
+def _compact_classification_fields(
+    field: Any,
+    value: Any,
+    gov_mode: Any,
+    work_class: Any,
+) -> dict[str, Any]:
+    if gov_mode == "legacy_v1" and field == "work_class" and work_class is not None:
+        return {}
+    out: dict[str, Any] = {}
+    if field is not None:
+        out["classification_field"] = field
+    if value is not None:
+        out["classification_value"] = value
+    return out
+
+
+def compact_resolve_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Return a minimal governance-preserving projection of a RESOLVED payload."""
+    if payload.get("status") != "RESOLVED":
+        return payload
+    gov_mode = payload.get("governance_mode")
+    work_class = payload.get("work_class")
+    out: dict[str, Any] = {
+        "status": "RESOLVED",
+        "compact": True,
+        "task_id": payload["task_id"],
+        **({"work_class": work_class} if work_class is not None else {}),
+        **_compact_classification_fields(
+            payload.get("classification_field"),
+            payload.get("classification_value"),
+            gov_mode,
+            work_class,
+        ),
+        **({"domains": payload["domains"]} if payload.get("domains") else {}),
+        **({"harness": payload["harness"]} if payload.get("harness") else {}),
+        **({"workspace": payload["workspace"]} if payload.get("workspace") else {}),
+        "catalog_schema": payload.get("catalog_schema"),
+        "governance_mode": gov_mode,
+        **({"profile_id": payload["profile_id"]} if payload.get("profile_id") is not None else {}),
+        **({"profile_sha256": payload["profile_sha256"]} if payload.get("profile_sha256") is not None else {}),
+        "fallback_used": payload.get("fallback_used", False),
+        "is_authorization_or_pass": False,
+        "policy_docs": [_compact_policy_doc(d) for d in payload.get("policy_docs", [])],
+        "workflows": [_compact_asset_ref(x) for x in payload.get("workflows", [])],
+        "required_skills": [_compact_asset_ref(x) for x in payload.get("required_skills", [])],
+        "selected_skills": [_compact_asset_ref(x) for x in payload.get("selected_skills", [])],
+        "optional_skills": [_compact_optional_skill(x) for x in payload.get("optional_skills", [])],
+        "available_skills_count": payload.get("available_skills_count", 0),
+    }
+    if payload.get("unresolved_optional_skills"):
+        out["unresolved_optional_skills"] = payload["unresolved_optional_skills"]
+    return out
+
+
+_COMPACT_LOAD_DRIFT_KEYS = (
+    "drifted",
+    "profile_drifted",
+    "policy_docs_drifted",
+    "missing_workflows",
+    "extra_workflows",
+    "missing_required_skills",
+    "extra_required_skills",
+    "missing_selected_skills",
+    "extra_selected_skills",
+    "path_drifted",
+    "version_drifted",
+)
+
+
+def compact_load_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Return a flattened, minimal governance-preserving projection of a LOADED or DRIFTED payload."""
+    if payload.get("status") not in {"LOADED", "DRIFTED"}:
+        return payload
+    state = payload.get("state") if isinstance(payload.get("state"), dict) else {}
+    gov_mode = payload.get("governance_mode")
+    work_class = state.get("work_class")
+    c_field = payload.get("classification_field") or state.get("classification_field")
+    c_val = payload.get("classification_value") or state.get("classification_value")
+    prof_sha = state.get("profile_sha256") if state.get("profile_sha256") is not None else payload.get("profile_sha256")
+    saved_harness = payload.get("saved_harness") or state.get("harness")
+    current_harness = payload.get("current_harness")
+
+    out: dict[str, Any] = {
+        "status": payload["status"],
+        "compact": True,
+        "task_id": state.get("task_id"),
+        **({"work_class": work_class} if work_class is not None else {}),
+        **_compact_classification_fields(c_field, c_val, gov_mode, work_class),
+        **({"domains": state["domains"]} if state.get("domains") else {}),
+        **({"workspace": state["workspace"]} if state.get("workspace") else {}),
+        "catalog_schema": payload.get("catalog_schema"),
+        "governance_mode": gov_mode,
+        **({"profile_id": payload["profile_id"]} if payload.get("profile_id") is not None else {}),
+        **({"profile_sha256": prof_sha} if prof_sha is not None else {}),
+        "integrity_ok": payload["integrity_ok"],
+        "governance_current": payload["governance_current"],
+        "is_authorization_or_pass": False,
+        **({"policy_docs": [_compact_policy_doc(d) for d in payload["policy_docs"]]} if "policy_docs" in payload else {}),
+        "workflows": [_compact_asset_ref(x) for x in state.get("workflows", [])],
+        "required_skills": [_compact_asset_ref(x) for x in state.get("required_skills", [])],
+        "selected_skills": [_compact_asset_ref(x) for x in state.get("selected_skills", [])],
+        **({"saved_harness": saved_harness} if saved_harness is not None else {}),
+        **({"current_harness": current_harness} if current_harness is not None else {}),
+    }
+    if current_harness is not None or payload.get("harness_changed"):
+        out["harness_changed"] = bool(payload.get("harness_changed"))
+        out["harness_compatibility_reverified"] = bool(payload.get("harness_compatibility_reverified"))
+    if payload.get("untrusted_paths_rebound"):
+        out["untrusted_paths_rebound"] = True
+    for key in _COMPACT_LOAD_DRIFT_KEYS:
+        if payload.get(key):
+            out[key] = payload[key]
+    return out
