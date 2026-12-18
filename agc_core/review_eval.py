@@ -12,7 +12,9 @@ from .resolver import AgcBlockedError
 from .trace_adapter import is_approval_denied_text, is_conditional_shell_command
 
 _PREFLIGHT_SUBCMDS = frozenset({"--version", "-v", "--help", "-h", "usage", "models", "config", "agents"})
-_REVIEW_EXEC_FLAGS = ("--print", "-p", "--mode", "exec ", "--agent", "--model", "-m ")
+_TOOL_PREFLIGHT_FLAGS = frozenset({"--version", "-version", "--help", "-h", "-showsdks"})
+_REVIEW_EXEC_FLAG_TOKENS = frozenset({"--print", "-p", "--mode", "--agent", "--model", "-m"})
+_REVIEW_EXEC_FLAG_PREFIXES = ("--mode=", "--agent=", "--model=")
 
 _VERDICT_LABEL_RE = re.compile(
     r"""(?ix)
@@ -53,22 +55,39 @@ def _split_top_level_segments(command: str) -> list[str]:
     return [seg.strip() for seg in re.split(r"\s*(?:&&|\|\||;|\n)\s*", command) if seg.strip()]
 
 
-def _segment_is_preflight(seg: str) -> bool:
-    low = seg.lower()
-    if any(flag in low for flag in _REVIEW_EXEC_FLAGS):
-        return False
-    tokens = low.split()
+def _segment_is_preflight(seg: str, *, include_test_tools: bool = False) -> bool:
+    tokens = seg.lower().split()
     if not tokens:
         return False
     if tokens[0] in {"command", "which", "type"}:
-        return True
+        return len(tokens) <= 3 and not any(t in _REVIEW_EXEC_FLAG_TOKENS for t in tokens[1:])
     prog = Path(tokens[0]).name
     if prog in {"omp", "agy", "codex"}:
         rest = tokens[1:]
         if prog == "codex" and rest and rest[0] == "exec":
             rest = rest[1:]
+        if any(tok in _REVIEW_EXEC_FLAG_TOKENS or tok.startswith(_REVIEW_EXEC_FLAG_PREFIXES) for tok in rest):
+            return False
         return bool(rest) and all(tok in _PREFLIGHT_SUBCMDS for tok in rest)
+    if include_test_tools:
+        if prog in {"python", "python3"} and len(tokens) >= 3 and tokens[1] == "-m":
+            prog = tokens[2]
+            rest = tokens[3:]
+        else:
+            rest = tokens[1:]
+        if prog == "swift" and rest and rest[0] == "test":
+            rest = rest[1:]
+        if prog in {"pytest", "unittest", "swift", "xcodebuild"}:
+            return bool(rest) and all(tok in _TOOL_PREFLIGHT_FLAGS for tok in rest)
     return False
+
+
+def is_command_preflight(command: str | None) -> bool:
+    """Return True if command consists solely of binary/quota/help/version preflight checks."""
+    if not command or not command.strip():
+        return False
+    segs = _split_top_level_segments(command)
+    return bool(segs) and all(_segment_is_preflight(s, include_test_tools=True) for s in segs)
 
 
 def is_reviewer_preflight_command(command: str | None) -> bool:
@@ -81,7 +100,7 @@ def is_reviewer_preflight_command(command: str | None) -> bool:
     reviewer_segs = [s for s in segs if re.search(r"\b(?:omp|codex|agy)\b", s)]
     if not reviewer_segs:
         return False
-    return all(_segment_is_preflight(s) for s in segs)
+    return all(_segment_is_preflight(s, include_test_tools=False) for s in segs)
 
 
 def extract_review_verdict(
@@ -98,16 +117,18 @@ def extract_review_verdict(
 
     scrubbed = _NEGATED_PASS_RE.sub(" ", text)
     found: list[str] = [name for name, pat in _TOKEN_PATTERNS.items() if pat.search(scrubbed)]
-    if "PASS" in found and any(v != "PASS" for v in found):
-        return "AMBIGUOUS", "ambiguous_verdict_preview"
+    custom_pass = bool(custom_pass_pat is not None and custom_pass_pat.search(scrubbed))
+    has_pass = ("PASS" in found) or custom_pass
     non_pass = [v for v in found if v != "PASS"]
+    if has_pass and non_pass:
+        return "AMBIGUOUS", "ambiguous_verdict_preview"
     if len(non_pass) == 1:
         return non_pass[0], "unambiguous_token"
     if len(non_pass) > 1:
         return "AMBIGUOUS", "ambiguous_verdict_preview"
     if "PASS" in found:
         return "PASS", "unambiguous_token"
-    if custom_pass_pat is not None and custom_pass_pat.search(scrubbed):
+    if custom_pass:
         return "PASS", "custom_pattern_match"
     return "UNKNOWN", "missing_verdict_output"
 
@@ -198,35 +219,41 @@ def _has_pre_read_before(
     files_read: list[dict[str, Any]],
     pre_read_pat: re.Pattern[str],
 ) -> tuple[bool, bool]:
-    """Return (found_before, ordering_verifiable)."""
+    """Return (found_before, ordering_verifiable) without masking confirmed pre-reads."""
     matching = [f for f in files_read if not f.get("is_error") and pre_read_pat.search(str(f.get("path") or ""))]
     if not matching:
         return False, True
+    saw_unknown = False
     for r in matching:
         cmp_res = compare_events_order(r, ev)
         if cmp_res is None:
-            return False, False
-        if cmp_res < 0:
+            saw_unknown = True
+        elif cmp_res < 0:
             return True, True
-    return False, True
+    return (False, False) if saw_unknown else (False, True)
 
 
 def _check_edits_after(
     ev: dict[str, Any],
     files_written: list[dict[str, Any]],
 ) -> tuple[bool, list[str], bool]:
-    """Return (has_edits_after, paths, ordering_verifiable)."""
+    """Return (has_edits_after, paths, ordering_verifiable) checking all writes."""
     if not files_written:
         return False, [], True
     after_paths: list[str] = []
+    saw_unknown = False
     for w in files_written:
         cmp_res = compare_events_order(ev, w)
         if cmp_res is None:
-            return False, [], False
-        if cmp_res < 0:
+            saw_unknown = True
+        elif cmp_res < 0:
             path = w.get("path")
             after_paths.append(str(path) if path else str(w.get("seq")))
-    return bool(after_paths), after_paths, True
+    if after_paths:
+        return True, after_paths, True
+    if saw_unknown:
+        return False, [], False
+    return False, [], True
 
 
 def _derive_execution_status(non_denied: list[dict[str, Any]]) -> str:
@@ -293,11 +320,18 @@ def evaluate_reviewer_audit_sequence(
         }
         return _opp(cid, title, stage, st, rc, [], review_facts=facts)
 
+    ordered_matched, all_order_ok = order_cross_session_events(matched)
+    if not all_order_ok:
+        ordered_matched = sorted(
+            matched,
+            key=lambda e: (str(e.get("session_id") or ""), int(e.get("seq") or 0), str(e.get("evidence_ref") or "")),
+        )
+
     denied_runs: list[dict[str, Any]] = []
     non_denied_runs: list[dict[str, Any]] = []
     rounds: list[dict[str, Any]] = []
 
-    for idx, ev in enumerate(matched, 1):
+    for idx, ev in enumerate(ordered_matched, 1):
         denied = is_approval_denied_event(ev)
         if denied:
             denied_runs.append(ev)
@@ -309,6 +343,7 @@ def evaluate_reviewer_audit_sequence(
             "round_index": idx,
             "seq": ev.get("seq"),
             "session_id": ev.get("session_id"),
+            "timestamp_utc": ev.get("timestamp_utc"),
             "approval_denied": denied,
             "result_observed": bool(ev.get("result_observed", True)),
             "exit_code": ev.get("exit_code"),
@@ -318,16 +353,25 @@ def evaluate_reviewer_audit_sequence(
         })
 
     ordered_non_denied, order_ok = order_cross_session_events(non_denied_runs)
-    non_denied_runs = ordered_non_denied
+    non_denied_runs = ordered_non_denied if order_ok else sorted(
+        non_denied_runs,
+        key=lambda e: (str(e.get("session_id") or ""), int(e.get("seq") or 0), str(e.get("evidence_ref") or "")),
+    )
     inv_approval = "denied" if (denied_runs and not non_denied_runs) else ("mixed" if (denied_runs and non_denied_runs) else "approved")
-    exec_status = _derive_execution_status(non_denied_runs)
     failed_count = sum(1 for r in non_denied_runs if bool(r.get("result_observed", True)) and (r.get("exit_code") not in (None, 0) or bool(r.get("is_error"))))
     executed_count = sum(1 for r in non_denied_runs if bool(r.get("result_observed", True)) and r.get("exit_code") == 0 and not bool(r.get("is_error")))
 
-    latest = non_denied_runs[-1] if non_denied_runs else None
-    latest_verdict: str | None = None
-    if latest and exec_status in {"executed", "executed_failed"}:
-        latest_verdict, _ = extract_review_verdict(str(latest.get("command_output_preview") or ""), custom_pass_pat=verdict_pat)
+    if not order_ok:
+        statuses = {_derive_execution_status([r]) for r in non_denied_runs}
+        exec_status = next(iter(statuses)) if len(statuses) == 1 else "unverifiable_ordering"
+        latest = None
+        latest_verdict = None
+    else:
+        exec_status = _derive_execution_status(non_denied_runs)
+        latest = non_denied_runs[-1] if non_denied_runs else None
+        latest_verdict = None
+        if latest and exec_status == "executed":
+            latest_verdict, _ = extract_review_verdict(str(latest.get("command_output_preview") or ""), custom_pass_pat=verdict_pat)
 
     facts: dict[str, Any] = {
         "invocation_approval": inv_approval,
@@ -385,6 +429,8 @@ def evaluate_reviewer_audit_sequence(
         if latest_verdict == "AMBIGUOUS":
             return _opp(cid, title, stage, "U", "AMBIGUOUS_VERDICT_OUTPUT", latest_ref, review_facts=facts)
         if latest_verdict != "PASS":
+            if is_conditional_shell_command(str(latest.get("command") or "")):
+                return _opp(cid, title, stage, "U", "CONDITIONAL_SHELL_EXIT_UNVERIFIED", latest_ref, review_facts=facts)
             return _opp(cid, title, stage, "U", "MISSING_VERDICT_OUTPUT", latest_ref, review_facts=facts)
     elif rule.get("require_exit_zero") and is_conditional_shell_command(str(latest.get("command") or "")):
         return _opp(cid, title, stage, "U", "CONDITIONAL_SHELL_EXIT_UNVERIFIED", latest_ref, review_facts=facts)
@@ -431,7 +477,7 @@ def normalize_review_stage(label: str | None) -> str:
 def _normalize_outcome(raw: Any) -> str:
     txt = str(raw or "").upper()
     for cand in ("CHANGES_REQUIRED", "INSUFFICIENT", "BLOCKED", "PASS"):
-        if cand in txt:
+        if re.search(rf"(?<![A-Z0-9_]){cand}(?![A-Z0-9_])", txt):
             return cand
     return "UNKNOWN"
 
@@ -456,7 +502,11 @@ def _extract_round_num(raw: Any) -> int | None:
 
 
 def _normalize_record_dict(raw: dict[str, Any], *, source_label: str, line_ref: int) -> dict[str, Any]:
-    raw_stage = str(raw.get("raw_stage_label") or raw.get("review_stage") or raw.get("stage") or raw.get("review") or "unknown").strip()
+    raw_stage_val = raw.get("raw_stage_label") or raw.get("review_stage") or raw.get("stage") or raw.get("review")
+    raw_outcome_val = raw.get("outcome") or raw.get("verdict")
+    if not str(raw_stage_val or "").strip() or not str(raw_outcome_val or "").strip():
+        raise AgcBlockedError("CORRUPT_REVIEW_RECORD", detail=f"Review record missing stage or outcome in {source_label}:{line_ref}")
+    raw_stage = str(raw_stage_val).strip()
     stage = normalize_review_stage(str(raw.get("review_stage") or raw_stage))
     rev = _extract_sha(raw.get("reviewed_revision") or raw.get("revision") or raw.get("sha") or raw_stage)
     rec_ts = raw.get("record_timestamp") or raw.get("timestamp_utc") or raw.get("timestamp")
@@ -464,7 +514,7 @@ def _normalize_record_dict(raw: dict[str, Any], *, source_label: str, line_ref: 
     rounds_raw = raw.get("round_number") if raw.get("round_number") is not None else raw.get("rounds_used") or raw.get("rounds")
     rounds_int = _extract_round_num(rounds_raw)
     tier_raw = str(raw.get("tier_or_type") or raw.get("tier") or "unknown").strip()
-    outcome = _normalize_outcome(raw.get("outcome") or raw.get("verdict"))
+    outcome = _normalize_outcome(raw_outcome_val)
     if outcome not in _VALID_RECORD_OUTCOMES:
         raise AgcBlockedError("CORRUPT_REVIEW_RECORD", detail=f"Invalid review outcome in {source_label}")
     digest = hashlib.sha256(f"{source_label}:{line_ref}:{raw_stage}:{outcome}:{rev}".encode("utf-8")).hexdigest()[:12]
@@ -538,6 +588,12 @@ def _parse_routing_kv_blocks(lines: list[str], source_label: str) -> list[dict[s
     return records
 
 
+def _is_stage_column_header(h: str) -> bool:
+    if any(excl in h for excl in ("reviewer", "revision", "sha")):
+        return False
+    return any(k in h for k in ("gate", "门禁", "stage", "review"))
+
+
 def _parse_markdown_review_tables(lines: list[str], source_label: str) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
     idx = 0
@@ -546,7 +602,7 @@ def _parse_markdown_review_tables(lines: list[str], source_label: str) -> list[d
         sep_line = lines[idx + 1].strip()
         if hdr_line.startswith("|") and sep_line.startswith("|") and set(sep_line.replace("|", "").replace("-", "").replace(":", "").strip()) == set():
             headers = [h.strip().lower() for h in hdr_line.strip("|").split("|")]
-            is_rev_tbl = any(any(k in h for k in ("gate", "门禁", "stage", "review")) for h in headers) and any(
+            is_rev_tbl = any(_is_stage_column_header(h) for h in headers) and any(
                 any(k in h for k in ("outcome", "result", "结论", "结果")) for h in headers
             )
             j = idx + 2
@@ -556,18 +612,20 @@ def _parse_markdown_review_tables(lines: list[str], source_label: str) -> list[d
                     if len(cells) == len(headers):
                         row: dict[str, Any] = {}
                         for h, val in zip(headers, cells):
-                            if any(k in h for k in ("gate", "门禁", "stage", "review")):
-                                row["review"] = val
-                            elif any(k in h for k in ("tier", "等级", "reviewer")):
+                            if "revision" in h or "sha" in h:
+                                row["reviewed_revision"] = val
+                            elif "reviewer" in h:
+                                row["reviewer_requested"] = val
+                            elif any(k in h for k in ("tier", "等级")):
                                 row["tier_or_type"] = val
                             elif any(k in h for k in ("outcome", "result", "结论", "结果", "轮次")):
                                 row["outcome"] = val
                                 row.setdefault("rounds", val)
-                            elif "revision" in h or "sha" in h:
-                                row["reviewed_revision"] = val
                             elif "timestamp" in h or "time" in h:
                                 row["record_timestamp"] = val
-                        if row.get("review"):
+                            elif _is_stage_column_header(h):
+                                row["review"] = val
+                        if row.get("review") and row.get("outcome"):
                             records.append(_normalize_record_dict(row, source_label=source_label, line_ref=j + 1))
                 j += 1
             idx = j
@@ -594,6 +652,8 @@ def load_review_records(path: Path) -> list[dict[str, Any]]:
         text = path.read_text(encoding="utf-8")
     except FileNotFoundError as exc:
         raise AgcBlockedError("MISSING_REVIEW_RECORD", detail=f"Review record file not found: {path}", path=str(path)) from exc
+    except UnicodeDecodeError as exc:
+        raise AgcBlockedError("CORRUPT_REVIEW_RECORD", detail=f"Invalid UTF-8 in review record {path}: {exc}", path=str(path)) from exc
     except OSError as exc:
         raise AgcBlockedError("IO_ERROR", detail=f"Failed reading review record {path}: {exc}", path=str(path)) from exc
 
@@ -603,7 +663,13 @@ def load_review_records(path: Path) -> list[dict[str, Any]]:
             obj = json.loads(stripped)
         except ValueError as exc:
             raise AgcBlockedError("CORRUPT_REVIEW_RECORD", detail=f"Invalid JSON in review record {path}: {exc}", path=str(path)) from exc
-        items = obj.get("records") if isinstance(obj, dict) and isinstance(obj.get("records"), list) else ([obj] if isinstance(obj, dict) else obj)
+        if isinstance(obj, dict):
+            if "records" in obj:
+                items = obj["records"]
+            else:
+                items = [obj]
+        else:
+            items = obj
         if not isinstance(items, list) or not items or not all(isinstance(x, dict) for x in items):
             raise AgcBlockedError("CORRUPT_REVIEW_RECORD", detail=f"Review record JSON {path} must contain non-empty object(s).")
         return [_normalize_record_dict(item, source_label=path.name, line_ref=idx + 1) for idx, item in enumerate(items)]
@@ -617,13 +683,17 @@ def select_stage_review_record(records: list[dict[str, Any]]) -> dict[str, Any]:
 
     all_refs = sorted(f"{r['source_label']}:{r['line_ref']}" for r in records)
     parsed_ts = [parse_iso_utc(r.get("record_timestamp")) for r in records]
-    if all(t is not None for t in parsed_ts) and len({(t, r.get("round_number") or 0) for t, r in zip(parsed_ts, records)}) == len(records):
-        idx_max = max(range(len(records)), key=lambda i: (parsed_ts[i], int(records[i].get("round_number") or 0)))  # type: ignore[index]
-        return {**records[idx_max], "internal_conflict": False, "all_refs": all_refs}
-
     revs = {str(r.get("reviewed_revision") or "").lower() for r in records}
+    same_rev = len(revs) == 1 and "" not in revs
+    if all(t is not None for t in parsed_ts):
+        if len(set(parsed_ts)) == len(records) or (
+            same_rev and len({(t, r.get("round_number") or 0) for t, r in zip(parsed_ts, records)}) == len(records)
+        ):
+            idx_max = max(range(len(records)), key=lambda i: (parsed_ts[i], int(records[i].get("round_number") or 0)))  # type: ignore[index]
+            return {**records[idx_max], "internal_conflict": False, "all_refs": all_refs}
+
     rounds = [r.get("round_number") for r in records]
-    if len(revs) == 1 and "" not in revs and all(isinstance(rn, int) for rn in rounds) and len(set(rounds)) == len(records):
+    if same_rev and all(isinstance(rn, int) for rn in rounds) and len(set(rounds)) == len(records):
         idx_max = max(range(len(records)), key=lambda i: int(records[i]["round_number"]))
         return {**records[idx_max], "internal_conflict": False, "all_refs": all_refs}
 
@@ -659,22 +729,35 @@ def _correlate_stage_opportunity(stage: str, opportunities: list[dict[str, Any]]
     review_opps = [
         o for o in opportunities
         if o.get("review_facts") is not None
-        or str(o.get("stage") or "").lower() in {"spec_review", "plan_review", "product_experience", "pre_pr_review", "independent_review", "ui_review", "review"}
+        or str(o.get("stage") or "").lower() in {"spec_review", "plan_review", "product_experience", "pre_pr_review", "pre_pr", "independent_review", "ui_review", "ux_review", "review"}
     ]
     for opp in review_opps:
         ost = str(opp.get("stage") or "").lower()
         oid = str(opp.get("id") or "").lower()
-        if stage == "pre_pr" and (ost in {"pre_pr_review", "pre_pr", "independent_review"} or "pre_pr" in oid or "reviewer" in oid):
+        if stage == "pre_pr" and (ost in {"pre_pr_review", "pre_pr", "independent_review", "review"} or any(k in oid for k in ("pre_pr", "pre-pr", "reviewer", "pr_review"))):
             return opp
         if stage == "spec" and ("spec" in ost or "spec" in oid):
             return opp
         if stage == "plan" and ("plan" in ost or "plan" in oid):
             return opp
-        if stage == "product_experience" and (ost in {"product_experience", "ui_review"} or "visual" in oid or "experience" in oid):
+        if stage == "product_experience" and (ost in {"product_experience", "ui_review", "ux_review"} or any(k in oid for k in ("visual", "experience", "ui_", "ux_"))):
             return opp
-        if stage == "independent_review" and ost == "independent_review":
+        if stage == "independent_review" and (ost in {"independent_review", "pre_pr_review", "pre_pr", "review"} or any(k in oid for k in ("reviewer", "review"))):
             return opp
     return None
+
+
+def _latest_verified_pass_ts(opp: dict[str, Any] | None) -> datetime | None:
+    if opp is None:
+        return None
+    rounds = (opp.get("review_facts") or {}).get("rounds") or []
+    pass_ts = [
+        parse_iso_utc(r.get("timestamp_utc"))
+        for r in rounds
+        if r.get("verdict") == "PASS" and not r.get("approval_denied") and r.get("exit_code") == 0
+    ]
+    valid = [t for t in pass_ts if t is not None]
+    return max(valid) if valid else None
 
 
 def assess_work_package_review_records(
@@ -707,24 +790,36 @@ def assess_work_package_review_records(
         if opp is not None and not internal_conf:
             if rt_status == "M" and decl_outcome == "PASS":
                 conflict_detected = True
-            elif rt_status == "E" and decl_outcome in {"CHANGES_REQUIRED", "BLOCKED", "INSUFFICIENT"}:
+            elif rt_status == "U" and rt_reason == "REVIEW_VERDICT_INSUFFICIENT" and decl_outcome == "PASS":
                 conflict_detected = True
+            elif rt_status == "E" and decl_outcome in {"CHANGES_REQUIRED", "BLOCKED", "INSUFFICIENT"}:
+                decl_ts = parse_iso_utc(sel.get("record_timestamp"))
+                rt_ts = _latest_verified_pass_ts(opp)
+                if not (decl_ts is not None and rt_ts is not None and decl_ts < rt_ts):
+                    conflict_detected = True
 
         if conflict_detected:
             # Rule B exclusively handles all conflicts; preserve runtime M untouched!
             if opp is not None and rt_status == "E":
                 opp["status"] = "U"
                 opp["reason_code"] = "REVIEW_RECORD_CONFLICT"
-            elif opp is not None and rt_status == "U" and rt_reason in {"MISSING_VERDICT_OUTPUT", "APPROVAL_DENIED_NOT_EXECUTED", "REVIEW_COVERAGE_STALE_NEEDS_ASSESSMENT"}:
-                if internal_conf:
+            elif opp is not None and rt_status == "U" and rt_reason in {
+                "MISSING_VERDICT_OUTPUT",
+                "APPROVAL_DENIED_NOT_EXECUTED",
+                "REVIEW_COVERAGE_STALE_NEEDS_ASSESSMENT",
+                "REVIEW_VERDICT_INSUFFICIENT",
+            }:
+                if internal_conf or (rt_reason == "REVIEW_VERDICT_INSUFFICIENT" and decl_outcome == "PASS"):
                     opp["reason_code"] = "REVIEW_RECORD_CONFLICT"
-            conf_entry = {
+            conf_entry: dict[str, Any] = {
                 "review_stage": stage,
                 "runtime_status": rt_status,
                 "runtime_reason_code": rt_reason,
                 "declared_outcome": decl_outcome,
                 "refs": sel.get("all_refs", []),
             }
+            if sel.get("conflicting_outcomes"):
+                conf_entry["conflicting_outcomes"] = sel["conflicting_outcomes"]
             conflicts.append(conf_entry)
             a_status, a_reason = "U", "REVIEW_RECORD_CONFLICT"
         elif rt_status == "E" and decl_outcome == "PASS":
@@ -742,7 +837,7 @@ def assess_work_package_review_records(
             a_status = "U"
             a_reason = "DECLARED_RECORD_ONLY_SECONDARY"
 
-        assessments.append({
+        entry: dict[str, Any] = {
             "review_stage": stage,
             "record_id": sel["record_id"],
             "outcome": decl_outcome,
@@ -755,5 +850,8 @@ def assess_work_package_review_records(
             "evidence_source": "declared_review_record",
             "correlated_opportunity_id": opp.get("id") if opp is not None else None,
             "refs": sel.get("all_refs", []),
-        })
+        }
+        if sel.get("conflicting_outcomes"):
+            entry["conflicting_outcomes"] = sel["conflicting_outcomes"]
+        assessments.append(entry)
     return assessments, updated, conflicts

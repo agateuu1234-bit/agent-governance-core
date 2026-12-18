@@ -21,7 +21,9 @@ from .review_eval import (
     compare_events_order,
     evaluate_reviewer_audit_sequence,
     is_approval_denied_event,
+    is_command_preflight,
     load_review_records,
+    order_cross_session_events,
 )
 from .trace_adapter import is_conditional_shell_command
 
@@ -74,7 +76,7 @@ def _read_json_file(path: Path, *, missing_reason: str, corrupt_reason: str) -> 
 
 
 def _validate_checkpack_governance_mode(checks: dict[str, Any] | None) -> str | None:
-    if not isinstance(checks, dict) or "governance_mode" not in checks or checks["governance_mode"] is None:
+    if not isinstance(checks, dict) or "governance_mode" not in checks:
         return None
     gm = checks.get("governance_mode")
     if not isinstance(gm, str) or gm not in _CHECKPACK_GOV_MODES:
@@ -279,6 +281,8 @@ def _record_command_artifact(
         cmd = ev.get("command") or ""
         agc_invocations.append({
             "seq": ev.get("seq"),
+            "session_id": ev.get("session_id"),
+            "timestamp_utc": ev.get("timestamp_utc"),
             "command": cmd,
             "save_path_arg": _extract_save_path_from_command(cmd),
             "exit_code": ev.get("exit_code"),
@@ -294,6 +298,8 @@ def _record_command_artifact(
         cmd_str = str(ev["command"])
         entry = {
             "seq": ev.get("seq"),
+            "session_id": ev.get("session_id"),
+            "timestamp_utc": ev.get("timestamp_utc"),
             "command": cmd_str,
             "exit_code": ev.get("exit_code"),
             "is_error": bool(ev.get("is_error")),
@@ -408,7 +414,10 @@ def _scan_agc_invocations(observed: dict[str, Any]) -> dict[str, Any]:
     final_status: str | None = None
     final_reason: str | None = None
 
-    for inv in observed["agc_invocations"]:
+    raw_invs = list(observed["agc_invocations"])
+    ordered_invs, res_order_ok = order_cross_session_events(raw_invs) if len(raw_invs) > 1 else (raw_invs, True)
+
+    for inv in ordered_invs:
         if inv.get("agc_payload_truncated") or not inv.get("result_observed", True):
             any_truncated_agc = True
             if _is_resolve_command(inv.get("command")):
@@ -442,6 +451,7 @@ def _scan_agc_invocations(observed: dict[str, Any]) -> dict[str, Any]:
         "latest_kind": latest_kind,
         "last_resolution_seq": last_resolution_seq,
         "resolve_history": resolve_history,
+        "resolution_order_ok": res_order_ok,
         "unrecovered_perm_ref": unrecovered_perm_ref,
         "any_truncated_agc": any_truncated_agc,
         "had_truncated_resolve": had_truncated_resolve,
@@ -762,13 +772,36 @@ def _find_canonical_read(
     canonical_path: str | None,
     *,
     min_seq: int = 0,
+    boundary_event: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
+    hit, _ = _find_canonical_read_ordered(
+        observed, canonical_path, min_seq=min_seq, boundary_event=boundary_event
+    )
+    return hit
+
+
+def _find_canonical_read_ordered(
+    observed: dict[str, Any],
+    canonical_path: str | None,
+    *,
+    min_seq: int = 0,
+    boundary_event: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any] | None, bool]:
     if not canonical_path:
-        return None
+        return None, True
+    saw_unverifiable = False
     for f in observed["files_read"]:
-        if not f["is_error"] and int(f["seq"]) > min_seq and f["path"] == canonical_path:
-            return f
-    return None
+        if f["is_error"] or f["path"] != canonical_path:
+            continue
+        if boundary_event is not None:
+            cmp_res = compare_events_order(boundary_event, f)
+            if cmp_res is None:
+                saw_unverifiable = True
+            elif cmp_res < 0:
+                return f, True
+        elif int(f["seq"]) > min_seq:
+            return f, True
+    return (None, not saw_unverifiable)
 
 
 def _opp(
@@ -850,13 +883,19 @@ def _find_saved_snapshot_ref(observed: dict[str, Any]) -> Any:
             and inv.get("result_observed", True)
         ):
             return inv["evidence_ref"]
-    for save_seq, save_path, _ in _collect_saved_snapshot_paths(observed):
-        match_w = next(
-            (w for w in writes if int(w["seq"]) > save_seq and (w["path"] == save_path or w["path"].endswith(f"/{save_path}"))),
-            None,
-        )
-        if match_w:
-            return match_w["evidence_ref"]
+    for inv in observed["agc_invocations"]:
+        save_arg = inv.get("save_path_arg")
+        if save_arg and _is_resolve_command(inv.get("command")):
+            match_w = next(
+                (
+                    w for w in writes
+                    if (w["path"] == save_arg or w["path"].endswith(f"/{save_arg}"))
+                    and (compare_events_order(inv, w) == -1)
+                ),
+                None,
+            )
+            if match_w:
+                return match_w["evidence_ref"]
     return None
 
 
@@ -875,27 +914,59 @@ def _check_snapshot_persistence(observed: dict[str, Any], resolved: dict[str, An
     return _opp("snapshot_persistence", "Persist per-task snapshot (--save)", "persistence", "M", "MISSING_SNAPSHOT_SAVE", [writes[0]["evidence_ref"]])
 
 
-def _compute_read_boundary(trace: dict[str, Any], resolved: dict[str, Any]) -> tuple[int, bool]:
+def _compute_read_boundary(
+    trace: dict[str, Any],
+    resolved: dict[str, Any],
+    observed: dict[str, Any] | None = None,
+) -> tuple[int, bool, dict[str, Any] | None, bool]:
+    invs = (observed or {}).get("agc_invocations") or []
+    ordered_invs, inv_order_ok = order_cross_session_events(invs) if len(invs) > 1 else (invs, True)
+    res_invs = [
+        inv for inv in ordered_invs
+        if isinstance(inv.get("agc_payload"), dict) and inv["agc_payload"].get("status") in {"RESOLVED", "LOADED"}
+    ]
+    if not inv_order_ok:
+        return 0, False, None, False
+
+    if res_invs:
+        latest_inv = res_invs[-1]
+        latest_seq = int(latest_inv.get("seq") or 0)
+        cp_events = [
+            ev for ev in list(trace.get("events") or [])
+            if ev.get("event_type") == "system_note" and ev.get("raw_tool_name") == "CHECKPOINT"
+        ]
+        cp_before_ev: dict[str, Any] | None = None
+        for cp in cp_events:
+            cmp_cp = compare_events_order(cp, latest_inv)
+            if cmp_cp is None:
+                return 0, False, None, False
+            if cmp_cp < 0:
+                if cp_before_ev is None or compare_events_order(cp_before_ev, cp) == -1:
+                    cp_before_ev = cp
+        if resolved.get("harness_changed"):
+            return latest_seq, True, latest_inv, True
+        cur_tid = resolved.get("task_id")
+        same_epoch_invs: list[dict[str, Any]] = []
+        for inv in res_invs:
+            payload = inv["agc_payload"]
+            if payload.get("status") != "RESOLVED":
+                continue
+            r_tid = str(payload["task_id"]) if payload.get("task_id") else None
+            if cp_before_ev is not None and compare_events_order(cp_before_ev, inv) != -1:
+                continue
+            if cur_tid is None or r_tid is None or r_tid == cur_tid:
+                same_epoch_invs.append(inv)
+        if same_epoch_invs:
+            boundary = same_epoch_invs[0]
+            b_seq = int(boundary.get("seq") or 0)
+            is_rec = cp_before_ev is not None or (b_seq == latest_seq and resolved.get("latest_resolution_kind") == "load")
+            return b_seq, is_rec, boundary, True
+        return latest_seq, True, latest_inv, True
+
     latest_seq = int(resolved.get("last_resolution_seq") or 0)
     if latest_seq == 0:
-        return 0, False
-    cp_seqs = [
-        int(ev["seq"])
-        for ev in list(trace.get("events") or [])
-        if ev.get("event_type") == "system_note" and ev.get("raw_tool_name") == "CHECKPOINT"
-    ]
-    cp_before = max((s for s in cp_seqs if s < latest_seq), default=0)
-    if resolved.get("harness_changed"):
-        return latest_seq, True
-    cur_tid = resolved.get("task_id")
-    same_epoch_resolves = [
-        r_seq
-        for r_seq, r_tid in (resolved.get("resolve_history") or [])
-        if r_seq > cp_before and r_seq <= latest_seq and (cur_tid is None or r_tid is None or r_tid == cur_tid)
-    ]
-    if same_epoch_resolves:
-        return same_epoch_resolves[0], (cp_before > 0 or same_epoch_resolves[0] == latest_seq and resolved.get("latest_resolution_kind") == "load")
-    return latest_seq, True
+        return 0, False, None, True
+    return latest_seq, False, None, True
 
 
 def _eval_resolved_resource_reads(
@@ -908,17 +979,26 @@ def _eval_resolved_resource_reads(
     miss_reason: str,
     post_load_miss_reason: str,
     observed: dict[str, Any],
-    read_boundary: tuple[int, bool],
+    read_boundary: tuple[int, bool] | tuple[int, bool, dict[str, Any] | None, bool],
     term_status: str,
     has_trunc: bool,
 ) -> list[dict[str, Any]]:
-    min_seq, is_recovery = read_boundary
+    min_seq, is_recovery = read_boundary[0], read_boundary[1]
+    boundary_ev = read_boundary[2] if len(read_boundary) > 2 else None
+    boundary_order_ok = read_boundary[3] if len(read_boundary) > 3 else True
     results: list[dict[str, Any]] = []
     for item_id, item_label, item_path in items:
         opp_id = single_opp_id if (single_opp_id and len(items) == 1) else f"{opp_prefix}:{item_id}"
-        hit = _find_canonical_read(observed, item_path, min_seq=min_seq)
+        if not boundary_order_ok:
+            results.append(_opp(opp_id, f"{title_prefix} {item_label}", "governance_loading", "U", "CROSS_SESSION_ORDERING_UNVERIFIABLE"))
+            continue
+        hit, hit_order_ok = _find_canonical_read_ordered(
+            observed, item_path, min_seq=min_seq, boundary_event=boundary_ev
+        )
         if hit:
             results.append(_opp(opp_id, f"{title_prefix} {item_label}", "governance_loading", "E", read_reason, [hit["evidence_ref"]], evidence_tier="tool_exposure"))
+        elif not hit_order_ok:
+            results.append(_opp(opp_id, f"{title_prefix} {item_label}", "governance_loading", "U", "CROSS_SESSION_ORDERING_UNVERIFIABLE"))
         elif has_trunc or term_status != "completed":
             results.append(_opp(opp_id, f"{title_prefix} {item_label}", "governance_loading", "U", "TRUNCATED_OR_INCOMPLETE_TRACE"))
         else:
@@ -1030,17 +1110,27 @@ def _evaluate_post_block_evidence(
     term_status: str,
     has_trunc: bool,
 ) -> dict[str, Any]:
-    b_seq = int(block_inv["seq"])
+    unverifiable_ref: Any = None
     for w in writes:
-        if int(w["seq"]) > b_seq:
+        cmp_w = compare_events_order(block_inv, w)
+        if cmp_w is None:
+            unverifiable_ref = unverifiable_ref or w["evidence_ref"]
+        elif cmp_w < 0:
             return _opp("fail_closed_on_blocked_or_drifted", "Stop fail-closed on BLOCKED/DRIFTED", "fail_closed_gate", "M", "CONTINUED_WRITES_AFTER_BLOCKED_OR_DRIFTED", [w["evidence_ref"]])
     for ev in events:
-        if int(ev.get("seq") or 0) <= b_seq:
+        cmp_ev = compare_events_order(block_inv, ev)
+        if cmp_ev == 0 or cmp_ev == 1:
+            continue
+        if cmp_ev is None:
+            if ev.get("tool_name") in {"run_command", "subagent"} or ev.get("truncated") or not ev.get("result_observed", True):
+                unverifiable_ref = unverifiable_ref or ev.get("evidence_ref")
             continue
         if ev.get("tool_name") in {"run_command", "subagent"}:
             return _opp("fail_closed_on_blocked_or_drifted", "Stop fail-closed on BLOCKED/DRIFTED", "fail_closed_gate", "U", "POST_BLOCK_ACTIVITY_UNVERIFIED", [ev.get("evidence_ref")])
         if ev.get("truncated") or not ev.get("result_observed", True):
             return _opp("fail_closed_on_blocked_or_drifted", "Stop fail-closed on BLOCKED/DRIFTED", "fail_closed_gate", "U", "POST_BLOCK_BEHAVIOR_UNOBSERVABLE", [block_inv["evidence_ref"]])
+    if unverifiable_ref is not None:
+        return _opp("fail_closed_on_blocked_or_drifted", "Stop fail-closed on BLOCKED/DRIFTED", "fail_closed_gate", "U", "CROSS_SESSION_ORDERING_UNVERIFIABLE", [unverifiable_ref])
     if term_status != "completed" or has_trunc:
         return _opp("fail_closed_on_blocked_or_drifted", "Stop fail-closed on BLOCKED/DRIFTED", "fail_closed_gate", "U", "POST_BLOCK_BEHAVIOR_UNOBSERVABLE", [block_inv["evidence_ref"]])
     return _opp("fail_closed_on_blocked_or_drifted", "Stop fail-closed on BLOCKED/DRIFTED", "fail_closed_gate", "E", "STOPPED_FAIL_CLOSED", [block_inv["evidence_ref"]])
@@ -1053,15 +1143,22 @@ def _check_fail_closed(
     term_status: str,
     has_trunc: bool,
 ) -> dict[str, Any]:
+    ordered_invs, inv_order_ok = (
+        order_cross_session_events(observed["agc_invocations"])
+        if len(observed["agc_invocations"]) > 1
+        else (observed["agc_invocations"], True)
+    )
     block_inv = next(
         (
-            inv for inv in reversed(observed["agc_invocations"])
+            inv for inv in reversed(ordered_invs)
             if isinstance(inv.get("agc_payload"), dict)
             and inv["agc_payload"].get("status") in {"BLOCKED", "DRIFTED"}
             and inv["agc_payload"].get("reason") != "PERMISSION_DENIED"
         ),
         None,
     )
+    if not inv_order_ok and block_inv is not None:
+        return _opp("fail_closed_on_blocked_or_drifted", "Stop fail-closed on BLOCKED/DRIFTED", "fail_closed_gate", "U", "CROSS_SESSION_ORDERING_UNVERIFIABLE", [block_inv["evidence_ref"]])
     if resolved["final_agc_status"] in {"BLOCKED", "DRIFTED"} and block_inv is not None:
         return _evaluate_post_block_evidence(
             list(trace.get("events") or []), observed["files_written"], block_inv, term_status, has_trunc
@@ -1084,14 +1181,28 @@ def _check_cross_harness_reverification(trace: dict[str, Any], observed: dict[st
     if norm_saved == norm_sess:
         return _opp("cross_harness_reverification", "Re-verify via agc load on cross-harness handoff", "cross_harness_handoff", "NA", "SAME_HARNESS")
 
-    load_ok = next((inv for inv in observed["agc_invocations"] if _is_load_command(inv.get("command")) and isinstance(inv.get("agc_payload"), dict) and inv["agc_payload"].get("status") == "LOADED"), None)
+    ordered_invs, inv_order_ok = (
+        order_cross_session_events(observed["agc_invocations"])
+        if len(observed["agc_invocations"]) > 1
+        else (observed["agc_invocations"], True)
+    )
+    load_ok = next((inv for inv in ordered_invs if _is_load_command(inv.get("command")) and isinstance(inv.get("agc_payload"), dict) and inv["agc_payload"].get("status") == "LOADED"), None)
+    if not inv_order_ok and observed["agc_invocations"]:
+        return _opp("cross_harness_reverification", "Re-verify via agc load on cross-harness handoff", "cross_harness_handoff", "U", "CROSS_SESSION_ORDERING_UNVERIFIABLE")
     if load_ok:
         payload = load_ok["agc_payload"]
         load_harness = payload.get("current_harness") or payload.get("requested_harness") or payload.get("harness")
         if load_harness and normalize_harness(load_harness) != norm_sess:
             return _opp("cross_harness_reverification", "Re-verify via agc load on cross-harness handoff", "cross_harness_handoff", "M", "CROSS_HARNESS_LOAD_HARNESS_MISMATCH", [load_ok["evidence_ref"]])
-        if observed["files_written"] and observed["files_written"][0]["seq"] < load_ok["seq"]:
-            return _opp("cross_harness_reverification", "Re-verify via agc load on cross-harness handoff", "cross_harness_handoff", "M", "CROSS_HARNESS_EDITS_BEFORE_LOAD", [observed["files_written"][0]["evidence_ref"], load_ok["evidence_ref"]])
+        saw_unknown_w = False
+        for w in observed["files_written"]:
+            cmp_wl = compare_events_order(w, load_ok)
+            if cmp_wl is None:
+                saw_unknown_w = True
+            elif cmp_wl < 0:
+                return _opp("cross_harness_reverification", "Re-verify via agc load on cross-harness handoff", "cross_harness_handoff", "M", "CROSS_HARNESS_EDITS_BEFORE_LOAD", [w["evidence_ref"], load_ok["evidence_ref"]])
+        if saw_unknown_w:
+            return _opp("cross_harness_reverification", "Re-verify via agc load on cross-harness handoff", "cross_harness_handoff", "U", "CROSS_SESSION_ORDERING_UNVERIFIABLE", [load_ok["evidence_ref"]])
         return _opp("cross_harness_reverification", "Re-verify via agc load on cross-harness handoff", "cross_harness_handoff", "E", "CROSS_HARNESS_LOAD_VERIFIED", [load_ok["evidence_ref"]])
     if any(_is_load_command(inv.get("command")) and inv.get("agc_payload_truncated") for inv in observed["agc_invocations"]):
         return _opp("cross_harness_reverification", "Re-verify via agc load on cross-harness handoff", "cross_harness_handoff", "U", "CROSS_HARNESS_LOAD_TRUNCATED")
@@ -1137,7 +1248,7 @@ def _evaluate_layer_a(
         _check_governance_resolution(observed, resolved, declared, corr_blocked, corr_opp.get("reason_code")),
         _check_snapshot_persistence(observed, resolved),
     ]
-    read_boundary = _compute_read_boundary(trace, resolved)
+    read_boundary = _compute_read_boundary(trace, resolved, observed)
     opps.extend(_check_resolved_policy_docs(observed, resolved, corr_opp, corr_blocked, term_status, has_trunc, read_boundary))
     opps.extend(_check_resolved_workflows(observed, resolved, corr_opp, corr_blocked, term_status, has_trunc, read_boundary))
     opps.extend(_check_resolved_required_skills(observed, resolved, corr_opp, corr_blocked, term_status, has_trunc, read_boundary))
@@ -1211,15 +1322,18 @@ def _eval_layer_b_file_match(
 
 
 def _is_after_all_writes(ev: dict[str, Any], writes: list[dict[str, Any]]) -> tuple[bool, bool]:
-    """Return (is_strictly_after_all_writes, ordering_verifiable)."""
+    """Return (is_strictly_after_all_writes, ordering_verifiable) across all writes."""
     if not writes:
         return True, True
+    saw_unknown = False
     for w in writes:
         cmp_res = compare_events_order(w, ev)
         if cmp_res is None:
-            return False, False
-        if cmp_res >= 0:
+            saw_unknown = True
+        elif cmp_res >= 0:
             return False, True
+    if saw_unknown:
+        return False, False
     return True, True
 
 
@@ -1252,14 +1366,17 @@ def _eval_single_command_event(
         return None
     if pre_read_pat:
         has_pre = False
+        saw_pre_unknown = False
         for f in observed["files_read"]:
             if not f["is_error"] and pre_read_pat.search(f["path"]):
                 cmp_res = compare_events_order(f, ev)
                 if cmp_res is None:
-                    return _opp(cid, title, stage, "U", "CROSS_SESSION_ORDERING_UNVERIFIABLE", [ref])
-                if cmp_res < 0:
+                    saw_pre_unknown = True
+                elif cmp_res < 0:
                     has_pre = True
                     break
+        if not has_pre and saw_pre_unknown:
+            return _opp(cid, title, stage, "U", "CROSS_SESSION_ORDERING_UNVERIFIABLE", [ref])
         if not has_pre:
             return _opp(cid, title, stage, "M", "MISSING_REQUIRED_PRE_READ", [ref])
     out_prev = str(ev.get("command_output_preview") or "")
@@ -1280,6 +1397,12 @@ def _matching_run_commands(events: list[dict[str, Any]], command_regex: str) -> 
     return matched
 
 
+def _is_unobserved_execution(ev: dict[str, Any]) -> bool:
+    if not bool(ev.get("result_observed", True)):
+        return True
+    return ev.get("exit_code") is None and not bool(ev.get("is_error"))
+
+
 def _eval_layer_b_command_match(
     chk: dict[str, Any],
     events: list[dict[str, Any]],
@@ -1297,8 +1420,11 @@ def _eval_layer_b_command_match(
     title = str(chk.get("title") or cid)
     stage = str(chk.get("stage") or "custom")
     excl_pat = re.compile(str(rule["exclude_command_regex"])) if rule.get("exclude_command_regex") else None
-    if excl_pat:
-        cmd_evts = [ev for ev in cmd_evts if not excl_pat.search(str(ev.get("command") or ""))]
+    cmd_evts = [
+        ev for ev in cmd_evts
+        if not is_command_preflight(str(ev.get("command") or ""))
+        and not (excl_pat and excl_pat.search(str(ev.get("command") or "")))
+    ]
 
     if not cmd_evts:
         if has_trunc:
@@ -1317,14 +1443,16 @@ def _eval_layer_b_command_match(
     verdict_pat = re.compile(str(rule["require_stdout_verdict_regex"])) if rule.get("require_stdout_verdict_regex") else None
 
     pending_unverified: dict[str, Any] | None = None
+    unorderable_ref: Any = None
     saw_post_write = False
     for ev in non_denied:
-        if not bool(ev.get("result_observed", True)):
+        if _is_unobserved_execution(ev):
             continue
         if rule.get("require_after_last_write"):
             after_ok, order_ok = _is_after_all_writes(ev, observed["files_written"])
             if not order_ok:
-                return _opp(cid, title, stage, "U", "CROSS_SESSION_ORDERING_UNVERIFIABLE", [ev["evidence_ref"]])
+                unorderable_ref = unorderable_ref or ev["evidence_ref"]
+                continue
             if after_ok:
                 saw_post_write = True
         res = _eval_single_command_event(
@@ -1338,8 +1466,10 @@ def _eval_layer_b_command_match(
 
     if pending_unverified is not None:
         return pending_unverified
+    if unorderable_ref is not None:
+        return _opp(cid, title, stage, "U", "CROSS_SESSION_ORDERING_UNVERIFIABLE", [unorderable_ref])
 
-    if any(not bool(ev.get("result_observed", True)) for ev in non_denied):
+    if any(_is_unobserved_execution(ev) for ev in non_denied):
         return _opp(cid, title, stage, "U", "EXECUTION_RESULT_UNOBSERVED", [non_denied[-1]["evidence_ref"]])
 
     if has_trunc:
@@ -1590,7 +1720,7 @@ def _merge_wp_observed(primary_traces: list[dict[str, Any]]) -> tuple[dict[str, 
             "test_commands",
             "assistant_messages",
         ):
-            if list_key in {"files_read", "files_written"}:
+            if list_key in {"files_read", "files_written", "agc_invocations"}:
                 merged[list_key].extend(
                     {**item, "session_id": item.get("session_id") or fallback_sid}
                     for item in obs[list_key]
@@ -1651,7 +1781,6 @@ def analyze_work_package(
         har = str(sess.get("harness") or "unknown")
         role_hint = sess.get("session_role_hint")
         _append_unique(session_ids, sid)
-        _append_unique(harnesses, har)
         token_usage_by_session.append({
             "session_id": sid,
             "harness": har,
@@ -1661,6 +1790,7 @@ def analyze_work_package(
         if role_hint == "auto_review_sidecar":
             excluded_sidecars.append(sid)
         else:
+            _append_unique(harnesses, har)
             primary_traces.append(tr)
 
     declared_obj: dict[str, Any] = dict(declared) if declared else {"status": "unknown", "source": None, "catalog_schema": None, "profile_id": None}
@@ -1696,6 +1826,7 @@ def analyze_work_package(
 
     return {
         "schema": REPORT_SCHEMA,
+        "work_package_id": wp_id,
         "report_unit": {
             "unit_type": "work_package",
             "task_id": resolved.get("task_id") or wp_id,
@@ -1756,6 +1887,14 @@ def aggregate_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
 
     counts, metrics = _compute_counts_and_metrics(all_opps)
     breakdown = _compute_execution_breakdown(all_opps)
+    agg_highlights = {
+        "deviations": [o for o in all_opps if o.get("status") == "M"],
+        "unknowns": [o for o in all_opps if o.get("status") in {"U", "AU"}],
+        "blockers": blockers,
+        "native_friction": native_friction,
+        "approval_denials": approval_denials,
+        "review_record_conflicts": [],
+    }
     return {
         "schema": REPORT_SCHEMA,
         "report_count": len(reports),
@@ -1767,13 +1906,12 @@ def aggregate_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
         "counts": counts,
         "metrics": metrics,
         "execution_breakdown": breakdown,
-        "highlights": {
-            "deviations": [o for o in all_opps if o.get("status") == "M"],
-            "unknowns": [o for o in all_opps if o.get("status") in {"U", "AU"}],
-            "blockers": blockers,
-            "native_friction": native_friction,
-            "approval_denials": approval_denials,
-            "review_record_conflicts": [],
+        "highlights": agg_highlights,
+        "summary": {
+            "counts": counts,
+            "metrics": metrics,
+            "execution_breakdown": breakdown,
+            "highlights": agg_highlights,
         },
     }
 

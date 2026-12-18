@@ -461,7 +461,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "analyze":
             if args.work_package is not None and not args.work_package.strip():
                 parser.error("--work-package must be a non-empty string")
-            if not args.work_package and (args.review_record or args.target_revision):
+            if args.target_revision is not None and not args.target_revision.strip():
+                parser.error("--target-revision must be a non-empty string")
+            if not args.work_package and (args.review_record or args.target_revision is not None):
                 parser.error("--review-record and --target-revision require --work-package")
             return _run_analyze_cmd(args, lib_res, roots, args.profile)
         assert lib_res is not None
