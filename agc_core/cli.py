@@ -9,7 +9,14 @@ from pathlib import Path
 import sys
 from typing import Any
 
-from .analytics import aggregate_reports, analyze_trace, load_checkpack, render_markdown_report
+from .analytics import (
+    aggregate_reports,
+    analyze_trace,
+    analyze_work_package,
+    load_checkpack,
+    load_review_records,
+    render_markdown_report,
+)
 from .config_adapter import (
     default_backup_root,
     deploy_adapter,
@@ -204,6 +211,21 @@ def _build_parser() -> argparse.ArgumentParser:
     p_an.add_argument("--state", type=Path, default=None, help="Optional advisory agc-state/v1 snapshot path.")
     p_an.add_argument("--checks", type=Path, default=None, help="Optional user agc-analytics-checks/v1 JSON path.")
     p_an.add_argument("--output-format", choices=("json", "markdown"), default="json", help="Report output format.")
+    p_an.add_argument(
+        "--governance-mode",
+        choices=("auto", "agc", "native_md"),
+        default="auto",
+        help="Analytics governance mode (auto, agc, or native_md).",
+    )
+    p_an.add_argument("--work-package", default=None, help="Aggregate multiple traces into a work-package report.")
+    p_an.add_argument(
+        "--review-record",
+        action="append",
+        type=Path,
+        default=[],
+        help="Optional normalized review-routing record file (JSON or Markdown, repeatable).",
+    )
+    p_an.add_argument("--target-revision", default=None, help="Expected target revision SHA for work-package review alignment.")
     p_an.add_argument("--redact-paths", action="store_true", help="Replace local home directory prefixes with <HOME>.")
     p_an.add_argument("--output", type=Path, default=None, help="Optional output file path.")
     return p
@@ -377,19 +399,44 @@ def _run_analyze_cmd(
 ) -> int:
     checks = load_checkpack(args.checks) if args.checks is not None else None
     declared = _build_declared_context(lib_res, roots, profile_path)
-    reports = [
-        analyze_trace(
-            load_trace(inp, harness=args.harness, fmt=args.format, redact_paths=bool(args.redact_paths)),
+    traces = [
+        load_trace(inp, harness=args.harness, fmt=args.format, redact_paths=bool(args.redact_paths))
+        for inp in args.input
+    ]
+    if args.work_package:
+        review_records: list[dict[str, Any]] | None = None
+        if args.review_record:
+            review_records = []
+            for rec_path in args.review_record:
+                review_records.extend(load_review_records(rec_path))
+        payload: dict[str, Any] = analyze_work_package(
+            traces,
+            work_package_id=args.work_package.strip(),
             state_path=args.state,
             checks=checks,
             declared=declared,
             lib_dir=lib_res,
             roots=roots or None,
             profile_path=profile_path,
+            governance_mode=args.governance_mode,
+            review_records=review_records,
+            target_revision=args.target_revision,
         )
-        for inp in args.input
-    ]
-    payload: dict[str, Any] = reports[0] if len(reports) == 1 else {**aggregate_reports(reports), "reports": reports}
+    else:
+        reports = [
+            analyze_trace(
+                tr,
+                state_path=args.state,
+                checks=checks,
+                declared=declared,
+                lib_dir=lib_res,
+                roots=roots or None,
+                profile_path=profile_path,
+                governance_mode=args.governance_mode,
+            )
+            for tr in traces
+        ]
+        payload = reports[0] if len(reports) == 1 else {**aggregate_reports(reports), "reports": reports}
     if args.output_format == "markdown":
         _write_text_output(render_markdown_report(payload), args.output)
         return 0
@@ -412,6 +459,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "trace":
             return _run_trace_cmd(args)
         if args.cmd == "analyze":
+            if args.work_package is not None and not args.work_package.strip():
+                parser.error("--work-package must be a non-empty string")
+            if not args.work_package and (args.review_record or args.target_revision):
+                parser.error("--review-record and --target-revision require --work-package")
             return _run_analyze_cmd(args, lib_res, roots, args.profile)
         assert lib_res is not None
         if args.cmd == "resolve":

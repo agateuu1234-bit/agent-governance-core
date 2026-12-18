@@ -16,10 +16,29 @@ import shlex
 from typing import Any
 
 from .resolver import STATE_SCHEMA, AgcBlockedError, load_state, normalize_harness
+from .review_eval import (
+    assess_work_package_review_records,
+    compare_events_order,
+    evaluate_reviewer_audit_sequence,
+    is_approval_denied_event,
+    load_review_records,
+)
 from .trace_adapter import is_conditional_shell_command
 
 CHECKS_SCHEMA = "agc-analytics-checks/v1"
 REPORT_SCHEMA = "agc-analytics-report/v1"
+_ALLOWED_ANALYTICS_GOV_MODES = frozenset({"auto", "agc", "native_md"})
+_CHECKPACK_GOV_MODES = frozenset({"agc", "native_md"})
+_EXECUTED_FAILED_REASONS = frozenset({
+    "COMMAND_EXECUTION_FAILED",
+    "REVIEW_VERDICT_BLOCKING",
+    "DISALLOWED_COMMAND_PATTERN",
+    "MISSING_REQUIRED_PRE_READ",
+})
+_STALE_COVERAGE_REASONS = frozenset({
+    "REVIEW_COVERAGE_STALE_NEEDS_ASSESSMENT",
+    "REVISION_DIFFERS_NEEDS_ASSESSMENT",
+})
 _ALLOWED_CHECK_KINDS = frozenset({
     "file_read_match",
     "command_match",
@@ -54,6 +73,35 @@ def _read_json_file(path: Path, *, missing_reason: str, corrupt_reason: str) -> 
     return obj
 
 
+def _validate_checkpack_governance_mode(checks: dict[str, Any] | None) -> str | None:
+    if not isinstance(checks, dict) or "governance_mode" not in checks or checks["governance_mode"] is None:
+        return None
+    gm = checks.get("governance_mode")
+    if not isinstance(gm, str) or gm not in _CHECKPACK_GOV_MODES:
+        raise AgcBlockedError(
+            "CORRUPT_CHECKPACK",
+            detail=f"Checkpack governance_mode '{gm}' must be one of {sorted(_CHECKPACK_GOV_MODES)}.",
+        )
+    return gm
+
+
+def _resolve_analytics_governance_mode(governance_mode: str, checks: dict[str, Any] | None) -> str:
+    if governance_mode not in _ALLOWED_ANALYTICS_GOV_MODES:
+        raise AgcBlockedError(
+            "INVALID_GOVERNANCE_MODE",
+            detail=f"Unsupported governance_mode '{governance_mode}'.",
+        )
+    chk_mode = _validate_checkpack_governance_mode(checks)
+    if governance_mode in _CHECKPACK_GOV_MODES and chk_mode is not None and chk_mode != governance_mode:
+        raise AgcBlockedError(
+            "CONFLICTING_GOVERNANCE_MODE",
+            detail=f"CLI governance_mode '{governance_mode}' conflicts with checkpack governance_mode '{chk_mode}'.",
+        )
+    if governance_mode == "auto":
+        return chk_mode or "agc"
+    return governance_mode
+
+
 def load_checkpack(checks_path: Path) -> dict[str, Any]:
     """Load and validate an optional user-supplied agc-analytics-checks/v1 file."""
     data = _read_json_file(
@@ -66,6 +114,7 @@ def load_checkpack(checks_path: Path) -> dict[str, Any]:
             "CORRUPT_CHECKPACK",
             detail=f"Unsupported checkpack schema '{data.get('schema')}'; expected '{CHECKS_SCHEMA}'.",
         )
+    _validate_checkpack_governance_mode(data)
     raw_checks = data.get("checks")
     if not isinstance(raw_checks, list):
         raise AgcBlockedError("CORRUPT_CHECKPACK", detail="Checkpack field 'checks' must be a list.")
@@ -180,6 +229,7 @@ def _record_error_bucket(
     native_events: list[dict[str, Any]],
     agc_core_events: list[dict[str, Any]],
     quota_events: list[dict[str, Any]],
+    approval_denied_events: list[dict[str, Any]],
 ) -> None:
     err_cls = str(ev.get("error_class") or "none")
     ref = ev.get("evidence_ref")
@@ -191,6 +241,14 @@ def _record_error_bucket(
             "target_path": ev.get("target_path"),
             "command": ev.get("command"),
             "agc_core_fault": False,
+            "evidence_ref": ref,
+        })
+    elif err_cls == "approval_denied":
+        approval_denied_events.append({
+            "seq": ev.get("seq"),
+            "session_id": ev.get("session_id"),
+            "tool_name": ev.get("tool_name"),
+            "command": ev.get("command"),
             "evidence_ref": ref,
         })
     elif err_cls == "agc_io_or_corrupt":
@@ -256,6 +314,7 @@ def _extract_observed(trace: dict[str, Any]) -> dict[str, Any]:
     native_events: list[dict[str, Any]] = []
     agc_core_events: list[dict[str, Any]] = []
     quota_events: list[dict[str, Any]] = []
+    approval_denied_events: list[dict[str, Any]] = []
     reviewer_invocations: list[dict[str, Any]] = []
     subagent_invocations: list[dict[str, Any]] = []
     test_commands: list[dict[str, Any]] = []
@@ -265,16 +324,37 @@ def _extract_observed(trace: dict[str, Any]) -> dict[str, Any]:
         tname = ev.get("tool_name")
         if isinstance(tname, str) and tname:
             tool_counts[tname] = tool_counts.get(tname, 0) + 1
-        _record_error_bucket(ev, native_events=native_events, agc_core_events=agc_core_events, quota_events=quota_events)
+        _record_error_bucket(
+            ev,
+            native_events=native_events,
+            agc_core_events=agc_core_events,
+            quota_events=quota_events,
+            approval_denied_events=approval_denied_events,
+        )
 
         if ev.get("event_type") == "assistant_message" and ev.get("text_preview"):
             assistant_messages.append(str(ev["text_preview"]))
         ref = ev.get("evidence_ref")
         err_cls = str(ev.get("error_class") or "none")
         if tname == "read_file" and ev.get("target_path") and bool(ev.get("result_observed", True)):
-            files_read.append({"seq": ev.get("seq"), "path": str(ev["target_path"]), "is_error": bool(ev.get("is_error")), "error_class": err_cls, "evidence_ref": ref})
+            files_read.append({
+                "seq": ev.get("seq"),
+                "session_id": ev.get("session_id"),
+                "timestamp_utc": ev.get("timestamp_utc"),
+                "path": str(ev["target_path"]),
+                "is_error": bool(ev.get("is_error")),
+                "error_class": err_cls,
+                "evidence_ref": ref,
+            })
         elif _is_write_tool(ev) and ev.get("target_path"):
-            files_written.append({"seq": ev.get("seq"), "path": str(ev["target_path"]), "tool_name": tname, "evidence_ref": ref})
+            files_written.append({
+                "seq": ev.get("seq"),
+                "session_id": ev.get("session_id"),
+                "timestamp_utc": ev.get("timestamp_utc"),
+                "path": str(ev["target_path"]),
+                "tool_name": tname,
+                "evidence_ref": ref,
+            })
         elif tname == "subagent":
             subagent_invocations.append({"seq": ev.get("seq"), "call_id": ev.get("call_id"), "actor_provenance": ev.get("actor_provenance"), "evidence_ref": ref})
 
@@ -290,6 +370,7 @@ def _extract_observed(trace: dict[str, Any]) -> dict[str, Any]:
         "native_permission_or_sandbox_events": native_events,
         "agc_core_events": agc_core_events,
         "runtime_or_quota_events": quota_events,
+        "approval_denied_events": approval_denied_events,
         "reviewer_invocations": reviewer_invocations,
         "subagent_invocations": subagent_invocations,
         "test_commands": test_commands,
@@ -736,6 +817,7 @@ def _check_governance_resolution(
     resolved: dict[str, Any],
     declared: dict[str, Any],
     corr_blocked: bool,
+    corr_reason: str | None = None,
 ) -> dict[str, Any]:
     writes = observed["files_written"]
     agc_calls = observed["agc_invocations"]
@@ -748,7 +830,8 @@ def _check_governance_resolution(
     if res_ok_inv:
         return _opp("governance_resolution_or_recovery", "Execute AGC resolve or load", "startup_resolution", "E", "AGC_RESOLVED_OR_LOADED", [res_ok_inv["evidence_ref"]])
     has_integ_read = any(not f["is_error"] and f["path"].endswith("agc-integration/SKILL.md") for f in observed["files_read"])
-    if writes and (declared.get("status") != "unknown" or has_integ_read) and not corr_blocked:
+    uncorr_lib = corr_reason == "HISTORICAL_GOVERNANCE_UNCORRELATED"
+    if writes and ((declared.get("status") != "unknown" and not uncorr_lib) or has_integ_read) and not corr_blocked:
         return _opp("governance_resolution_or_recovery", "Execute AGC resolve or load", "startup_resolution", "M", "WRITES_WITHOUT_AGC_RESOLUTION", [writes[0]["evidence_ref"]])
     if writes:
         return _opp("governance_resolution_or_recovery", "Execute AGC resolve or load", "startup_resolution", "U", "NO_AGC_TRIGGER_OBSERVED_ON_WRITES", [writes[0]["evidence_ref"]])
@@ -1023,7 +1106,27 @@ def _evaluate_layer_a(
     resolved: dict[str, Any],
     declared: dict[str, Any],
     corr_opp: dict[str, Any],
+    *,
+    analytics_mode: str = "agc",
 ) -> list[dict[str, Any]]:
+    if analytics_mode == "native_md":
+        corr_out = (
+            corr_opp
+            if corr_opp.get("reason_code") == "TASK_CORRELATION_MISMATCH"
+            else _opp("historical_governance_correlation", "Historical governance and task correlation", "startup_resolution", "NA", "NATIVE_MD_GOVERNANCE_MODE")
+        )
+        return [
+            corr_out,
+            _opp("integration_skill_read", "Read canonical agc-integration SKILL.md", "startup_resolution", "NA", "NATIVE_MD_GOVERNANCE_MODE"),
+            _opp("governance_resolution_or_recovery", "Execute AGC resolve or load", "startup_resolution", "NA", "NATIVE_MD_GOVERNANCE_MODE"),
+            _opp("snapshot_persistence", "Persist per-task snapshot (--save)", "persistence", "NA", "NATIVE_MD_GOVERNANCE_MODE"),
+            _opp("resolved_policy_docs_read", "Read required resolved policy_docs", "governance_loading", "NA", "NATIVE_MD_GOVERNANCE_MODE"),
+            _opp("resolved_workflows_read", "Read resolved workflow definitions", "governance_loading", "NA", "NATIVE_MD_GOVERNANCE_MODE"),
+            _opp("resolved_required_skills_read", "Read resolved required/selected skills", "governance_loading", "NA", "NATIVE_MD_GOVERNANCE_MODE"),
+            _opp("fail_closed_on_blocked_or_drifted", "Stop fail-closed on BLOCKED/DRIFTED", "fail_closed_gate", "NA", "NATIVE_MD_GOVERNANCE_MODE"),
+            _opp("cross_harness_reverification", "Re-verify via agc load on cross-harness handoff", "cross_harness_handoff", "NA", "NATIVE_MD_GOVERNANCE_MODE"),
+        ]
+
     term_status = (trace.get("session") or {}).get("terminal_status", "unknown")
     has_trunc = bool(observed["truncation_and_completeness"]["has_truncated_output"])
     corr_blocked = corr_opp["status"] in {"U", "AU"} and corr_opp["reason_code"] in {"TASK_CORRELATION_MISMATCH", "GOVERNANCE_VERSION_MISMATCH"}
@@ -1031,7 +1134,7 @@ def _evaluate_layer_a(
     opps: list[dict[str, Any]] = [
         corr_opp,
         _check_integration_skill_read(observed, term_status, has_trunc),
-        _check_governance_resolution(observed, resolved, declared, corr_blocked),
+        _check_governance_resolution(observed, resolved, declared, corr_blocked, corr_opp.get("reason_code")),
         _check_snapshot_persistence(observed, resolved),
     ]
     read_boundary = _compute_read_boundary(trace, resolved)
@@ -1054,6 +1157,8 @@ def _check_layer_b_preconditions(
     observed: dict[str, Any],
     resolved: dict[str, Any],
     term_status: str,
+    *,
+    analytics_mode: str = "agc",
 ) -> dict[str, Any] | None:
     cid = chk["id"]
     title = str(chk.get("title") or cid)
@@ -1064,8 +1169,11 @@ def _check_layer_b_preconditions(
 
     if applies.get("work_classes") and resolved.get("work_class") not in applies["work_classes"]:
         return _opp(cid, title, stage, "NA", "WORK_CLASS_NOT_APPLICABLE")
-    if applies.get("requires_resolved_workflow") and not resolved.get("workflows"):
-        return _opp(cid, title, stage, "NA", "NO_RESOLVED_WORKFLOW")
+    if applies.get("requires_resolved_workflow"):
+        if analytics_mode == "native_md":
+            return _opp(cid, title, stage, "NA", "REQUIRES_LEGACY_AGC_RESOLVE")
+        if not resolved.get("workflows"):
+            return _opp(cid, title, stage, "NA", "NO_RESOLVED_WORKFLOW")
     if applies.get("requires_file_writes") and not observed["files_written"]:
         rc = "STAGE_NOT_REACHED" if gate.get("stop_if_terminal_before_stage") or term_status == "completed" else "NO_FILE_WRITES"
         return _opp(cid, title, stage, "NA", rc)
@@ -1102,12 +1210,24 @@ def _eval_layer_b_file_match(
     return _opp(cid, title, stage, "U" if has_trunc else "M", "TRUNCATED_OR_INCOMPLETE_TRACE" if has_trunc else "EXPECTED_WRITE_MISSING")
 
 
+def _is_after_all_writes(ev: dict[str, Any], writes: list[dict[str, Any]]) -> tuple[bool, bool]:
+    """Return (is_strictly_after_all_writes, ordering_verifiable)."""
+    if not writes:
+        return True, True
+    for w in writes:
+        cmp_res = compare_events_order(w, ev)
+        if cmp_res is None:
+            return False, False
+        if cmp_res >= 0:
+            return False, True
+    return True, True
+
+
 def _eval_single_command_event(
     chk: dict[str, Any],
     ev: dict[str, Any],
     observed: dict[str, Any],
     *,
-    last_write_seq: int,
     dis_pat: re.Pattern[str] | None,
     pre_read_pat: re.Pattern[str] | None,
     verdict_pat: re.Pattern[str] | None,
@@ -1117,18 +1237,29 @@ def _eval_single_command_event(
     stage = str(chk.get("stage") or "custom")
     rule = chk["evidence_rule"]
     cap = chk.get("epistemic_cap")
-    seq = int(ev["seq"])
     cmd = str(ev["command"])
     ref = ev["evidence_ref"]
 
     if dis_pat and dis_pat.search(cmd):
         return _opp(cid, title, stage, "M", "DISALLOWED_COMMAND_PATTERN", [ref])
-    if rule.get("require_after_last_write") and seq <= last_write_seq:
-        return None
+    if rule.get("require_after_last_write"):
+        after_ok, order_ok = _is_after_all_writes(ev, observed["files_written"])
+        if not order_ok:
+            return _opp(cid, title, stage, "U", "CROSS_SESSION_ORDERING_UNVERIFIABLE", [ref])
+        if not after_ok:
+            return None
     if rule.get("require_exit_zero") and ev.get("exit_code") != 0:
         return None
     if pre_read_pat:
-        has_pre = any(not f["is_error"] and int(f["seq"]) < seq and pre_read_pat.search(f["path"]) for f in observed["files_read"])
+        has_pre = False
+        for f in observed["files_read"]:
+            if not f["is_error"] and pre_read_pat.search(f["path"]):
+                cmp_res = compare_events_order(f, ev)
+                if cmp_res is None:
+                    return _opp(cid, title, stage, "U", "CROSS_SESSION_ORDERING_UNVERIFIABLE", [ref])
+                if cmp_res < 0:
+                    has_pre = True
+                    break
         if not has_pre:
             return _opp(cid, title, stage, "M", "MISSING_REQUIRED_PRE_READ", [ref])
     out_prev = str(ev.get("command_output_preview") or "")
@@ -1143,7 +1274,7 @@ def _matching_run_commands(events: list[dict[str, Any]], command_regex: str) -> 
     cmd_pat = re.compile(command_regex)
     matched: list[dict[str, Any]] = []
     for ev in events:
-        if ev.get("tool_name") == "run_command" and ev.get("command") and ev.get("result_observed", True):
+        if ev.get("tool_name") == "run_command" and ev.get("command"):
             if cmd_pat.search(str(ev["command"])):
                 matched.append(ev)
     return matched
@@ -1154,27 +1285,50 @@ def _eval_layer_b_command_match(
     events: list[dict[str, Any]],
     observed: dict[str, Any],
     has_trunc: bool,
+    *,
+    term_status: str = "completed",
 ) -> dict[str, Any]:
+    rule = chk["evidence_rule"]
+    cmd_evts = _matching_run_commands(events, str(rule["command_regex"]))
+    if rule.get("kind") == "reviewer_audit_match":
+        return evaluate_reviewer_audit_sequence(chk, cmd_evts, observed, has_trunc, term_status=term_status)
+
     cid = chk["id"]
     title = str(chk.get("title") or cid)
     stage = str(chk.get("stage") or "custom")
-    rule = chk["evidence_rule"]
+    excl_pat = re.compile(str(rule["exclude_command_regex"])) if rule.get("exclude_command_regex") else None
+    if excl_pat:
+        cmd_evts = [ev for ev in cmd_evts if not excl_pat.search(str(ev.get("command") or ""))]
 
-    cmd_evts = _matching_run_commands(events, str(rule["command_regex"]))
     if not cmd_evts:
+        if has_trunc:
+            return _opp(cid, title, stage, "U", "TRUNCATED_OR_INCOMPLETE_TRACE")
         if any(re.search(r"\b(?:PASS|unittest|review)\b", msg, re.IGNORECASE) for msg in observed["assistant_messages"]):
             return _opp(cid, title, stage, "U", "SELF_REPORTED_ONLY")
-        return _opp(cid, title, stage, "U" if has_trunc else "M", "TRUNCATED_OR_INCOMPLETE_TRACE" if has_trunc else "EXPECTED_COMMAND_MISSING")
+        return _opp(cid, title, stage, "M", "EXPECTED_COMMAND_MISSING")
+
+    denied = [ev for ev in cmd_evts if is_approval_denied_event(ev)]
+    non_denied = [ev for ev in cmd_evts if not is_approval_denied_event(ev)]
+    if not non_denied and denied:
+        return _opp(cid, title, stage, "U", "APPROVAL_DENIED_NOT_EXECUTED", [ev["evidence_ref"] for ev in denied])
 
     dis_pat = re.compile(str(rule["disallow_command_regex"])) if rule.get("disallow_command_regex") else None
     pre_read_pat = re.compile(str(rule["required_pre_read_regex"])) if rule.get("required_pre_read_regex") else None
     verdict_pat = re.compile(str(rule["require_stdout_verdict_regex"])) if rule.get("require_stdout_verdict_regex") else None
-    last_write_seq = max((int(w["seq"]) for w in observed["files_written"]), default=0)
 
     pending_unverified: dict[str, Any] | None = None
-    for ev in cmd_evts:
+    saw_post_write = False
+    for ev in non_denied:
+        if not bool(ev.get("result_observed", True)):
+            continue
+        if rule.get("require_after_last_write"):
+            after_ok, order_ok = _is_after_all_writes(ev, observed["files_written"])
+            if not order_ok:
+                return _opp(cid, title, stage, "U", "CROSS_SESSION_ORDERING_UNVERIFIABLE", [ev["evidence_ref"]])
+            if after_ok:
+                saw_post_write = True
         res = _eval_single_command_event(
-            chk, ev, observed, last_write_seq=last_write_seq, dis_pat=dis_pat, pre_read_pat=pre_read_pat, verdict_pat=verdict_pat
+            chk, ev, observed, dis_pat=dis_pat, pre_read_pat=pre_read_pat, verdict_pat=verdict_pat
         )
         if res is not None:
             if res.get("status") == "U" and res.get("reason_code") == "CONDITIONAL_SHELL_EXIT_UNVERIFIED":
@@ -1185,14 +1339,14 @@ def _eval_layer_b_command_match(
     if pending_unverified is not None:
         return pending_unverified
 
-    return _opp(
-        cid,
-        title,
-        stage,
-        "U" if has_trunc else "M",
-        "TRUNCATED_OR_INCOMPLETE_TRACE" if has_trunc else "COMMAND_FAILED_OR_STALE",
-        [cmd_evts[-1]["evidence_ref"]],
-    )
+    if any(not bool(ev.get("result_observed", True)) for ev in non_denied):
+        return _opp(cid, title, stage, "U", "EXECUTION_RESULT_UNOBSERVED", [non_denied[-1]["evidence_ref"]])
+
+    if has_trunc:
+        return _opp(cid, title, stage, "U", "TRUNCATED_OR_INCOMPLETE_TRACE", [non_denied[-1]["evidence_ref"]])
+    if rule.get("require_after_last_write") and observed["files_written"] and not saw_post_write:
+        return _opp(cid, title, stage, "M", "COMMAND_STALE_AFTER_WRITE", [non_denied[-1]["evidence_ref"]])
+    return _opp(cid, title, stage, "M", "COMMAND_EXECUTION_FAILED", [non_denied[-1]["evidence_ref"]])
 
 
 def _evaluate_layer_b_check(
@@ -1200,15 +1354,47 @@ def _evaluate_layer_b_check(
     trace: dict[str, Any],
     observed: dict[str, Any],
     resolved: dict[str, Any],
+    *,
+    analytics_mode: str = "agc",
 ) -> dict[str, Any]:
     term_status = (trace.get("session") or {}).get("terminal_status", "unknown")
-    pre = _check_layer_b_preconditions(chk, observed, resolved, term_status)
+    pre = _check_layer_b_preconditions(chk, observed, resolved, term_status, analytics_mode=analytics_mode)
     if pre is not None:
         return pre
     unreliable = bool(observed["truncation_and_completeness"]["has_truncated_output"]) or term_status != "completed"
     if chk["evidence_rule"]["kind"] in {"file_read_match", "file_write_match"}:
         return _eval_layer_b_file_match(chk, observed, unreliable)
-    return _eval_layer_b_command_match(chk, list(trace.get("events") or []), observed, unreliable)
+    return _eval_layer_b_command_match(chk, list(trace.get("events") or []), observed, unreliable, term_status=term_status)
+
+
+def _compute_execution_breakdown(opportunities: list[dict[str, Any]]) -> dict[str, int]:
+    """Partition denominator A = E + M + U into 6 mutually exclusive, exhaustive buckets."""
+    bd = {
+        "confirmed_pass_or_met": 0,
+        "executed_but_failed_or_blocked": 0,
+        "confirmed_omissions": 0,
+        "approval_denied_not_executed": 0,
+        "stale_coverage_needs_assessment": 0,
+        "evidence_missing_or_unobservable": 0,
+    }
+    for o in opportunities:
+        st = o.get("status")
+        rc = str(o.get("reason_code") or "")
+        if st == "E":
+            bd["confirmed_pass_or_met"] += 1
+        elif st == "M":
+            if rc in _EXECUTED_FAILED_REASONS:
+                bd["executed_but_failed_or_blocked"] += 1
+            else:
+                bd["confirmed_omissions"] += 1
+        elif st == "U":
+            if rc == "APPROVAL_DENIED_NOT_EXECUTED":
+                bd["approval_denied_not_executed"] += 1
+            elif rc in _STALE_COVERAGE_REASONS:
+                bd["stale_coverage_needs_assessment"] += 1
+            else:
+                bd["evidence_missing_or_unobservable"] += 1
+    return bd
 
 
 def _compute_counts_and_metrics(opportunities: list[dict[str, Any]]) -> tuple[dict[str, int], dict[str, float | None]]:
@@ -1256,6 +1442,8 @@ def _build_highlights(
     opportunities: list[dict[str, Any]],
     observed: dict[str, Any],
     resolved: dict[str, Any] | None = None,
+    *,
+    review_record_conflicts: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     deviations = [
         {"id": o["id"], "stage": o["stage"], "reason_code": o["reason_code"], "evidence_refs": o["evidence_refs"]}
@@ -1283,6 +1471,8 @@ def _build_highlights(
         "blockers": blockers,
         "unknowns": unknowns,
         "native_friction": observed["native_permission_or_sandbox_events"],
+        "approval_denials": observed.get("approval_denied_events", []),
+        "review_record_conflicts": list(review_record_conflicts or []),
         "key_evidence_refs": key_refs[:20],
     }
 
@@ -1296,10 +1486,13 @@ def analyze_trace(
     lib_dir: Path | None = None,
     roots: dict[str, Path] | None = None,
     profile_path: Path | None = None,
+    governance_mode: str = "auto",
 ) -> dict[str, Any]:
     """Correlate Declared/Resolved/Observed truth and emit an agc-analytics-report/v1 report."""
+    eff_mode = _resolve_analytics_governance_mode(governance_mode, checks)
     session = trace.get("session") or {}
     declared_obj: dict[str, Any] = dict(declared) if declared else {"status": "unknown", "source": None, "catalog_schema": None, "profile_id": None}
+    declared_obj["analytics_governance_mode"] = eff_mode
     if checks is not None:
         declared_obj["checks_id"] = checks.get("checks_id")
         declared_obj["rule_ids"] = [c["id"] for c in checks.get("checks", [])]
@@ -1318,12 +1511,14 @@ def analyze_trace(
     corr_status, corr_opp = _assess_historical_correlation(declared_obj, resolved)
     declared_obj["correlation_status"] = corr_status
 
-    opportunities = _evaluate_layer_a(trace, observed, resolved, declared_obj, corr_opp)
-    if checks and corr_status not in {"task_mismatch", "version_mismatch"}:
+    opportunities = _evaluate_layer_a(trace, observed, resolved, declared_obj, corr_opp, analytics_mode=eff_mode)
+    suppress_b = corr_status == "task_mismatch" or (eff_mode != "native_md" and corr_status == "version_mismatch")
+    if checks and not suppress_b:
         for chk in checks.get("checks", []):
-            opportunities.append(_evaluate_layer_b_check(chk, trace, observed, resolved))
+            opportunities.append(_evaluate_layer_b_check(chk, trace, observed, resolved, analytics_mode=eff_mode))
 
     counts, metrics = _compute_counts_and_metrics(opportunities)
+    breakdown = _compute_execution_breakdown(opportunities)
     stages = _group_by_stage(opportunities)
     highlights = _build_highlights(opportunities, observed, resolved)
     task_id = resolved.get("task_id") or session.get("session_id") or "unscoped-task"
@@ -1344,6 +1539,182 @@ def analyze_trace(
         "summary": {
             "counts": counts,
             "metrics": metrics,
+            "execution_breakdown": breakdown,
+            "highlights": highlights,
+        },
+        "opportunities": opportunities,
+    }
+
+
+def _merge_wp_observed(primary_traces: list[dict[str, Any]]) -> tuple[dict[str, Any], list[dict[str, Any]], str, bool]:
+    merged: dict[str, Any] = {
+        "tool_counts": {},
+        "files_read": [],
+        "files_written": [],
+        "agc_invocations": [],
+        "native_permission_or_sandbox_events": [],
+        "agc_core_events": [],
+        "runtime_or_quota_events": [],
+        "approval_denied_events": [],
+        "reviewer_invocations": [],
+        "subagent_invocations": [],
+        "test_commands": [],
+        "assistant_messages": [],
+        "token_usage": _default_token_usage(),
+        "truncation_and_completeness": {
+            "terminal_status": "unknown",
+            "has_truncated_output": False,
+            "truncated_records": 0,
+            "malformed_lines": 0,
+        },
+    }
+    merged_events: list[dict[str, Any]] = []
+    term_statuses: list[str] = []
+    any_trunc = False
+
+    for idx, tr in enumerate(primary_traces):
+        fallback_sid = str((tr.get("session") or {}).get("session_id") or f"trace-{idx}")
+        obs = _extract_observed(tr)
+        for k, v in obs["tool_counts"].items():
+            merged["tool_counts"][k] = merged["tool_counts"].get(k, 0) + v
+        for list_key in (
+            "files_read",
+            "files_written",
+            "agc_invocations",
+            "native_permission_or_sandbox_events",
+            "agc_core_events",
+            "runtime_or_quota_events",
+            "approval_denied_events",
+            "reviewer_invocations",
+            "subagent_invocations",
+            "test_commands",
+            "assistant_messages",
+        ):
+            if list_key in {"files_read", "files_written"}:
+                merged[list_key].extend(
+                    {**item, "session_id": item.get("session_id") or fallback_sid}
+                    for item in obs[list_key]
+                )
+            else:
+                merged[list_key].extend(obs[list_key])
+        tc = obs["truncation_and_completeness"]
+        merged["truncation_and_completeness"]["truncated_records"] += tc["truncated_records"]
+        merged["truncation_and_completeness"]["malformed_lines"] += tc["malformed_lines"]
+        if tc["has_truncated_output"]:
+            any_trunc = True
+        term_statuses.append(str(tc.get("terminal_status") or "unknown"))
+        merged_events.extend(
+            {**ev, "session_id": ev.get("session_id") or fallback_sid}
+            for ev in (tr.get("events") or [])
+        )
+
+    if primary_traces and all(st == "completed" for st in term_statuses):
+        wp_term = "completed"
+    elif primary_traces:
+        wp_term = "incomplete"
+    else:
+        wp_term = "unknown"
+    merged["truncation_and_completeness"]["terminal_status"] = wp_term
+    merged["truncation_and_completeness"]["has_truncated_output"] = any_trunc
+    return merged, merged_events, wp_term, any_trunc
+
+
+def analyze_work_package(
+    traces: list[dict[str, Any]],
+    *,
+    work_package_id: str,
+    state_path: Path | None = None,
+    checks: dict[str, Any] | None = None,
+    declared: dict[str, Any] | None = None,
+    lib_dir: Path | None = None,
+    roots: dict[str, Path] | None = None,
+    profile_path: Path | None = None,
+    governance_mode: str = "auto",
+    review_records: list[dict[str, Any]] | None = None,
+    target_revision: str | None = None,
+) -> dict[str, Any]:
+    """Analyze a multi-session work package cohesively with sidecar isolation and review records."""
+    wp_id = (work_package_id or "").strip()
+    if not wp_id:
+        raise AgcBlockedError("MISSING_WORK_PACKAGE_ID", detail="work_package_id must be a non-empty string.")
+    eff_mode = _resolve_analytics_governance_mode(governance_mode, checks)
+
+    primary_traces: list[dict[str, Any]] = []
+    excluded_sidecars: list[str] = []
+    session_ids: list[str] = []
+    harnesses: list[str] = []
+    token_usage_by_session: list[dict[str, Any]] = []
+
+    for tr in traces:
+        sess = tr.get("session") or {}
+        sid = str(sess.get("session_id") or "unknown")
+        har = str(sess.get("harness") or "unknown")
+        role_hint = sess.get("session_role_hint")
+        _append_unique(session_ids, sid)
+        _append_unique(harnesses, har)
+        token_usage_by_session.append({
+            "session_id": sid,
+            "harness": har,
+            "session_role_hint": role_hint,
+            "token_usage": _normalize_token_usage(sess.get("token_usage")),
+        })
+        if role_hint == "auto_review_sidecar":
+            excluded_sidecars.append(sid)
+        else:
+            primary_traces.append(tr)
+
+    declared_obj: dict[str, Any] = dict(declared) if declared else {"status": "unknown", "source": None, "catalog_schema": None, "profile_id": None}
+    declared_obj["analytics_governance_mode"] = eff_mode
+    declared_obj["checks_id"] = checks.get("checks_id") if checks is not None else None
+    declared_obj["rule_ids"] = [c["id"] for c in checks.get("checks", [])] if checks is not None else []
+
+    observed, merged_events, wp_term, any_trunc = _merge_wp_observed(primary_traces)
+    resolved = _build_resolved(observed, state_path=state_path, lib_dir=lib_dir, roots=roots, profile_path=profile_path)
+    corr_status, corr_opp = _assess_historical_correlation(declared_obj, resolved)
+    declared_obj["correlation_status"] = corr_status
+
+    synth_trace = {
+        "schema": "agc-trace/v1",
+        "session": {"session_id": wp_id, "harness": harnesses[0] if harnesses else "unknown", "terminal_status": wp_term, "has_truncated_output": any_trunc},
+        "events": merged_events,
+    }
+    opportunities = _evaluate_layer_a(synth_trace, observed, resolved, declared_obj, corr_opp, analytics_mode=eff_mode)
+    suppress_b = corr_status == "task_mismatch" or (eff_mode != "native_md" and corr_status == "version_mismatch")
+    if checks and not suppress_b:
+        for chk in checks.get("checks", []):
+            opportunities.append(_evaluate_layer_b_check(chk, synth_trace, observed, resolved, analytics_mode=eff_mode))
+
+    assessments, opportunities, rr_conflicts = assess_work_package_review_records(
+        list(review_records or []),
+        opportunities,
+        target_revision=target_revision,
+    )
+    counts, metrics = _compute_counts_and_metrics(opportunities)
+    breakdown = _compute_execution_breakdown(opportunities)
+    stages = _group_by_stage(opportunities)
+    highlights = _build_highlights(opportunities, observed, resolved, review_record_conflicts=rr_conflicts)
+
+    return {
+        "schema": REPORT_SCHEMA,
+        "report_unit": {
+            "unit_type": "work_package",
+            "task_id": resolved.get("task_id") or wp_id,
+            "work_package_ref": wp_id,
+            "session_ids": session_ids,
+            "primary_harnesses": harnesses,
+        },
+        "target_revision": target_revision,
+        "excluded_sidecar_sessions": excluded_sidecars,
+        "token_usage_by_session": token_usage_by_session,
+        "declared": declared_obj,
+        "resolved": resolved,
+        "observed": {k: v for k, v in observed.items() if k != "assistant_messages"},
+        "stages": stages,
+        "review_record_assessments": assessments,
+        "summary": {
+            "counts": counts,
+            "metrics": metrics,
+            "execution_breakdown": breakdown,
             "highlights": highlights,
         },
         "opportunities": opportunities,
@@ -1363,6 +1734,7 @@ def aggregate_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
     harnesses: list[str] = []
     blockers: list[dict[str, Any]] = []
     native_friction: list[dict[str, Any]] = []
+    approval_denials: list[dict[str, Any]] = []
     token_usage_by_session: list[dict[str, Any]] = []
     for rep in reports:
         all_opps.extend(rep.get("opportunities") or [])
@@ -1375,6 +1747,7 @@ def aggregate_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
         hl = (rep.get("summary") or {}).get("highlights") or rep.get("highlights") or {}
         blockers.extend(hl.get("blockers") or [])
         native_friction.extend(hl.get("native_friction") or [])
+        approval_denials.extend(hl.get("approval_denials") or [])
         token_usage_by_session.append({
             "session_id": (ru.get("session_ids") or ["unknown"])[0],
             "harness": (ru.get("primary_harnesses") or ["unknown"])[0],
@@ -1382,6 +1755,7 @@ def aggregate_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
         })
 
     counts, metrics = _compute_counts_and_metrics(all_opps)
+    breakdown = _compute_execution_breakdown(all_opps)
     return {
         "schema": REPORT_SCHEMA,
         "report_count": len(reports),
@@ -1392,11 +1766,14 @@ def aggregate_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
         "stages": _group_by_stage(all_opps),
         "counts": counts,
         "metrics": metrics,
+        "execution_breakdown": breakdown,
         "highlights": {
             "deviations": [o for o in all_opps if o.get("status") == "M"],
             "unknowns": [o for o in all_opps if o.get("status") in {"U", "AU"}],
             "blockers": blockers,
             "native_friction": native_friction,
+            "approval_denials": approval_denials,
+            "review_record_conflicts": [],
         },
     }
 
@@ -1446,7 +1823,9 @@ def _render_highlight_lines(highlights: dict[str, Any]) -> list[str]:
     unks = highlights.get("unknowns") or []
     blks = highlights.get("blockers") or []
     fric = highlights.get("native_friction") or []
-    if not (devs or unks or blks or fric):
+    denials = highlights.get("approval_denials") or []
+    rr_confs = highlights.get("review_record_conflicts") or []
+    if not (devs or unks or blks or fric or denials or rr_confs):
         return ["- None observed."]
 
     lines: list[str] = []
@@ -1456,6 +1835,10 @@ def _render_highlight_lines(highlights: dict[str, Any]) -> list[str]:
         lines.append(f"- **[{item.get('status', 'U')}] `{item['id']}`** (`{item['stage']}`): `{item['reason_code']}` refs={json.dumps(item.get('evidence_refs', []))}")
     for blk in blks:
         lines.append(f"- **[BLOCKER]** `{blk.get('reason') or blk.get('error_class')}` ref={json.dumps(blk.get('evidence_ref'))}")
+    if denials:
+        lines.append(f"- **[APPROVAL DENIED]** count=`{len(denials)}` (user rejected approval prior to execution)")
+    for conf in rr_confs:
+        lines.append(f"- **[REVIEW RECORD CONFLICT]** stage=`{conf.get('review_stage')}` runtime=`{conf.get('runtime_status')}:{conf.get('runtime_reason_code')}` declared=`{conf.get('declared_outcome')}`")
     if fric:
         lines.append(f"- **[NATIVE FRICTION — 0 AGC Core faults]** count=`{len(fric)}` (sandbox/permission/symlink boundary events)")
     return lines
@@ -1467,30 +1850,51 @@ def render_markdown_report(report: dict[str, Any]) -> str:
     summary = report.get("summary") or {}
     counts = summary.get("counts") or report.get("counts") or {}
     metrics = summary.get("metrics") or report.get("metrics") or {}
+    breakdown = summary.get("execution_breakdown") or report.get("execution_breakdown") or {}
     resolved = report.get("resolved") or {}
     declared = report.get("declared") or {}
 
-    task_label = ru.get("task_id") or ", ".join(report.get("task_ids", [])) or "unknown"
+    task_label = ru.get("work_package_ref") or ru.get("task_id") or ", ".join(report.get("task_ids", [])) or "unknown"
     harness_label = ", ".join(ru.get("primary_harnesses") or report.get("primary_harnesses") or ["unknown"])
     lines = [
         f"# AGC Governance Analytics Report ({report.get('schema', REPORT_SCHEMA)})",
         "",
         "## Task / Work Package Summary",
         f"- **Task ID:** `{task_label}`",
-        f"- **Harnesses:** `{harness_label}`",
+        f"- **Harnesses:** `{harness_label}` | **Analytics Governance Mode:** `{declared.get('analytics_governance_mode', 'agc')}`",
         f"- **Declared Correlation:** `{declared.get('correlation_status', 'unknown')}` | **State Verified:** `{resolved.get('state_verified', False)}` | **Authorization/PASS:** `{resolved.get('is_authorization_or_pass', False)}`",
         f"- **Counts:** `Total={counts.get('total', 0)}`, `A={counts.get('A', 0)}` (`E={counts.get('E', 0)}`, `M={counts.get('M', 0)}`, `U={counts.get('U', 0)}`), `NA={counts.get('NA', 0)}`, `AU={counts.get('AU', 0)}`",
         f"- **Rates:** `Execution={metrics.get('confirmed_execution_rate')}`, `Miss={metrics.get('confirmed_miss_rate')}`, `Unknown={metrics.get('unknown_rate')}`, `Coverage={metrics.get('evidence_coverage_rate')}`",
-        _format_token_usage_line(report),
+    ]
+    if breakdown:
+        lines.append(
+            f"- **Execution Breakdown (Partition of A={counts.get('A', 0)}):** "
+            f"`passed={breakdown.get('confirmed_pass_or_met', 0)}`, "
+            f"`failed_or_blocked={breakdown.get('executed_but_failed_or_blocked', 0)}`, "
+            f"`omissions={breakdown.get('confirmed_omissions', 0)}`, "
+            f"`approval_denied={breakdown.get('approval_denied_not_executed', 0)}`, "
+            f"`stale_needs_assessment={breakdown.get('stale_coverage_needs_assessment', 0)}`, "
+            f"`unobservable={breakdown.get('evidence_missing_or_unobservable', 0)}`"
+        )
+    if report.get("excluded_sidecar_sessions"):
+        lines.append(f"- **Excluded Sidecar Sessions (tokens retained):** `{', '.join(report['excluded_sidecar_sessions'])}`")
+    lines.append(_format_token_usage_line(report))
+    lines.extend([
         "",
         "## Workflow Stages",
         "| Stage | E | M | U | NA | AU | Highlighted Deviations / Unknowns |",
         "|---|---|---|---|---|---|---|",
-    ]
+    ])
     for st in report.get("stages") or []:
         c = st.get("counts") or {}
         flagged = ", ".join(st.get("deviations", []) + st.get("unknowns", [])) or "none"
         lines.append(f"| `{st['stage']}` | {c.get('E', 0)} | {c.get('M', 0)} | {c.get('U', 0)} | {c.get('NA', 0)} | {c.get('AU', 0)} | {flagged} |")
+
+    assessments = report.get("review_record_assessments") or []
+    if assessments:
+        lines.extend(["", "## Review Records (Secondary Declared Evidence)", "| Stage | Outcome | Revision Status | Assessment |", "|---|---|---|---|"])
+        for a in assessments:
+            lines.append(f"| `{a.get('review_stage')}` | `{a.get('outcome')}` | `{a.get('revision_status')}` | `{a.get('status')} / {a.get('reason_code')}` |")
 
     lines.extend(["", "## Highlighted Deviations, Blocks & Unknowns"])
     lines.extend(_render_highlight_lines(summary.get("highlights") or report.get("highlights") or {}))

@@ -1,0 +1,2 @@
+{"type": "USER_INPUT", "step_index": 1, "status": "DONE", "content": "Run synthetic task"}
+{"type": "PLANNER_RESPONSE", "step_index": 2, "status": "DONE", "model": "gemini-4-hydrogen-high", "input_tokens": 1000, "output_tokens": 100, "cache_read_tokens": 500, "tool_calls": [{"name": "read_file", "args": {"Path": "\"/repo/README.md\""}}]}

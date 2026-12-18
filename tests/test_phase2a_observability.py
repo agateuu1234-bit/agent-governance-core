@@ -1,0 +1,460 @@
+#!/usr/bin/env python3
+"""TDD tests for Phase 2A Observability Core fixes and work-package analytics."""
+from __future__ import annotations
+
+from contextlib import redirect_stderr, redirect_stdout
+import io
+import json
+from pathlib import Path
+import shutil
+import tempfile
+import unittest
+
+from agc_core.resolver import AgcBlockedError
+
+
+def _write_jsonl(path: Path, records: list[dict[str, object]]) -> None:
+    path.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+
+
+def _ev(
+    seq: int,
+    *,
+    ts: str | None = "2026-12-18T10:00:00Z",
+    session_id: str = "sess-1",
+    event_type: str = "tool_call",
+    tool_name: str | None = None,
+    command: str | None = None,
+    target_path: str | None = None,
+    exit_code: int | None = 0,
+    is_error: bool = False,
+    error_class: str = "none",
+    result_observed: bool = True,
+    truncated: bool = False,
+    command_output_preview: str | None = None,
+    text_preview: str | None = None,
+) -> dict[str, object]:
+    return {
+        "event_id": f"evt-{seq:04d}",
+        "seq": seq,
+        "session_id": session_id,
+        "harness": "antigravity",
+        "timestamp_utc": ts,
+        "event_type": event_type,
+        "evidence_ref": {"source_label": f"{session_id}.jsonl", "line_number": seq, "step_index": seq},
+        "truncated": truncated,
+        "result_observed": result_observed,
+        "tool_name": tool_name,
+        "raw_tool_name": tool_name,
+        "call_id": f"c-{seq}" if tool_name else None,
+        "target_path": target_path,
+        "command": command,
+        "bypass_sandbox": None,
+        "exit_code": exit_code,
+        "is_error": is_error,
+        "error_class": error_class,
+        "agc_payload": None,
+        "agc_payload_truncated": False,
+        "command_output_preview": command_output_preview,
+        "text_preview": text_preview,
+        "actor_provenance": {"actor_kind": "primary", "parent_call_id": None},
+    }
+
+
+def _trace(
+    events: list[dict[str, object]],
+    *,
+    session_id: str = "sess-1",
+    harness: str = "antigravity",
+    terminal_status: str = "completed",
+    has_truncated_output: bool = False,
+    session_role_hint: str | None = None,
+) -> dict[str, object]:
+    sess: dict[str, object] = {
+        "session_id": session_id,
+        "harness": harness,
+        "cwd": "/tmp/ws",
+        "terminal_status": terminal_status,
+        "model": "gemini-test",
+        "governance_version": "unknown",
+        "has_truncated_output": has_truncated_output,
+        "token_usage": {
+            "status": "observed",
+            "source": "native_log_metadata",
+            "accounting": "sum_of_per_turn_usage",
+            "scope": "session_api_total_not_agc_overhead",
+            "input_tokens": 100,
+            "output_tokens": 20,
+            "cache_read_tokens": 50,
+            "turns_with_usage": 1,
+            "turns_total": 1,
+            "coverage_ratio": 1.0,
+            "checkpoint_turns_excluded": 0,
+        },
+    }
+    if session_role_hint is not None:
+        sess["session_role_hint"] = session_role_hint
+    return {
+        "schema": "agc-trace/v1",
+        "source": {
+            "path": f"{session_id}.jsonl",
+            "format": "agy_transcript",
+            "sha256": "0" * 64,
+            "line_count": len(events),
+            "malformed_lines": 0,
+            "truncated_records": 1 if has_truncated_output else 0,
+        },
+        "session": sess,
+        "events": events,
+    }
+
+
+class Phase2AObservabilityTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="agc-phase2a-")).resolve()
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_external_review_five_repro_cases_and_multiround_precedence(self) -> None:
+        from agc_core.analytics import _eval_layer_b_command_match
+
+        checks = json.loads(Path("examples/analytics/example-dev-checks.json").read_text(encoding="utf-8"))["checks"]
+        check = next(x for x in checks if x["id"] == "manifest_read_before_reviewer")
+        obs = {
+            "files_read": [{"seq": 1, "path": "review-models.yaml", "is_error": False, "ts": None}],
+            "files_written": [{"seq": 2, "ts": None}, {"seq": 4, "ts": None}],
+            "assistant_messages": [],
+        }
+
+        def run_case(items: list[tuple[int, str, int | None]], *, result_observed: bool = True, has_trunc: bool = False):
+            events = [
+                {
+                    "seq": i,
+                    "session_id": "s1",
+                    "command": "omp --model demo --print",
+                    "command_output_preview": out,
+                    "exit_code": rc,
+                    "is_error": (rc is not None and rc != 0),
+                    "result_observed": result_observed,
+                    "truncated": has_trunc,
+                    "tool_name": "run_command",
+                    "evidence_ref": str(i),
+                }
+                for i, out, rc in items
+            ]
+            return _eval_layer_b_command_match(check, events, obs, has_trunc)
+
+        # Case 1: R1 CHANGES_REQUIRED -> write@4 -> R2 PASS -> E COMMAND_VERIFIED keeping both refs
+        r1 = run_case([(3, "CHANGES_REQUIRED", 0), (5, "PASS", 0)])
+        self.assertEqual(r1["status"], "E")
+        self.assertEqual(r1["reason_code"], "COMMAND_VERIFIED")
+        self.assertEqual(r1["evidence_refs"], ["3", "5"])
+        self.assertEqual(r1["review_facts"]["executed_rounds"], 2)
+        self.assertEqual(r1["review_facts"]["final_verdict"], "PASS")
+        self.assertEqual(r1["review_facts"]["coverage_scope"], "covers_latest_write")
+
+        # Case 2: R1 PASS -> write@4 -> R2 CHANGES_REQUIRED -> M REVIEW_VERDICT_BLOCKING citing R2
+        r2 = run_case([(3, "PASS", 0), (5, "CHANGES_REQUIRED", 0)])
+        self.assertEqual(r2["status"], "M")
+        self.assertEqual(r2["reason_code"], "REVIEW_VERDICT_BLOCKING")
+        self.assertEqual(r2["evidence_refs"], ["5"])
+        self.assertEqual(r2["review_facts"]["final_verdict"], "CHANGES_REQUIRED")
+        self.assertEqual(r2["review_facts"]["execution_status"], "executed")
+
+        # Case 3: R1 PASS at seq=3, then write at seq=4 without re-review -> U REVIEW_COVERAGE_STALE_NEEDS_ASSESSMENT
+        r3 = run_case([(3, "PASS", 0)])
+        self.assertEqual(r3["status"], "U")
+        self.assertEqual(r3["reason_code"], "REVIEW_COVERAGE_STALE_NEEDS_ASSESSMENT")
+        self.assertEqual(r3["evidence_refs"], ["3"])
+        self.assertEqual(r3["review_facts"]["coverage_scope"], "writes_after_latest_review")
+
+        # Case 4: Negated PASS with explicit Verdict -> M REVIEW_VERDICT_BLOCKING; ambiguous -> U AMBIGUOUS_VERDICT_OUTPUT
+        r4 = run_case([(5, "Not a PASS. Verdict: CHANGES_REQUIRED", 0)])
+        self.assertEqual(r4["status"], "M")
+        self.assertEqual(r4["reason_code"], "REVIEW_VERDICT_BLOCKING")
+        self.assertEqual(r4["review_facts"]["final_verdict"], "CHANGES_REQUIRED")
+
+        r4_ambig = run_case([(5, "Some text PASS and INSUFFICIENT details", 0)])
+        self.assertEqual(r4_ambig["status"], "U")
+        self.assertEqual(r4_ambig["reason_code"], "AMBIGUOUS_VERDICT_OUTPUT")
+
+        r4_insuff = run_case([(5, "Verdict: INSUFFICIENT", 0)])
+        self.assertEqual(r4_insuff["status"], "U")
+        self.assertEqual(r4_insuff["reason_code"], "REVIEW_VERDICT_INSUFFICIENT")
+
+        # Case 5: Approval denied exit 1 -> U APPROVAL_DENIED_NOT_EXECUTED (distinct from execution failure)
+        r5 = run_case([(5, "approval denied", 1)])
+        self.assertEqual(r5["status"], "U")
+        self.assertEqual(r5["reason_code"], "APPROVAL_DENIED_NOT_EXECUTED")
+        self.assertEqual(r5["review_facts"]["invocation_approval"], "denied")
+        self.assertEqual(r5["review_facts"]["execution_status"], "not_executed")
+
+        # Unobserved exit code (Priority 4 before disallowed command check) -> U EXECUTION_RESULT_UNOBSERVED
+        r_unobs = _eval_layer_b_command_match(
+            check,
+            [{"seq": 5, "command": "codex exec -s read-only", "command_output_preview": "", "exit_code": None, "is_error": False, "result_observed": False, "tool_name": "run_command", "evidence_ref": "5"}],
+            obs,
+            False,
+        )
+        self.assertEqual(r_unobs["status"], "U")
+        self.assertEqual(r_unobs["reason_code"], "EXECUTION_RESULT_UNOBSERVED")
+        self.assertEqual(r_unobs["review_facts"]["execution_status"], "execution_unobserved")
+
+        # Earlier PASS followed by execution failure -> M COMMAND_EXECUTION_FAILED (never masked by old PASS!)
+        r_fail = run_case([(3, "PASS", 0), (5, "traceback", 2)])
+        self.assertEqual(r_fail["status"], "M")
+        self.assertEqual(r_fail["reason_code"], "COMMAND_EXECUTION_FAILED")
+        self.assertEqual(r_fail["review_facts"]["execution_status"], "executed_failed")
+
+        # Preflight commands (command -v omp && omp --version) MUST be filtered cleanly
+        r_preflight = _eval_layer_b_command_match(
+            check,
+            [{"seq": 5, "command": "command -v omp && omp --version && omp --help", "command_output_preview": "omp/19.1.1", "exit_code": 0, "is_error": False, "result_observed": True, "tool_name": "run_command", "evidence_ref": "5"}],
+            obs,
+            False,
+        )
+        self.assertEqual(r_preflight["status"], "M")
+        self.assertEqual(r_preflight["reason_code"], "EXPECTED_COMMAND_MISSING")
+        self.assertEqual(r_preflight["review_facts"]["preflight_filtered_count"], 1)
+
+    def test_execution_breakdown_partition_invariant_and_command_match_separation(self) -> None:
+        from agc_core.analytics import aggregate_reports, analyze_trace
+
+        checkpack = {
+            "schema": "agc-analytics-checks/v1",
+            "checks_id": "test-cmd-sep",
+            "governance_mode": "native_md",
+            "checks": [
+                {
+                    "id": "tests_after_edit",
+                    "stage": "verification",
+                    "applies_when": {"requires_file_writes": True, "requires_session_complete": True},
+                    "evidence_rule": {"kind": "command_match", "command_regex": r"\bpytest\b", "require_exit_zero": True, "require_after_last_write": True},
+                },
+                {
+                    "id": "rev_gate",
+                    "stage": "independent_review",
+                    "applies_when": {"requires_file_writes": True},
+                    "evidence_rule": {"kind": "reviewer_audit_match", "command_regex": r"\bomp\b", "require_exit_zero": True, "require_stdout_verdict_regex": r"\bPASS\b"},
+                },
+            ],
+        }
+        trace = _trace([
+            _ev(1, tool_name="write_file", target_path="/repo/a.py"),
+            _ev(2, tool_name="run_command", command="pytest -q", exit_code=1, is_error=True, command_output_preview="1 failed"),
+            _ev(3, tool_name="run_command", command="omp --print", exit_code=1, is_error=True, error_class="approval_denied", command_output_preview="rejected by user"),
+        ])
+        rep = analyze_trace(trace, checks=checkpack)
+        by_id = {o["id"]: o for o in rep["opportunities"]}
+        self.assertEqual(by_id["tests_after_edit"]["status"], "M")
+        self.assertEqual(by_id["tests_after_edit"]["reason_code"], "COMMAND_EXECUTION_FAILED")
+        self.assertEqual(by_id["rev_gate"]["status"], "U")
+        self.assertEqual(by_id["rev_gate"]["reason_code"], "APPROVAL_DENIED_NOT_EXECUTED")
+
+        counts = rep["summary"]["counts"]
+        bd = rep["summary"]["execution_breakdown"]
+        self.assertEqual(sum(bd.values()), counts["A"])
+        self.assertEqual(bd["executed_but_failed_or_blocked"], 1)
+        self.assertEqual(bd["approval_denied_not_executed"], 1)
+
+        agg = aggregate_reports([rep])
+        self.assertEqual(sum(agg["execution_breakdown"].values()), agg["counts"]["A"])
+        self.assertEqual(agg["execution_breakdown"], bd)
+
+    def test_codex_0178_turn_aborted_compaction_approval_and_guardian(self) -> None:
+        from agc_core.trace_adapter import load_trace
+
+        rollout = self.tmp / "rollout_0178.jsonl"
+        _write_jsonl(rollout, [
+            {"timestamp": "2026-12-18T10:00:00Z", "type": "session_meta", "payload": {"id": "codex-g1", "cwd": "/repo", "source": {"subagent": {"other": "guardian"}}}},
+            {"timestamp": "2026-12-18T10:00:01Z", "type": "event_msg", "payload": {"type": "task_started", "turn_id": "t1"}},
+            {"timestamp": "2026-12-18T10:00:02Z", "type": "event_msg", "payload": {"type": "turn_aborted", "turn_id": "t1"}},
+            {"timestamp": "2026-12-18T10:00:03Z", "type": "event_msg", "payload": {"type": "task_started", "turn_id": "t2"}},
+            {"timestamp": "2026-12-18T10:00:04Z", "type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "ContextCompaction", "id": "cc1"}}},
+            {"timestamp": "2026-12-18T10:00:05Z", "type": "compacted", "payload": {"summary_text": "SECRET"}},
+            {"timestamp": "2026-12-18T10:00:06Z", "type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "CommandExecution", "id": "c1", "command": "omp --model x", "exit_code": 1, "status": "failed", "aggregated_output": "Command rejected by user (approval denied)"}}},
+            {"timestamp": "2026-12-18T10:00:07Z", "type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": 500, "cached_input_tokens": 200, "output_tokens": 40}}}},
+            {"timestamp": "2026-12-18T10:00:08Z", "type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t2"}},
+        ])
+        trace = load_trace(rollout)
+        self.assertEqual(trace["session"]["terminal_status"], "completed")
+        self.assertEqual(trace["session"]["aborted_turns_count"], 1)
+        self.assertEqual(trace["session"]["session_role_hint"], "auto_review_sidecar")
+        self.assertEqual(trace["session"]["token_usage"]["input_tokens"], 500)
+        checkpoints = [e for e in trace["events"] if e.get("raw_tool_name") == "CHECKPOINT"]
+        self.assertEqual(len(checkpoints), 2)
+        cmds = [e for e in trace["events"] if e.get("tool_name") == "run_command"]
+        self.assertEqual(cmds[0]["error_class"], "approval_denied")
+
+    def test_native_md_mode_validation_uncorrelated_and_security(self) -> None:
+        from agc_core.analytics import _check_single_asset_ref, analyze_trace, load_checkpack
+
+        # Checkpack validation fails closed on invalid governance_mode even if explicit CLI arg is passed
+        bad_chk_path = self.tmp / "bad-checks.json"
+        bad_chk_path.write_text(json.dumps({"schema": "agc-analytics-checks/v1", "checks_id": "bad", "governance_mode": "bogus", "checks": []}), encoding="utf-8")
+        with self.assertRaises(AgcBlockedError) as ctx_cp:
+            load_checkpack(bad_chk_path)
+        self.assertEqual(ctx_cp.exception.reason, "CORRUPT_CHECKPACK")
+
+        # Conflicting CLI vs checkpack governance_mode raises CONFLICTING_GOVERNANCE_MODE
+        native_checks = json.loads(Path("examples/analytics/example-native-md-checks.json").read_text(encoding="utf-8"))
+        trace = _trace([
+            _ev(1, tool_name="read_file", target_path="/repo/skills/review-routing/review-models.yaml"),
+            _ev(2, tool_name="write_file", target_path="/repo/src/app.swift"),
+            _ev(3, tool_name="run_command", command="swift test", exit_code=0),
+            _ev(4, tool_name="run_command", command="omp --model kimi-code/k3.1-pro --print", exit_code=0, command_output_preview="Outcome: PASS"),
+        ])
+        with self.assertRaises(AgcBlockedError) as ctx_conf:
+            analyze_trace(trace, checks=native_checks, governance_mode="agc")
+        self.assertEqual(ctx_conf.exception.reason, "CONFLICTING_GOVERNANCE_MODE")
+
+        # Under auto mode with native_md checkpack, even with legacy declared mismatch, Layer B runs cleanly & resolved.governance_mode is untouched
+        rep = analyze_trace(
+            trace,
+            checks=native_checks,
+            declared={"status": "provided", "source": "legacy-lib", "catalog_schema": "agc-catalog/v1", "profile_id": "old"},
+        )
+        self.assertEqual(rep["declared"]["analytics_governance_mode"], "native_md")
+        self.assertIsNone(rep["resolved"]["governance_mode"])
+        by_id = {o["id"]: o for o in rep["opportunities"]}
+        self.assertEqual(by_id["integration_skill_read"]["status"], "NA")
+        self.assertEqual(by_id["integration_skill_read"]["reason_code"], "NATIVE_MD_GOVERNANCE_MODE")
+        self.assertEqual(by_id["tests_pass_after_final_edit"]["status"], "E")
+        self.assertEqual(by_id["manifest_read_before_reviewer"]["status"], "E")
+
+        # Uncorrelated --library under legacy mode on pure non-AGC trace yields U (not false M!)
+        rep_uncorr = analyze_trace(trace, declared={"status": "provided", "source": "legacy-lib", "catalog_schema": "agc-catalog/v1", "profile_id": None})
+        self.assertEqual({o["id"]: o for o in rep_uncorr["opportunities"]}["governance_resolution_or_recovery"]["status"], "U")
+
+        # Path-traversal protection MUST remain intact
+        base = (self.tmp / "lib").resolve()
+        outside = (self.tmp / "outside").resolve()
+        base.mkdir()
+        outside.mkdir()
+        secret = outside / "secret.md"
+        secret.write_bytes(b"abc")
+        (base / "link.md").symlink_to(secret)
+        import hashlib
+        sha = hashlib.sha256(b"abc").hexdigest()
+        self.assertEqual(_check_single_asset_ref({"rel_path": "link.md", "sha256": sha, "source_root": "library"}, {"library": base}), "mismatch")
+
+    def test_work_package_cross_session_ordering_guardian_and_review_records(self) -> None:
+        from agc_core.analytics import analyze_work_package, load_review_records
+
+        native_checks = json.loads(Path("examples/analytics/example-native-md-checks.json").read_text(encoding="utf-8"))
+
+        # Split across Worker (writes + tests) + CEO (pre-read + reviewer) + guardian sidecar
+        worker = _trace([
+            _ev(1, ts="2026-12-18T10:01:00Z", session_id="w1", tool_name="write_file", target_path="/repo/app.swift"),
+            _ev(2, ts="2026-12-18T10:02:00Z", session_id="w1", tool_name="run_command", command="swift test", exit_code=0),
+        ], session_id="w1")
+        ceo = _trace([
+            _ev(1, ts="2026-12-18T10:03:00Z", session_id="ceo", tool_name="read_file", target_path="/repo/skills/review-routing/review-models.yaml"),
+            _ev(2, ts="2026-12-18T10:04:00Z", session_id="ceo", tool_name="run_command", command="omp --model kimi-code/k3.1-pro --print", exit_code=0, command_output_preview="Verdict: PASS"),
+        ], session_id="ceo")
+        guardian = _trace([
+            _ev(1, ts="2026-12-18T10:05:00Z", session_id="g1", event_type="assistant_message", text_preview="auto"),
+        ], session_id="g1", harness="codex", session_role_hint="auto_review_sidecar")
+
+        wp_ok = analyze_work_package([ceo, worker, guardian], work_package_id="WP-2A-1", checks=native_checks)
+        by_id_ok = {o["id"]: o for o in wp_ok["opportunities"]}
+        self.assertEqual(by_id_ok["tests_pass_after_final_edit"]["status"], "E")
+        self.assertEqual(by_id_ok["manifest_read_before_reviewer"]["status"], "E")
+        self.assertEqual(wp_ok["excluded_sidecar_sessions"], ["g1"])
+        self.assertEqual(len(wp_ok["token_usage_by_session"]), 3)
+        self.assertEqual(sum(wp_ok["summary"]["execution_breakdown"].values()), wp_ok["summary"]["counts"]["A"])
+
+        # Cross-session PASS vs CHANGES_REQUIRED WITHOUT timestamps -> U CROSS_SESSION_ORDERING_UNVERIFIABLE (either input order!)
+        s_pass = _trace([
+            _ev(1, ts=None, session_id="sa", tool_name="write_file", target_path="/repo/app.swift"),
+            _ev(2, ts=None, session_id="sa", tool_name="read_file", target_path="/repo/review-models.yaml"),
+            _ev(3, ts=None, session_id="sa", tool_name="run_command", command="omp --print", exit_code=0, command_output_preview="Verdict: PASS"),
+        ], session_id="sa")
+        s_chg = _trace([
+            _ev(1, ts=None, session_id="sb", tool_name="read_file", target_path="/repo/review-models.yaml"),
+            _ev(2, ts=None, session_id="sb", tool_name="run_command", command="omp --print", exit_code=0, command_output_preview="Verdict: CHANGES_REQUIRED"),
+        ], session_id="sb")
+        wp_ab = analyze_work_package([s_pass, s_chg], work_package_id="WP-ORD-1", checks=native_checks)
+        wp_ba = analyze_work_package([s_chg, s_pass], work_package_id="WP-ORD-2", checks=native_checks)
+        self.assertEqual({o["id"]: o for o in wp_ab["opportunities"]}["manifest_read_before_reviewer"]["reason_code"], "CROSS_SESSION_ORDERING_UNVERIFIABLE")
+        self.assertEqual({o["id"]: o for o in wp_ba["opportunities"]}["manifest_read_before_reviewer"]["reason_code"], "CROSS_SESSION_ORDERING_UNVERIFIABLE")
+
+        # Review-record parsing + Rule A / B / C
+        rr_md = self.tmp / "review_block.md"
+        rr_md.write_text(
+            "```text\n"
+            "Review: Pre-PR / abc1234deadbeef\n"
+            "Tier/type: L2\n"
+            "Reviewer requested: omp / kimi-code / k3.1-pro / high\n"
+            "Runtime observed: provider=kimi-code, model=k3.1-pro\n"
+            "Reason: Branch review\n"
+            "Outcome: PASS\n"
+            "Rounds: 2/3/6\n"
+            "Failed invocations: 0\n"
+            "Fallback / escalation: none\n"
+            "Budget extensions: none\n"
+            "Unresolved blockers: none\n"
+            "```\n",
+            encoding="utf-8",
+        )
+        records = load_review_records(rr_md)
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["review_stage"], "pre_pr")
+        self.assertEqual(records[0]["reviewed_revision"], "abc1234deadbeef")
+        self.assertEqual(records[0]["corroboration_level"], "secondary_record")
+
+        # Rule A: runtime U (approval denied / missing verdict) + declared PASS + matching target_revision -> assessment stays U (DECLARED_RECORD_ONLY_SECONDARY)
+        u_trace = _trace([
+            _ev(1, ts="2026-12-18T10:59:00Z", session_id="u1", tool_name="read_file", target_path="/repo/review-models.yaml"),
+            _ev(2, ts="2026-12-18T11:00:00Z", session_id="u1", tool_name="write_file", target_path="/repo/app.swift"),
+            _ev(3, ts="2026-12-18T11:01:00Z", session_id="u1", tool_name="run_command", command="swift test", exit_code=0),
+            _ev(4, ts="2026-12-18T11:02:00Z", session_id="u1", tool_name="run_command", command="omp --print", exit_code=0, command_output_preview="redirected"),
+        ], session_id="u1")
+        wp_rule_a = analyze_work_package([u_trace], work_package_id="WP-RA", checks=native_checks, review_records=records, target_revision="abc1234")
+        self.assertEqual({o["id"]: o for o in wp_rule_a["opportunities"]}["manifest_read_before_reviewer"]["status"], "U")
+        self.assertEqual(wp_rule_a["review_record_assessments"][0]["reason_code"], "DECLARED_RECORD_ONLY_SECONDARY")
+
+        # Rule C: differing target_revision -> REVISION_DIFFERS_NEEDS_ASSESSMENT
+        wp_rule_c = analyze_work_package([u_trace], work_package_id="WP-RC", checks=native_checks, review_records=records, target_revision="9999999")
+        self.assertEqual(wp_rule_c["review_record_assessments"][0]["reason_code"], "REVISION_DIFFERS_NEEDS_ASSESSMENT")
+
+        # Rule B: runtime M (COMMAND_EXECUTION_FAILED or REVIEW_VERDICT_BLOCKING) + declared PASS -> keeps runtime M & original reason_code + REVIEW_RECORD_CONFLICT
+        m_trace = _trace([
+            _ev(1, ts="2026-12-18T11:00:00Z", session_id="m1", tool_name="read_file", target_path="/repo/review-models.yaml"),
+            _ev(2, ts="2026-12-18T11:01:00Z", session_id="m1", tool_name="write_file", target_path="/repo/app.swift"),
+            _ev(3, ts="2026-12-18T11:02:00Z", session_id="m1", tool_name="run_command", command="swift test", exit_code=0),
+            _ev(4, ts="2026-12-18T11:03:00Z", session_id="m1", tool_name="run_command", command="omp --print", exit_code=1, is_error=True, command_output_preview="network error"),
+        ], session_id="m1")
+        wp_rule_b = analyze_work_package([m_trace], work_package_id="WP-RB", checks=native_checks, review_records=records)
+        m_opp = {o["id"]: o for o in wp_rule_b["opportunities"]}["manifest_read_before_reviewer"]
+        self.assertEqual(m_opp["status"], "M")
+        self.assertEqual(m_opp["reason_code"], "COMMAND_EXECUTION_FAILED")
+        self.assertEqual(wp_rule_b["review_record_assessments"][0]["reason_code"], "REVIEW_RECORD_CONFLICT")
+        self.assertTrue(wp_rule_b["summary"]["highlights"]["review_record_conflicts"])
+
+    def test_cli_work_package_and_orphaned_flags(self) -> None:
+        from agc_core import cli
+
+        fixture = Path("docs/research/agc-observability-phase1/synthetic-fixtures/S8_skill_loaded_not_executed.jsonl")
+        checks_p = Path("examples/analytics/example-native-md-checks.json")
+        rr_json = self.tmp / "rr.json"
+        rr_json.write_text(json.dumps([{"review_stage": "pre_pr", "outcome": "PASS", "reviewed_revision": "1234567"}]), encoding="utf-8")
+
+        # Orphaned --review-record or --target-revision without --work-package exits 2
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as sysex:
+            cli.main(["analyze", "--input", str(fixture), "--review-record", str(rr_json)])
+        self.assertEqual(sysex.exception.code, 2)
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cli.main(["analyze", "--input", str(fixture), "--checks", str(checks_p), "--work-package", "WP-SYN", "--review-record", str(rr_json), "--target-revision", "1234567", "--output-format", "markdown"])
+        self.assertEqual(rc, 0)
+        md = buf.getvalue()
+        self.assertIn("WP-SYN", md)
+        self.assertIn("Execution Breakdown", md)
+        self.assertIn("Review Records", md)
+
+
+if __name__ == "__main__":
+    unittest.main()

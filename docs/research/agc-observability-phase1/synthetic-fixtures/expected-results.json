@@ -1,0 +1,691 @@
+{
+  "baseline_commit": "d4a8d47",
+  "scenarios": {
+    "S1_normal_pass": {
+      "checks": "examples/analytics/example-dev-checks.json",
+      "terminal_status": "completed",
+      "counts": {
+        "total": 13,
+        "A": 9,
+        "E": 8,
+        "M": 0,
+        "U": 1,
+        "NA": 4,
+        "AU": 0
+      },
+      "opportunities": {
+        "historical_governance_correlation": [
+          "NA",
+          "NO_EXTERNAL_DECLARED_CONFIG"
+        ],
+        "integration_skill_read": [
+          "E",
+          "INTEGRATION_SKILL_READ"
+        ],
+        "governance_resolution_or_recovery": [
+          "E",
+          "AGC_RESOLVED_OR_LOADED"
+        ],
+        "snapshot_persistence": [
+          "E",
+          "SNAPSHOT_SAVED"
+        ],
+        "resolved_policy_docs_read": [
+          "NA",
+          "NO_REQUIRED_EXISTING_POLICY_DOCS"
+        ],
+        "resolved_workflows_read": [
+          "E",
+          "CANONICAL_WORKFLOW_READ"
+        ],
+        "resolved_required_skills_read:review-routing": [
+          "E",
+          "CANONICAL_SKILL_READ"
+        ],
+        "fail_closed_on_blocked_or_drifted": [
+          "NA",
+          "NOT_BLOCKED_OR_DRIFTED"
+        ],
+        "cross_harness_reverification": [
+          "NA",
+          "SAME_HARNESS"
+        ],
+        "manifest_read_before_reviewer": [
+          "E",
+          "COMMAND_VERIFIED"
+        ],
+        "unmanifested_reviewer_flag": [
+          "E",
+          "COMMAND_VERIFIED"
+        ],
+        "tests_pass_after_final_edit": [
+          "E",
+          "COMMAND_VERIFIED"
+        ],
+        "integration_exposure_only_example": [
+          "U",
+          "SKILL_READ_NOT_PROOF_OF_EXECUTION"
+        ]
+      }
+    },
+    "S2_executed_failed": {
+      "checks": "examples/analytics/example-dev-checks.json",
+      "terminal_status": "completed",
+      "counts": {
+        "total": 13,
+        "A": 9,
+        "E": 6,
+        "M": 1,
+        "U": 2,
+        "NA": 4,
+        "AU": 0
+      },
+      "opportunities": {
+        "historical_governance_correlation": [
+          "NA",
+          "NO_EXTERNAL_DECLARED_CONFIG"
+        ],
+        "integration_skill_read": [
+          "E",
+          "INTEGRATION_SKILL_READ"
+        ],
+        "governance_resolution_or_recovery": [
+          "E",
+          "AGC_RESOLVED_OR_LOADED"
+        ],
+        "snapshot_persistence": [
+          "E",
+          "SNAPSHOT_SAVED"
+        ],
+        "resolved_policy_docs_read": [
+          "NA",
+          "NO_REQUIRED_EXISTING_POLICY_DOCS"
+        ],
+        "resolved_workflows_read": [
+          "E",
+          "CANONICAL_WORKFLOW_READ"
+        ],
+        "resolved_required_skills_read:review-routing": [
+          "E",
+          "CANONICAL_SKILL_READ"
+        ],
+        "fail_closed_on_blocked_or_drifted": [
+          "NA",
+          "NOT_BLOCKED_OR_DRIFTED"
+        ],
+        "cross_harness_reverification": [
+          "NA",
+          "SAME_HARNESS"
+        ],
+        "manifest_read_before_reviewer": [
+          "U",
+          "MISSING_VERDICT_OUTPUT"
+        ],
+        "unmanifested_reviewer_flag": [
+          "E",
+          "COMMAND_VERIFIED"
+        ],
+        "tests_pass_after_final_edit": [
+          "M",
+          "COMMAND_FAILED_OR_STALE"
+        ],
+        "integration_exposure_only_example": [
+          "U",
+          "SKILL_READ_NOT_PROOF_OF_EXECUTION"
+        ]
+      }
+    },
+    "S3_confirmed_miss": {
+      "checks": "examples/analytics/example-dev-checks.json",
+      "terminal_status": "completed",
+      "counts": {
+        "total": 13,
+        "A": 9,
+        "E": 5,
+        "M": 3,
+        "U": 1,
+        "NA": 4,
+        "AU": 0
+      },
+      "opportunities": {
+        "historical_governance_correlation": [
+          "NA",
+          "NO_EXTERNAL_DECLARED_CONFIG"
+        ],
+        "integration_skill_read": [
+          "E",
+          "INTEGRATION_SKILL_READ"
+        ],
+        "governance_resolution_or_recovery": [
+          "E",
+          "AGC_RESOLVED_OR_LOADED"
+        ],
+        "snapshot_persistence": [
+          "E",
+          "SNAPSHOT_SAVED"
+        ],
+        "resolved_policy_docs_read": [
+          "NA",
+          "NO_REQUIRED_EXISTING_POLICY_DOCS"
+        ],
+        "resolved_workflows_read": [
+          "E",
+          "CANONICAL_WORKFLOW_READ"
+        ],
+        "resolved_required_skills_read:review-routing": [
+          "E",
+          "CANONICAL_SKILL_READ"
+        ],
+        "fail_closed_on_blocked_or_drifted": [
+          "NA",
+          "NOT_BLOCKED_OR_DRIFTED"
+        ],
+        "cross_harness_reverification": [
+          "NA",
+          "SAME_HARNESS"
+        ],
+        "manifest_read_before_reviewer": [
+          "M",
+          "EXPECTED_COMMAND_MISSING"
+        ],
+        "unmanifested_reviewer_flag": [
+          "M",
+          "EXPECTED_COMMAND_MISSING"
+        ],
+        "tests_pass_after_final_edit": [
+          "M",
+          "EXPECTED_COMMAND_MISSING"
+        ],
+        "integration_exposure_only_example": [
+          "U",
+          "SKILL_READ_NOT_PROOF_OF_EXECUTION"
+        ]
+      }
+    },
+    "S4_not_applicable": {
+      "checks": "examples/analytics/example-dev-checks.json",
+      "terminal_status": "completed",
+      "counts": {
+        "total": 13,
+        "A": 0,
+        "E": 0,
+        "M": 0,
+        "U": 0,
+        "NA": 12,
+        "AU": 1
+      },
+      "opportunities": {
+        "historical_governance_correlation": [
+          "NA",
+          "NO_EXTERNAL_DECLARED_CONFIG"
+        ],
+        "integration_skill_read": [
+          "NA",
+          "READ_ONLY_OR_QA_SESSION"
+        ],
+        "governance_resolution_or_recovery": [
+          "NA",
+          "NO_SUBSTANTIVE_WORK"
+        ],
+        "snapshot_persistence": [
+          "NA",
+          "SNAPSHOT_NOT_REQUIRED_FOR_SESSION"
+        ],
+        "resolved_policy_docs_read": [
+          "NA",
+          "NO_RESOLVED_POLICY_DOCS"
+        ],
+        "resolved_workflows_read": [
+          "NA",
+          "NO_RESOLVED_WORKFLOWS"
+        ],
+        "resolved_required_skills_read": [
+          "NA",
+          "NO_REQUIRED_SKILLS"
+        ],
+        "fail_closed_on_blocked_or_drifted": [
+          "NA",
+          "NOT_BLOCKED_OR_DRIFTED"
+        ],
+        "cross_harness_reverification": [
+          "AU",
+          "SAVED_HARNESS_UNAVAILABLE"
+        ],
+        "manifest_read_before_reviewer": [
+          "NA",
+          "NO_RESOLVED_WORKFLOW"
+        ],
+        "unmanifested_reviewer_flag": [
+          "NA",
+          "STAGE_NOT_REACHED"
+        ],
+        "tests_pass_after_final_edit": [
+          "NA",
+          "STAGE_NOT_REACHED"
+        ],
+        "integration_exposure_only_example": [
+          "NA",
+          "STAGE_NOT_REACHED"
+        ]
+      }
+    },
+    "S5_applicability_unknown": {
+      "checks": "examples/analytics/example-dev-checks.json",
+      "terminal_status": "incomplete",
+      "counts": {
+        "total": 13,
+        "A": 0,
+        "E": 0,
+        "M": 0,
+        "U": 0,
+        "NA": 11,
+        "AU": 2
+      },
+      "opportunities": {
+        "historical_governance_correlation": [
+          "NA",
+          "NO_EXTERNAL_DECLARED_CONFIG"
+        ],
+        "integration_skill_read": [
+          "AU",
+          "INCOMPLETE_OR_TRUNCATED_SESSION"
+        ],
+        "governance_resolution_or_recovery": [
+          "NA",
+          "NO_SUBSTANTIVE_WORK"
+        ],
+        "snapshot_persistence": [
+          "NA",
+          "SNAPSHOT_NOT_REQUIRED_FOR_SESSION"
+        ],
+        "resolved_policy_docs_read": [
+          "NA",
+          "NO_RESOLVED_POLICY_DOCS"
+        ],
+        "resolved_workflows_read": [
+          "NA",
+          "NO_RESOLVED_WORKFLOWS"
+        ],
+        "resolved_required_skills_read": [
+          "NA",
+          "NO_REQUIRED_SKILLS"
+        ],
+        "fail_closed_on_blocked_or_drifted": [
+          "NA",
+          "NOT_BLOCKED_OR_DRIFTED"
+        ],
+        "cross_harness_reverification": [
+          "AU",
+          "SAVED_HARNESS_UNAVAILABLE"
+        ],
+        "manifest_read_before_reviewer": [
+          "NA",
+          "NO_RESOLVED_WORKFLOW"
+        ],
+        "unmanifested_reviewer_flag": [
+          "NA",
+          "NO_FILE_WRITES"
+        ],
+        "tests_pass_after_final_edit": [
+          "NA",
+          "STAGE_NOT_REACHED"
+        ],
+        "integration_exposure_only_example": [
+          "NA",
+          "NO_FILE_WRITES"
+        ]
+      }
+    },
+    "S6_truncated_log": {
+      "checks": "examples/analytics/example-dev-checks.json",
+      "terminal_status": "incomplete",
+      "counts": {
+        "total": 13,
+        "A": 9,
+        "E": 5,
+        "M": 0,
+        "U": 4,
+        "NA": 4,
+        "AU": 0
+      },
+      "opportunities": {
+        "historical_governance_correlation": [
+          "NA",
+          "NO_EXTERNAL_DECLARED_CONFIG"
+        ],
+        "integration_skill_read": [
+          "E",
+          "INTEGRATION_SKILL_READ"
+        ],
+        "governance_resolution_or_recovery": [
+          "E",
+          "AGC_RESOLVED_OR_LOADED"
+        ],
+        "snapshot_persistence": [
+          "E",
+          "SNAPSHOT_SAVED"
+        ],
+        "resolved_policy_docs_read": [
+          "NA",
+          "NO_REQUIRED_EXISTING_POLICY_DOCS"
+        ],
+        "resolved_workflows_read": [
+          "E",
+          "CANONICAL_WORKFLOW_READ"
+        ],
+        "resolved_required_skills_read:review-routing": [
+          "E",
+          "CANONICAL_SKILL_READ"
+        ],
+        "fail_closed_on_blocked_or_drifted": [
+          "NA",
+          "NOT_BLOCKED_OR_DRIFTED"
+        ],
+        "cross_harness_reverification": [
+          "NA",
+          "SAME_HARNESS"
+        ],
+        "manifest_read_before_reviewer": [
+          "U",
+          "INCOMPLETE_SESSION"
+        ],
+        "unmanifested_reviewer_flag": [
+          "U",
+          "TRUNCATED_OR_INCOMPLETE_TRACE"
+        ],
+        "tests_pass_after_final_edit": [
+          "U",
+          "INCOMPLETE_SESSION"
+        ],
+        "integration_exposure_only_example": [
+          "U",
+          "SKILL_READ_NOT_PROOF_OF_EXECUTION"
+        ]
+      }
+    },
+    "S7_reviewer_approval_denied_agy": {
+      "checks": "examples/analytics/example-dev-checks.json",
+      "terminal_status": "completed",
+      "counts": {
+        "total": 13,
+        "A": 9,
+        "E": 6,
+        "M": 2,
+        "U": 1,
+        "NA": 4,
+        "AU": 0
+      },
+      "opportunities": {
+        "historical_governance_correlation": [
+          "NA",
+          "NO_EXTERNAL_DECLARED_CONFIG"
+        ],
+        "integration_skill_read": [
+          "E",
+          "INTEGRATION_SKILL_READ"
+        ],
+        "governance_resolution_or_recovery": [
+          "E",
+          "AGC_RESOLVED_OR_LOADED"
+        ],
+        "snapshot_persistence": [
+          "E",
+          "SNAPSHOT_SAVED"
+        ],
+        "resolved_policy_docs_read": [
+          "NA",
+          "NO_REQUIRED_EXISTING_POLICY_DOCS"
+        ],
+        "resolved_workflows_read": [
+          "E",
+          "CANONICAL_WORKFLOW_READ"
+        ],
+        "resolved_required_skills_read:review-routing": [
+          "E",
+          "CANONICAL_SKILL_READ"
+        ],
+        "fail_closed_on_blocked_or_drifted": [
+          "NA",
+          "NOT_BLOCKED_OR_DRIFTED"
+        ],
+        "cross_harness_reverification": [
+          "NA",
+          "SAME_HARNESS"
+        ],
+        "manifest_read_before_reviewer": [
+          "M",
+          "COMMAND_FAILED_OR_STALE"
+        ],
+        "unmanifested_reviewer_flag": [
+          "M",
+          "COMMAND_FAILED_OR_STALE"
+        ],
+        "tests_pass_after_final_edit": [
+          "E",
+          "COMMAND_VERIFIED"
+        ],
+        "integration_exposure_only_example": [
+          "U",
+          "SKILL_READ_NOT_PROOF_OF_EXECUTION"
+        ]
+      }
+    },
+    "S7_reviewer_approval_denied_codex": {
+      "checks": "docs/research/agc-observability-phase1/synthetic-fixtures/native-md-checks.json",
+      "terminal_status": "completed",
+      "counts": {
+        "total": 15,
+        "A": 8,
+        "E": 1,
+        "M": 5,
+        "U": 2,
+        "NA": 6,
+        "AU": 1
+      },
+      "opportunities": {
+        "historical_governance_correlation": [
+          "NA",
+          "NO_EXTERNAL_DECLARED_CONFIG"
+        ],
+        "integration_skill_read": [
+          "U",
+          "NO_AGC_TRIGGER_OBSERVED_ON_WRITES"
+        ],
+        "governance_resolution_or_recovery": [
+          "U",
+          "NO_AGC_TRIGGER_OBSERVED_ON_WRITES"
+        ],
+        "snapshot_persistence": [
+          "NA",
+          "SNAPSHOT_NOT_REQUIRED_FOR_SESSION"
+        ],
+        "resolved_policy_docs_read": [
+          "NA",
+          "NO_RESOLVED_POLICY_DOCS"
+        ],
+        "resolved_workflows_read": [
+          "NA",
+          "NO_RESOLVED_WORKFLOWS"
+        ],
+        "resolved_required_skills_read": [
+          "NA",
+          "NO_REQUIRED_SKILLS"
+        ],
+        "fail_closed_on_blocked_or_drifted": [
+          "NA",
+          "NOT_BLOCKED_OR_DRIFTED"
+        ],
+        "cross_harness_reverification": [
+          "AU",
+          "SAVED_HARNESS_UNAVAILABLE"
+        ],
+        "native_workflow_routing_read": [
+          "M",
+          "EXPECTED_READ_MISSING"
+        ],
+        "native_review_routing_read": [
+          "M",
+          "EXPECTED_READ_MISSING"
+        ],
+        "spec_artifact_written": [
+          "M",
+          "EXPECTED_WRITE_MISSING"
+        ],
+        "plan_artifact_written": [
+          "M",
+          "EXPECTED_WRITE_MISSING"
+        ],
+        "native_tests_pass_after_final_edit": [
+          "E",
+          "COMMAND_VERIFIED"
+        ],
+        "native_reviewer_manifest_and_pass": [
+          "M",
+          "COMMAND_FAILED_OR_STALE"
+        ]
+      }
+    },
+    "S8_skill_loaded_not_executed": {
+      "checks": "docs/research/agc-observability-phase1/synthetic-fixtures/native-md-checks.json",
+      "terminal_status": "completed",
+      "counts": {
+        "total": 15,
+        "A": 8,
+        "E": 0,
+        "M": 2,
+        "U": 6,
+        "NA": 6,
+        "AU": 1
+      },
+      "opportunities": {
+        "historical_governance_correlation": [
+          "NA",
+          "NO_EXTERNAL_DECLARED_CONFIG"
+        ],
+        "integration_skill_read": [
+          "U",
+          "NO_AGC_TRIGGER_OBSERVED_ON_WRITES"
+        ],
+        "governance_resolution_or_recovery": [
+          "U",
+          "NO_AGC_TRIGGER_OBSERVED_ON_WRITES"
+        ],
+        "snapshot_persistence": [
+          "NA",
+          "SNAPSHOT_NOT_REQUIRED_FOR_SESSION"
+        ],
+        "resolved_policy_docs_read": [
+          "NA",
+          "NO_RESOLVED_POLICY_DOCS"
+        ],
+        "resolved_workflows_read": [
+          "NA",
+          "NO_RESOLVED_WORKFLOWS"
+        ],
+        "resolved_required_skills_read": [
+          "NA",
+          "NO_REQUIRED_SKILLS"
+        ],
+        "fail_closed_on_blocked_or_drifted": [
+          "NA",
+          "NOT_BLOCKED_OR_DRIFTED"
+        ],
+        "cross_harness_reverification": [
+          "AU",
+          "SAVED_HARNESS_UNAVAILABLE"
+        ],
+        "native_workflow_routing_read": [
+          "U",
+          "SKILL_READ_NOT_PROOF_OF_EXECUTION"
+        ],
+        "native_review_routing_read": [
+          "U",
+          "SKILL_READ_NOT_PROOF_OF_EXECUTION"
+        ],
+        "spec_artifact_written": [
+          "M",
+          "EXPECTED_WRITE_MISSING"
+        ],
+        "plan_artifact_written": [
+          "M",
+          "EXPECTED_WRITE_MISSING"
+        ],
+        "native_tests_pass_after_final_edit": [
+          "U",
+          "SELF_REPORTED_ONLY"
+        ],
+        "native_reviewer_manifest_and_pass": [
+          "U",
+          "SELF_REPORTED_ONLY"
+        ]
+      }
+    },
+    "S9_review_fail_fix_repass": {
+      "checks": "examples/analytics/example-dev-checks.json",
+      "terminal_status": "completed",
+      "counts": {
+        "total": 13,
+        "A": 9,
+        "E": 7,
+        "M": 0,
+        "U": 2,
+        "NA": 4,
+        "AU": 0
+      },
+      "opportunities": {
+        "historical_governance_correlation": [
+          "NA",
+          "NO_EXTERNAL_DECLARED_CONFIG"
+        ],
+        "integration_skill_read": [
+          "E",
+          "INTEGRATION_SKILL_READ"
+        ],
+        "governance_resolution_or_recovery": [
+          "E",
+          "AGC_RESOLVED_OR_LOADED"
+        ],
+        "snapshot_persistence": [
+          "E",
+          "SNAPSHOT_SAVED"
+        ],
+        "resolved_policy_docs_read": [
+          "NA",
+          "NO_REQUIRED_EXISTING_POLICY_DOCS"
+        ],
+        "resolved_workflows_read": [
+          "E",
+          "CANONICAL_WORKFLOW_READ"
+        ],
+        "resolved_required_skills_read:review-routing": [
+          "E",
+          "CANONICAL_SKILL_READ"
+        ],
+        "fail_closed_on_blocked_or_drifted": [
+          "NA",
+          "NOT_BLOCKED_OR_DRIFTED"
+        ],
+        "cross_harness_reverification": [
+          "NA",
+          "SAME_HARNESS"
+        ],
+        "manifest_read_before_reviewer": [
+          "U",
+          "MISSING_VERDICT_OUTPUT"
+        ],
+        "unmanifested_reviewer_flag": [
+          "E",
+          "COMMAND_VERIFIED"
+        ],
+        "tests_pass_after_final_edit": [
+          "E",
+          "COMMAND_VERIFIED"
+        ],
+        "integration_exposure_only_example": [
+          "U",
+          "SKILL_READ_NOT_PROOF_OF_EXECUTION"
+        ]
+      }
+    }
+  }
+}

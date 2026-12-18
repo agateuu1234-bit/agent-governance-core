@@ -1,0 +1,759 @@
+"""Deterministic reviewer evaluation, cross-session ordering, and secondary review-record parsing."""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import hashlib
+import json
+from pathlib import Path
+import re
+from typing import Any
+
+from .resolver import AgcBlockedError
+from .trace_adapter import is_approval_denied_text, is_conditional_shell_command
+
+_PREFLIGHT_SUBCMDS = frozenset({"--version", "-v", "--help", "-h", "usage", "models", "config", "agents"})
+_REVIEW_EXEC_FLAGS = ("--print", "-p", "--mode", "exec ", "--agent", "--model", "-m ")
+
+_VERDICT_LABEL_RE = re.compile(
+    r"""(?ix)
+    (?:
+        \b(?:final\s+verdict|verdict|outcome|result)\b\s*[:=\-]\s*
+        | "(?:final_verdict|verdict|outcome)"\s*:\s*"
+    )
+    \**\s*(PASS|CHANGES_REQUIRED|INSUFFICIENT|BLOCKED)\b
+    """
+)
+_NEGATED_PASS_RE = re.compile(
+    r"(?i)\b(?:not\s+a|not|no|never|without|failed\s+to|cannot|can't)\s+(?:be\s+)?PASS\b"
+)
+_TOKEN_PATTERNS = {
+    "PASS": re.compile(r"\bPASS\b"),
+    "CHANGES_REQUIRED": re.compile(r"\bCHANGES_REQUIRED\b"),
+    "INSUFFICIENT": re.compile(r"\bINSUFFICIENT\b"),
+    "BLOCKED": re.compile(r"\bBLOCKED\b"),
+}
+_VALID_RECORD_OUTCOMES = frozenset({"PASS", "CHANGES_REQUIRED", "INSUFFICIENT", "BLOCKED", "UNKNOWN"})
+_SHA_RE = re.compile(r"\b[0-9a-fA-F]{7,40}\b")
+_ROUND_RE = re.compile(r"(?i)(?:\bround\s*[:#]?\s*(\d+)|\bR(\d+)\b|^\s*(\d+)\s*/\s*\d+(?:\s*/\s*\d+)?)")
+
+
+def is_approval_denied_event(ev: dict[str, Any]) -> bool:
+    """Detect user-approval denial from either trace error_class or raw command output preview."""
+    if str(ev.get("error_class") or "") == "approval_denied":
+        return True
+    preview = str(ev.get("command_output_preview") or "").lower()
+    if not preview:
+        return False
+    if ev.get("is_error") or (ev.get("exit_code") is not None and ev.get("exit_code") != 0):
+        return is_approval_denied_text(preview)
+    return is_approval_denied_text(preview)
+
+
+def _split_top_level_segments(command: str) -> list[str]:
+    return [seg.strip() for seg in re.split(r"\s*(?:&&|\|\||;|\n)\s*", command) if seg.strip()]
+
+
+def _segment_is_preflight(seg: str) -> bool:
+    low = seg.lower()
+    if any(flag in low for flag in _REVIEW_EXEC_FLAGS):
+        return False
+    tokens = low.split()
+    if not tokens:
+        return False
+    if tokens[0] in {"command", "which", "type"}:
+        return True
+    prog = Path(tokens[0]).name
+    if prog in {"omp", "agy", "codex"}:
+        rest = tokens[1:]
+        if prog == "codex" and rest and rest[0] == "exec":
+            rest = rest[1:]
+        return bool(rest) and all(tok in _PREFLIGHT_SUBCMDS for tok in rest)
+    return False
+
+
+def is_reviewer_preflight_command(command: str | None) -> bool:
+    """Return True if command consists solely of reviewer binary/quota/help preflight checks."""
+    if not command or not command.strip():
+        return False
+    segs = _split_top_level_segments(command)
+    if not segs:
+        return False
+    reviewer_segs = [s for s in segs if re.search(r"\b(?:omp|codex|agy)\b", s)]
+    if not reviewer_segs:
+        return False
+    return all(_segment_is_preflight(s) for s in segs)
+
+
+def extract_review_verdict(
+    text: str,
+    *,
+    custom_pass_pat: re.Pattern[str] | None = None,
+) -> tuple[str, str]:
+    """Extract normalized review verdict while ignoring negated PASS phrases."""
+    if not text or not text.strip():
+        return "UNKNOWN", "missing_verdict_output"
+    labeled = list(_VERDICT_LABEL_RE.finditer(text))
+    if labeled:
+        return labeled[-1].group(1).upper(), "explicit_verdict_label"
+
+    scrubbed = _NEGATED_PASS_RE.sub(" ", text)
+    found: list[str] = [name for name, pat in _TOKEN_PATTERNS.items() if pat.search(scrubbed)]
+    if "PASS" in found and any(v != "PASS" for v in found):
+        return "AMBIGUOUS", "ambiguous_verdict_preview"
+    non_pass = [v for v in found if v != "PASS"]
+    if len(non_pass) == 1:
+        return non_pass[0], "unambiguous_token"
+    if len(non_pass) > 1:
+        return "AMBIGUOUS", "ambiguous_verdict_preview"
+    if "PASS" in found:
+        return "PASS", "unambiguous_token"
+    if custom_pass_pat is not None and custom_pass_pat.search(scrubbed):
+        return "PASS", "custom_pattern_match"
+    return "UNKNOWN", "missing_verdict_output"
+
+
+def parse_iso_utc(ts: Any) -> datetime | None:
+    """Parse ISO-8601 timestamp string into timezone-aware UTC datetime, or None."""
+    if not isinstance(ts, str) or not ts.strip():
+        return None
+    raw = ts.strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return None
+    return dt.astimezone(timezone.utc)
+
+
+def compare_events_order(ev_a: dict[str, Any], ev_b: dict[str, Any]) -> int | None:
+    """Compare chronological order of two events; returns None if cross-session order is unverifiable."""
+    sa = ev_a.get("session_id")
+    sb = ev_b.get("session_id")
+    if not sa or not sb or sa == sb:
+        sq_a, sq_b = int(ev_a.get("seq") or 0), int(ev_b.get("seq") or 0)
+        return -1 if sq_a < sq_b else (1 if sq_a > sq_b else 0)
+    dt_a = parse_iso_utc(ev_a.get("timestamp_utc") or ev_a.get("ts"))
+    dt_b = parse_iso_utc(ev_b.get("timestamp_utc") or ev_b.get("ts"))
+    if dt_a is None or dt_b is None or dt_a == dt_b:
+        return None
+    return -1 if dt_a < dt_b else 1
+
+
+def order_cross_session_events(events: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], bool]:
+    """Sort events chronologically. Returns (sorted_events, ordering_verifiable)."""
+    if len(events) <= 1:
+        return list(events), True
+    sess_ids = {str(e.get("session_id") or "") for e in events}
+    if len(sess_ids) <= 1:
+        return sorted(events, key=lambda e: int(e.get("seq") or 0)), True
+
+    parsed: list[tuple[datetime, int, dict[str, Any]]] = []
+    seen_ts: dict[datetime, str] = {}
+    for ev in events:
+        dt = parse_iso_utc(ev.get("timestamp_utc") or ev.get("ts"))
+        if dt is None:
+            return list(events), False
+        sid = str(ev.get("session_id") or "")
+        prev_sid = seen_ts.get(dt)
+        if prev_sid is not None and prev_sid != sid:
+            return list(events), False
+        seen_ts[dt] = sid
+        parsed.append((dt, int(ev.get("seq") or 0), ev))
+    parsed.sort(key=lambda item: (item[0], item[1]))
+    return [item[2] for item in parsed], True
+
+
+def _apply_epistemic_cap(status: str, cap: str | None) -> str:
+    if cap == "U" and status == "E":
+        return "U"
+    return status
+
+
+def _opp(
+    opp_id: str,
+    title: str,
+    stage: str,
+    status: str,
+    reason_code: str,
+    evidence_refs: list[Any] | None = None,
+    **extra: Any,
+) -> dict[str, Any]:
+    item: dict[str, Any] = {
+        "id": opp_id,
+        "title": title,
+        "stage": stage,
+        "status": status,
+        "reason_code": reason_code,
+        "evidence_refs": [r for r in (evidence_refs or []) if r is not None],
+    }
+    item.update(extra)
+    return item
+
+
+def _has_pre_read_before(
+    ev: dict[str, Any],
+    files_read: list[dict[str, Any]],
+    pre_read_pat: re.Pattern[str],
+) -> tuple[bool, bool]:
+    """Return (found_before, ordering_verifiable)."""
+    matching = [f for f in files_read if not f.get("is_error") and pre_read_pat.search(str(f.get("path") or ""))]
+    if not matching:
+        return False, True
+    for r in matching:
+        cmp_res = compare_events_order(r, ev)
+        if cmp_res is None:
+            return False, False
+        if cmp_res < 0:
+            return True, True
+    return False, True
+
+
+def _check_edits_after(
+    ev: dict[str, Any],
+    files_written: list[dict[str, Any]],
+) -> tuple[bool, list[str], bool]:
+    """Return (has_edits_after, paths, ordering_verifiable)."""
+    if not files_written:
+        return False, [], True
+    after_paths: list[str] = []
+    for w in files_written:
+        cmp_res = compare_events_order(ev, w)
+        if cmp_res is None:
+            return False, [], False
+        if cmp_res < 0:
+            path = w.get("path")
+            after_paths.append(str(path) if path else str(w.get("seq")))
+    return bool(after_paths), after_paths, True
+
+
+def _derive_execution_status(non_denied: list[dict[str, Any]]) -> str:
+    if not non_denied:
+        return "not_executed"
+    latest = non_denied[-1]
+    if not bool(latest.get("result_observed", True)):
+        return "execution_unobserved"
+    ec = latest.get("exit_code")
+    if ec is None and not bool(latest.get("is_error")):
+        return "execution_unobserved"
+    if ec != 0 or bool(latest.get("is_error")):
+        return "executed_failed"
+    return "executed"
+
+
+def evaluate_reviewer_audit_sequence(
+    chk: dict[str, Any],
+    cmd_evts: list[dict[str, Any]],
+    observed: dict[str, Any],
+    has_trunc: bool,
+    *,
+    term_status: str = "completed",
+) -> dict[str, Any]:
+    """Evaluate all non-preflight reviewer commands chronologically with full precedence."""
+    cid = chk["id"]
+    title = str(chk.get("title") or cid)
+    stage = str(chk.get("stage") or "independent_review")
+    rule = chk["evidence_rule"]
+    cap = chk.get("epistemic_cap")
+
+    excl_pat = re.compile(str(rule["exclude_command_regex"])) if rule.get("exclude_command_regex") else None
+    dis_pat = re.compile(str(rule["disallow_command_regex"])) if rule.get("disallow_command_regex") else None
+    pre_read_pat = re.compile(str(rule["required_pre_read_regex"])) if rule.get("required_pre_read_regex") else None
+    verdict_pat = re.compile(str(rule["require_stdout_verdict_regex"])) if rule.get("require_stdout_verdict_regex") else None
+
+    preflight_filtered = 0
+    matched: list[dict[str, Any]] = []
+    for ev in cmd_evts:
+        cmd = str(ev.get("command") or "")
+        if is_reviewer_preflight_command(cmd) or (excl_pat and excl_pat.search(cmd)):
+            preflight_filtered += 1
+            continue
+        matched.append(ev)
+
+    if not matched:
+        if has_trunc or term_status != "completed":
+            st, rc = "U", "TRUNCATED_OR_INCOMPLETE_TRACE"
+        elif any(re.search(r"\b(?:PASS|unittest|review)\b", m, re.IGNORECASE) for m in observed.get("assistant_messages") or []):
+            st, rc = "U", "SELF_REPORTED_ONLY"
+        else:
+            st, rc = "M", "EXPECTED_COMMAND_MISSING"
+        facts = {
+            "invocation_approval": "approved",
+            "execution_status": "not_executed",
+            "final_verdict": None,
+            "coverage_scope": "none",
+            "total_matched_invocations": 0,
+            "preflight_filtered_count": preflight_filtered,
+            "approval_denied_count": 0,
+            "executed_rounds": 0,
+            "failed_invocations": 0,
+            "rounds": [],
+        }
+        return _opp(cid, title, stage, st, rc, [], review_facts=facts)
+
+    denied_runs: list[dict[str, Any]] = []
+    non_denied_runs: list[dict[str, Any]] = []
+    rounds: list[dict[str, Any]] = []
+
+    for idx, ev in enumerate(matched, 1):
+        denied = is_approval_denied_event(ev)
+        if denied:
+            denied_runs.append(ev)
+            verdict, verdict_src = None, "approval_denied"
+        else:
+            non_denied_runs.append(ev)
+            verdict, verdict_src = extract_review_verdict(str(ev.get("command_output_preview") or ""), custom_pass_pat=verdict_pat)
+        rounds.append({
+            "round_index": idx,
+            "seq": ev.get("seq"),
+            "session_id": ev.get("session_id"),
+            "approval_denied": denied,
+            "result_observed": bool(ev.get("result_observed", True)),
+            "exit_code": ev.get("exit_code"),
+            "verdict": verdict,
+            "verdict_source": verdict_src,
+            "evidence_ref": ev.get("evidence_ref"),
+        })
+
+    ordered_non_denied, order_ok = order_cross_session_events(non_denied_runs)
+    non_denied_runs = ordered_non_denied
+    inv_approval = "denied" if (denied_runs and not non_denied_runs) else ("mixed" if (denied_runs and non_denied_runs) else "approved")
+    exec_status = _derive_execution_status(non_denied_runs)
+    failed_count = sum(1 for r in non_denied_runs if bool(r.get("result_observed", True)) and (r.get("exit_code") not in (None, 0) or bool(r.get("is_error"))))
+    executed_count = sum(1 for r in non_denied_runs if bool(r.get("result_observed", True)) and r.get("exit_code") == 0 and not bool(r.get("is_error")))
+
+    latest = non_denied_runs[-1] if non_denied_runs else None
+    latest_verdict: str | None = None
+    if latest and exec_status in {"executed", "executed_failed"}:
+        latest_verdict, _ = extract_review_verdict(str(latest.get("command_output_preview") or ""), custom_pass_pat=verdict_pat)
+
+    facts: dict[str, Any] = {
+        "invocation_approval": inv_approval,
+        "execution_status": exec_status,
+        "final_verdict": latest_verdict,
+        "coverage_scope": "none",
+        "total_matched_invocations": len(matched),
+        "preflight_filtered_count": preflight_filtered,
+        "approval_denied_count": len(denied_runs),
+        "executed_rounds": executed_count,
+        "failed_invocations": failed_count,
+        "rounds": rounds,
+    }
+
+    if not order_ok:
+        facts["coverage_scope"] = "unverifiable_ordering"
+        return _opp(cid, title, stage, "U", "CROSS_SESSION_ORDERING_UNVERIFIABLE", [r.get("evidence_ref") for r in non_denied_runs], review_facts=facts)
+
+    if not non_denied_runs and denied_runs:
+        return _opp(cid, title, stage, "U", "APPROVAL_DENIED_NOT_EXECUTED", [r.get("evidence_ref") for r in denied_runs], review_facts=facts)
+
+    assert latest is not None
+    latest_ref = [latest.get("evidence_ref")]
+
+    if exec_status == "execution_unobserved":
+        return _opp(cid, title, stage, "U", "EXECUTION_RESULT_UNOBSERVED", latest_ref, review_facts=facts)
+
+    for ev in non_denied_runs:
+        if bool(ev.get("result_observed", True)) and dis_pat and dis_pat.search(str(ev.get("command") or "")):
+            return _opp(cid, title, stage, "M", "DISALLOWED_COMMAND_PATTERN", [ev.get("evidence_ref")], review_facts=facts)
+
+    if exec_status == "executed_failed":
+        if has_trunc or bool(latest.get("truncated")):
+            return _opp(cid, title, stage, "U", "TRUNCATED_OR_INCOMPLETE_TRACE", latest_ref, review_facts=facts)
+        return _opp(cid, title, stage, "M", "COMMAND_EXECUTION_FAILED", latest_ref, review_facts=facts)
+
+    if pre_read_pat is not None:
+        has_pre, pre_order_ok = _has_pre_read_before(latest, observed.get("files_read") or [], pre_read_pat)
+        if not pre_order_ok:
+            facts["coverage_scope"] = "unverifiable_ordering"
+            return _opp(cid, title, stage, "U", "CROSS_SESSION_ORDERING_UNVERIFIABLE", latest_ref, review_facts=facts)
+        if not has_pre:
+            return _opp(cid, title, stage, "M", "MISSING_REQUIRED_PRE_READ", latest_ref, review_facts=facts)
+
+    latest_trunc = has_trunc or bool(latest.get("truncated"))
+    if verdict_pat is not None:
+        if latest_trunc:
+            if latest_verdict in {"CHANGES_REQUIRED", "BLOCKED"}:
+                return _opp(cid, title, stage, "M", "REVIEW_VERDICT_BLOCKING", latest_ref, review_facts=facts)
+            return _opp(cid, title, stage, "U", "TRUNCATED_OR_INCOMPLETE_TRACE", latest_ref, review_facts=facts)
+        if latest_verdict in {"CHANGES_REQUIRED", "BLOCKED"}:
+            return _opp(cid, title, stage, "M", "REVIEW_VERDICT_BLOCKING", latest_ref, review_facts=facts)
+        if latest_verdict == "INSUFFICIENT":
+            return _opp(cid, title, stage, "U", "REVIEW_VERDICT_INSUFFICIENT", latest_ref, review_facts=facts)
+        if latest_verdict == "AMBIGUOUS":
+            return _opp(cid, title, stage, "U", "AMBIGUOUS_VERDICT_OUTPUT", latest_ref, review_facts=facts)
+        if latest_verdict != "PASS":
+            return _opp(cid, title, stage, "U", "MISSING_VERDICT_OUTPUT", latest_ref, review_facts=facts)
+    elif rule.get("require_exit_zero") and is_conditional_shell_command(str(latest.get("command") or "")):
+        return _opp(cid, title, stage, "U", "CONDITIONAL_SHELL_EXIT_UNVERIFIED", latest_ref, review_facts=facts)
+
+    writes = observed.get("files_written") or []
+    edits_after, after_paths, write_order_ok = _check_edits_after(latest, writes)
+    if not write_order_ok:
+        facts["coverage_scope"] = "unverifiable_ordering"
+        return _opp(cid, title, stage, "U", "CROSS_SESSION_ORDERING_UNVERIFIABLE", latest_ref, review_facts=facts)
+    if edits_after:
+        facts["coverage_scope"] = "writes_after_latest_review"
+        facts["post_review_write_paths"] = after_paths[:10]
+        if rule.get("require_after_last_write"):
+            return _opp(cid, title, stage, "M", "COMMAND_STALE_AFTER_WRITE", latest_ref, review_facts=facts)
+        return _opp(cid, title, stage, "U", "REVIEW_COVERAGE_STALE_NEEDS_ASSESSMENT", latest_ref, review_facts=facts)
+
+    facts["coverage_scope"] = "covers_latest_write" if writes else "no_writes"
+    all_exec_refs = [
+        ev.get("evidence_ref")
+        for ev in non_denied_runs
+        if bool(ev.get("result_observed", True)) and ev.get("exit_code") == 0 and not bool(ev.get("is_error"))
+    ]
+    return _opp(cid, title, stage, _apply_epistemic_cap("E", cap), "COMMAND_VERIFIED", all_exec_refs or latest_ref, review_facts=facts)
+
+
+def normalize_review_stage(label: str | None) -> str:
+    """Normalize review stage label into canonical phase keys."""
+    if not label:
+        return "unknown"
+    low = label.lower()
+    if "product_experience" in low or "visual" in low or "ux" in low or "体验" in low or "ui " in low:
+        return "product_experience"
+    if "pre-pr" in low or "pre_pr" in low or "pre pr" in low or "合并前" in low:
+        return "pre_pr"
+    if "spec" in low or "规格" in low:
+        return "spec"
+    if "plan" in low or "计划" in low:
+        return "plan"
+    if "review" in low or "独立审查" in low:
+        return "independent_review"
+    return "unknown"
+
+
+def _normalize_outcome(raw: Any) -> str:
+    txt = str(raw or "").upper()
+    for cand in ("CHANGES_REQUIRED", "INSUFFICIENT", "BLOCKED", "PASS"):
+        if cand in txt:
+            return cand
+    return "UNKNOWN"
+
+
+def _extract_sha(raw: Any) -> str | None:
+    if not raw:
+        return None
+    m = _SHA_RE.search(str(raw))
+    return m.group(0).lower() if m else None
+
+
+def _extract_round_num(raw: Any) -> int | None:
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw
+    if not raw:
+        return None
+    m = _ROUND_RE.search(str(raw))
+    if not m:
+        return None
+    val = m.group(1) or m.group(2) or m.group(3)
+    return int(val) if val and val.isdigit() else None
+
+
+def _normalize_record_dict(raw: dict[str, Any], *, source_label: str, line_ref: int) -> dict[str, Any]:
+    raw_stage = str(raw.get("raw_stage_label") or raw.get("review_stage") or raw.get("stage") or raw.get("review") or "unknown").strip()
+    stage = normalize_review_stage(str(raw.get("review_stage") or raw_stage))
+    rev = _extract_sha(raw.get("reviewed_revision") or raw.get("revision") or raw.get("sha") or raw_stage)
+    rec_ts = raw.get("record_timestamp") or raw.get("timestamp_utc") or raw.get("timestamp")
+    ts_str = str(rec_ts).strip() if parse_iso_utc(rec_ts) else None
+    rounds_raw = raw.get("round_number") if raw.get("round_number") is not None else raw.get("rounds_used") or raw.get("rounds")
+    rounds_int = _extract_round_num(rounds_raw)
+    tier_raw = str(raw.get("tier_or_type") or raw.get("tier") or "unknown").strip()
+    outcome = _normalize_outcome(raw.get("outcome") or raw.get("verdict"))
+    if outcome not in _VALID_RECORD_OUTCOMES:
+        raise AgcBlockedError("CORRUPT_REVIEW_RECORD", detail=f"Invalid review outcome in {source_label}")
+    digest = hashlib.sha256(f"{source_label}:{line_ref}:{raw_stage}:{outcome}:{rev}".encode("utf-8")).hexdigest()[:12]
+    return {
+        "record_id": str(raw.get("record_id") or f"rr-{digest}"),
+        "review_stage": stage,
+        "raw_stage_label": raw_stage,
+        "reviewed_revision": rev,
+        "record_timestamp": ts_str,
+        "round_number": rounds_int,
+        "tier_or_type": tier_raw,
+        "reviewer_requested": raw.get("reviewer_requested") or raw.get("reviewer"),
+        "runtime_observed": raw.get("runtime_observed"),
+        "outcome": outcome,
+        "rounds_used": rounds_int,
+        "unresolved_blockers": raw.get("unresolved_blockers"),
+        "evidence_source": "declared_review_record",
+        "corroboration_level": "secondary_record",
+        "source_label": source_label,
+        "line_ref": line_ref,
+    }
+
+
+def _parse_routing_kv_blocks(lines: list[str], source_label: str) -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = []
+    cur: dict[str, Any] = {}
+    start_line = 1
+    kv_re = re.compile(r"^\s*([A-Za-z][A-Za-z0-9 _/\-]+?)\s*:\s*(.+?)\s*$")
+    key_map = {
+        "review": "review",
+        "stage": "review",
+        "tier/type": "tier_or_type",
+        "tier": "tier_or_type",
+        "reviewer requested": "reviewer_requested",
+        "runtime observed": "runtime_observed",
+        "outcome": "outcome",
+        "verdict": "outcome",
+        "rounds": "rounds",
+        "round": "round_number",
+        "timestamp": "record_timestamp",
+        "timestamp_utc": "record_timestamp",
+        "reviewed revision": "reviewed_revision",
+        "revision": "reviewed_revision",
+        "unresolved blockers": "unresolved_blockers",
+    }
+
+    def flush() -> None:
+        if "review" in cur and ("outcome" in cur or "tier_or_type" in cur):
+            records.append(_normalize_record_dict(cur, source_label=source_label, line_ref=start_line))
+
+    for ln, line in enumerate(lines, 1):
+        m = kv_re.match(line)
+        if not m:
+            if line.strip().startswith("```") and cur:
+                flush()
+                cur = {}
+            continue
+        k_norm = m.group(1).strip().lower()
+        mapped = key_map.get(k_norm)
+        if not mapped:
+            continue
+        if mapped == "review":
+            if cur:
+                flush()
+            cur = {"review": m.group(2)}
+            start_line = ln
+        elif cur:
+            cur[mapped] = m.group(2)
+    if cur:
+        flush()
+    return records
+
+
+def _parse_markdown_review_tables(lines: list[str], source_label: str) -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = []
+    idx = 0
+    while idx + 2 < len(lines):
+        hdr_line = lines[idx].strip()
+        sep_line = lines[idx + 1].strip()
+        if hdr_line.startswith("|") and sep_line.startswith("|") and set(sep_line.replace("|", "").replace("-", "").replace(":", "").strip()) == set():
+            headers = [h.strip().lower() for h in hdr_line.strip("|").split("|")]
+            is_rev_tbl = any(any(k in h for k in ("gate", "门禁", "stage", "review")) for h in headers) and any(
+                any(k in h for k in ("outcome", "result", "结论", "结果")) for h in headers
+            )
+            j = idx + 2
+            while j < len(lines) and lines[j].strip().startswith("|"):
+                if is_rev_tbl:
+                    cells = [c.strip() for c in lines[j].strip("|").split("|")]
+                    if len(cells) == len(headers):
+                        row: dict[str, Any] = {}
+                        for h, val in zip(headers, cells):
+                            if any(k in h for k in ("gate", "门禁", "stage", "review")):
+                                row["review"] = val
+                            elif any(k in h for k in ("tier", "等级", "reviewer")):
+                                row["tier_or_type"] = val
+                            elif any(k in h for k in ("outcome", "result", "结论", "结果", "轮次")):
+                                row["outcome"] = val
+                                row.setdefault("rounds", val)
+                            elif "revision" in h or "sha" in h:
+                                row["reviewed_revision"] = val
+                            elif "timestamp" in h or "time" in h:
+                                row["record_timestamp"] = val
+                        if row.get("review"):
+                            records.append(_normalize_record_dict(row, source_label=source_label, line_ref=j + 1))
+                j += 1
+            idx = j
+            continue
+        idx += 1
+    return records
+
+
+def parse_review_records_markdown(text: str, source_label: str) -> list[dict[str, Any]]:
+    """Parse review-routing §5 key-value blocks and Markdown summary tables."""
+    lines = text.splitlines()
+    blocks = _parse_routing_kv_blocks(lines, source_label)
+    if blocks:
+        return blocks
+    tables = _parse_markdown_review_tables(lines, source_label)
+    if tables:
+        return tables
+    raise AgcBlockedError("CORRUPT_REVIEW_RECORD", detail=f"No valid review records parsed from Markdown {source_label}.")
+
+
+def load_review_records(path: Path) -> list[dict[str, Any]]:
+    """Load and normalize declared secondary review records from JSON or Markdown."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError as exc:
+        raise AgcBlockedError("MISSING_REVIEW_RECORD", detail=f"Review record file not found: {path}", path=str(path)) from exc
+    except OSError as exc:
+        raise AgcBlockedError("IO_ERROR", detail=f"Failed reading review record {path}: {exc}", path=str(path)) from exc
+
+    stripped = text.lstrip()
+    if path.suffix.lower() == ".json" or stripped.startswith(("{", "[")):
+        try:
+            obj = json.loads(stripped)
+        except ValueError as exc:
+            raise AgcBlockedError("CORRUPT_REVIEW_RECORD", detail=f"Invalid JSON in review record {path}: {exc}", path=str(path)) from exc
+        items = obj.get("records") if isinstance(obj, dict) and isinstance(obj.get("records"), list) else ([obj] if isinstance(obj, dict) else obj)
+        if not isinstance(items, list) or not items or not all(isinstance(x, dict) for x in items):
+            raise AgcBlockedError("CORRUPT_REVIEW_RECORD", detail=f"Review record JSON {path} must contain non-empty object(s).")
+        return [_normalize_record_dict(item, source_label=path.name, line_ref=idx + 1) for idx, item in enumerate(items)]
+    return parse_review_records_markdown(text, path.name)
+
+
+def select_stage_review_record(records: list[dict[str, Any]]) -> dict[str, Any]:
+    """Select authoritative record for one normalized stage without input-order bias."""
+    if len(records) == 1:
+        return {**records[0], "internal_conflict": False, "all_refs": [f"{records[0]['source_label']}:{records[0]['line_ref']}"]}
+
+    all_refs = sorted(f"{r['source_label']}:{r['line_ref']}" for r in records)
+    parsed_ts = [parse_iso_utc(r.get("record_timestamp")) for r in records]
+    if all(t is not None for t in parsed_ts) and len({(t, r.get("round_number") or 0) for t, r in zip(parsed_ts, records)}) == len(records):
+        idx_max = max(range(len(records)), key=lambda i: (parsed_ts[i], int(records[i].get("round_number") or 0)))  # type: ignore[index]
+        return {**records[idx_max], "internal_conflict": False, "all_refs": all_refs}
+
+    revs = {str(r.get("reviewed_revision") or "").lower() for r in records}
+    rounds = [r.get("round_number") for r in records]
+    if len(revs) == 1 and "" not in revs and all(isinstance(rn, int) for rn in rounds) and len(set(rounds)) == len(records):
+        idx_max = max(range(len(records)), key=lambda i: int(records[i]["round_number"]))
+        return {**records[idx_max], "internal_conflict": False, "all_refs": all_refs}
+
+    pairs = {(r["outcome"], r.get("reviewed_revision")) for r in records}
+    if len(pairs) == 1:
+        chosen = sorted(records, key=lambda r: (r["source_label"], int(r["line_ref"])))[0]
+        return {**chosen, "internal_conflict": False, "all_refs": all_refs}
+
+    chosen = sorted(records, key=lambda r: (r["source_label"], int(r["line_ref"])))[0]
+    return {
+        **chosen,
+        "outcome": "CONFLICT",
+        "internal_conflict": True,
+        "conflicting_outcomes": sorted({r["outcome"] for r in records}),
+        "all_refs": all_refs,
+    }
+
+
+def _check_revision_alignment(reviewed_rev: str | None, target_rev: str | None) -> str:
+    if not target_rev:
+        return "not_checked"
+    if not reviewed_rev:
+        return "missing_revision_needs_assessment"
+    a = reviewed_rev.strip().lower()
+    b = target_rev.strip().lower()
+    min_len = min(len(a), len(b))
+    if min_len >= 7 and (a.startswith(b) or b.startswith(a)):
+        return "matched"
+    return "revision_differs_needs_assessment"
+
+
+def _correlate_stage_opportunity(stage: str, opportunities: list[dict[str, Any]]) -> dict[str, Any] | None:
+    review_opps = [
+        o for o in opportunities
+        if o.get("review_facts") is not None
+        or str(o.get("stage") or "").lower() in {"spec_review", "plan_review", "product_experience", "pre_pr_review", "independent_review", "ui_review", "review"}
+    ]
+    for opp in review_opps:
+        ost = str(opp.get("stage") or "").lower()
+        oid = str(opp.get("id") or "").lower()
+        if stage == "pre_pr" and (ost in {"pre_pr_review", "pre_pr", "independent_review"} or "pre_pr" in oid or "reviewer" in oid):
+            return opp
+        if stage == "spec" and ("spec" in ost or "spec" in oid):
+            return opp
+        if stage == "plan" and ("plan" in ost or "plan" in oid):
+            return opp
+        if stage == "product_experience" and (ost in {"product_experience", "ui_review"} or "visual" in oid or "experience" in oid):
+            return opp
+        if stage == "independent_review" and ost == "independent_review":
+            return opp
+    return None
+
+
+def assess_work_package_review_records(
+    records: list[dict[str, Any]],
+    opportunities: list[dict[str, Any]],
+    *,
+    target_revision: str | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Apply Rules A/B/C deterministically across secondary review records and runtime opportunities."""
+    if not records:
+        return [], opportunities, []
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for rec in records:
+        grouped.setdefault(str(rec.get("review_stage") or "unknown"), []).append(rec)
+
+    assessments: list[dict[str, Any]] = []
+    conflicts: list[dict[str, Any]] = []
+    updated = [dict(o) for o in opportunities]
+
+    for stage in sorted(grouped):
+        sel = select_stage_review_record(grouped[stage])
+        opp = _correlate_stage_opportunity(stage, updated)
+        rev_status = _check_revision_alignment(sel.get("reviewed_revision"), target_revision)
+        internal_conf = bool(sel.get("internal_conflict"))
+        decl_outcome = sel["outcome"]
+        rt_status = opp.get("status") if opp is not None else None
+        rt_reason = opp.get("reason_code") if opp is not None else None
+
+        conflict_detected = internal_conf
+        if opp is not None and not internal_conf:
+            if rt_status == "M" and decl_outcome == "PASS":
+                conflict_detected = True
+            elif rt_status == "E" and decl_outcome in {"CHANGES_REQUIRED", "BLOCKED", "INSUFFICIENT"}:
+                conflict_detected = True
+
+        if conflict_detected:
+            # Rule B exclusively handles all conflicts; preserve runtime M untouched!
+            if opp is not None and rt_status == "E":
+                opp["status"] = "U"
+                opp["reason_code"] = "REVIEW_RECORD_CONFLICT"
+            elif opp is not None and rt_status == "U" and rt_reason in {"MISSING_VERDICT_OUTPUT", "APPROVAL_DENIED_NOT_EXECUTED", "REVIEW_COVERAGE_STALE_NEEDS_ASSESSMENT"}:
+                if internal_conf:
+                    opp["reason_code"] = "REVIEW_RECORD_CONFLICT"
+            conf_entry = {
+                "review_stage": stage,
+                "runtime_status": rt_status,
+                "runtime_reason_code": rt_reason,
+                "declared_outcome": decl_outcome,
+                "refs": sel.get("all_refs", []),
+            }
+            conflicts.append(conf_entry)
+            a_status, a_reason = "U", "REVIEW_RECORD_CONFLICT"
+        elif rt_status == "E" and decl_outcome == "PASS":
+            if rev_status in {"missing_revision_needs_assessment", "revision_differs_needs_assessment"}:
+                a_status, a_reason = "U", "REVISION_DIFFERS_NEEDS_ASSESSMENT"
+            else:
+                a_status, a_reason = "U", "DECLARED_RECORD_ONLY_SECONDARY"
+        elif decl_outcome == "PASS" and rt_status in {None, "U", "NA"}:
+            # Rule A: non-conflicting secondary PASS never promotes U/NA to E
+            if rev_status in {"missing_revision_needs_assessment", "revision_differs_needs_assessment"}:
+                a_status, a_reason = "U", "REVISION_DIFFERS_NEEDS_ASSESSMENT"
+            else:
+                a_status, a_reason = "U", "DECLARED_RECORD_ONLY_SECONDARY"
+        else:
+            a_status = "U"
+            a_reason = "DECLARED_RECORD_ONLY_SECONDARY"
+
+        assessments.append({
+            "review_stage": stage,
+            "record_id": sel["record_id"],
+            "outcome": decl_outcome,
+            "reviewed_revision": sel.get("reviewed_revision"),
+            "revision_status": rev_status,
+            "status": a_status,
+            "reason_code": a_reason,
+            "conflict_detected": conflict_detected,
+            "corroboration_level": "secondary_record",
+            "evidence_source": "declared_review_record",
+            "correlated_opportunity_id": opp.get("id") if opp is not None else None,
+            "refs": sel.get("all_refs", []),
+        })
+    return assessments, updated, conflicts

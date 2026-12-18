@@ -165,3 +165,21 @@ With `WP-E2-1` (Antigravity adapter & core analytics, PR `#15`) and `WP-E2-2` (C
 1. **Zero-Risk Immediate Offline Use (No Production Change Required):** Run `python3 -m agc_core trace` / `python3 -m agc_core analyze` directly from a tagged/merged checkout against explicit local traces — keeping production `v0.5.1-23d89fe` untouched.
 2. **Controlled Local Upgrade (When Explicitly Authorized):** After PR merge, cut a point release (e.g. `v0.6.0-<sha>`) preserving `v0.5.1-23d89fe` as rollback snapshot, keeping `Catalog v1`, central `skills-lock.json`, `GEMINI.md` / `AGENTS.md`, host permissions, and auth untouched.
 3. **Future Separate Work Packages (Unstarted):** `omp` trace adapter, Governance Overhead Benchmark (Section 7.1), `D3`, and `E1/E3` remain out of `E2-MVP` scope and require dedicated future authorization.
+
+
+---
+
+## 9. Phase 2A Additions
+
+Phase 2A extends passive, offline, stdlib-only analytics without changing host governance configs or adding background services:
+
+- **Review Truthfulness & Preflight Filtering (`agc_core/review_eval.py`):**
+  - `command_match` separates preflight commands (e.g., `omp usage`, `omp --help`, `codex --version`, `--dry-run`, `env`) and conditional wrapper prefixes before matching execution evidence, enforces negated-PASS protection (`no PASS`, `NOT PASS`, `blocked before PASS`, plus explicit `CHANGES_REQUIRED`/`FAIL` precedence over `PASS` in the same round), and outputs granular `review_facts` (`invocation_approval`, `execution_status`, `final_verdict`, `coverage_scope`) alongside `reviewer_audit_match` across multi-round audit trails.
+- **Exclusive Epistemic Partition & Codex `0.178.0` Trace Compatibility:**
+  - `summary.execution_breakdown` provides an exact partition of applicable (`A`) checks (`executed_passed + executed_failed + executed_unknown == E`, `M`, `U`, with `E + M + U == counts["A"]`).
+  - `agc_core/trace_adapter.py` handles Codex `0.178.0` `compacted` / `ContextCompaction` checkpoints (`CHECKPOINT`), multi-turn `turn_aborted` termination (`partial` when non-checkpoint turns remain), `guardian` auto-review sidecars (`session_role_hint="auto_review_sidecar"`), and `approval_denied` command/text errors without counting denied calls as executed reviews.
+- **Native MD + Skill Governance Mode:**
+  - Checkpacks and `analyze` / `analyze_trace` / `analyze_work_package` accept `analytics_governance_mode` (`auto`, `agc`, or `native_md`), keeping `resolved["governance_mode"]` untouched and suppressing legacy `agc resolve` / `agc lockfile` protocol failures when `native_md` applies. See [examples/analytics/example-native-md-checks.json](../examples/analytics/example-native-md-checks.json).
+- **Work-Package Multi-Session Aggregation (`analyze_work_package` & `--work-package`):**
+  - Aggregates primary, subagent, and reviewer/guardian sidecar traces for a work package while keeping sidecar token pools explicitly tracked (`session_token_pools`) rather than collapsed blindly.
+  - Enforces cross-session timestamp ordering (`timestamp_utc` required when comparing events from different `session_id`s, surfacing `"CROSS_SESSION_TIMESTAMP_MISSING"` otherwise) and ingests normalized `review-routing §5` / JSON / Markdown `--review-record` files with `--target-revision` alignment and conflict checks.
