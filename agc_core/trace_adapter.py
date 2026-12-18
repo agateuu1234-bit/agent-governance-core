@@ -1734,6 +1734,14 @@ def load_trace(
     raw_source = str(input_path)
     source_label = _redact_string(raw_source, active_home) if redact_paths else input_path.name
     session, events, truncated_records = _FORMAT_PARSERS[detected_fmt](records, source_label)
+    if session.get("session_id") == source_label:
+        sid_hash = hashlib.sha256(f"{sha256}:{str(input_path.resolve())}".encode("utf-8")).hexdigest()[:12]
+        unique_sid = f"{source_label}#{sid_hash}"
+        session = {**session, "session_id": unique_sid}
+        events = [
+            {**ev, "session_id": unique_sid} if ev.get("session_id") == source_label else ev
+            for ev in events
+        ]
 
     payload: dict[str, Any] = {
         "schema": TRACE_SCHEMA,

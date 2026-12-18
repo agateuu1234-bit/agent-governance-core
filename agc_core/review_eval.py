@@ -9,7 +9,7 @@ import re
 from typing import Any
 
 from .resolver import AgcBlockedError
-from .trace_adapter import is_approval_denied_text, is_conditional_shell_command
+from .trace_adapter import _strip_heredoc_bodies, is_approval_denied_text, is_conditional_shell_command
 
 _ENV_ASSIGN_RE = re.compile(r"^[a-z_][a-z0-9_]*=.*$")
 _NON_EXEC_UTILS = frozenset({
@@ -24,12 +24,30 @@ _REVIEW_EXEC_FLAG_PREFIXES = ("--mode=", "--agent=", "--model=")
 _VERDICT_LABEL_RE = re.compile(
     r"""(?ix)
     (?:
-        \b(?:final\s+verdict|verdict|outcome|result)\b\s*[:=\-]\s*
+        [*_`]*\b(?:final\s+verdict|verdict|outcome|result)\b[*_`]*\s*[:=\-]\s*[*_`]*
         | "(?:final_verdict|verdict|outcome)"\s*:\s*"
     )
-    \**\s*(PASS|CHANGES_REQUIRED|INSUFFICIENT|BLOCKED)\b
+    \s*(PASS|CHANGES_REQUIRED|INSUFFICIENT|BLOCKED)\b
     """
 )
+_KV_LINE_RE = re.compile(r"^\s*([A-Za-z][A-Za-z0-9 _/\-]+?)\s*:\s*(.+?)\s*$")
+_KV_KEY_MAP = {
+    "review": "review",
+    "stage": "review",
+    "tier/type": "tier_or_type",
+    "tier": "tier_or_type",
+    "reviewer requested": "reviewer_requested",
+    "runtime observed": "runtime_observed",
+    "outcome": "outcome",
+    "verdict": "outcome",
+    "rounds": "rounds",
+    "round": "round_number",
+    "timestamp": "record_timestamp",
+    "timestamp_utc": "record_timestamp",
+    "reviewed revision": "reviewed_revision",
+    "revision": "reviewed_revision",
+    "unresolved blockers": "unresolved_blockers",
+}
 _NEGATED_PASS_RE = re.compile(
     r"(?i)\b(?:not\s+a|not|no|never|without|failed\s+to|cannot|can't)\s+(?:be\s+)?PASS\b"
 )
@@ -57,7 +75,129 @@ def is_approval_denied_event(ev: dict[str, Any]) -> bool:
 
 
 def _split_top_level_segments(command: str) -> list[str]:
-    return [seg.strip() for seg in re.split(r"\s*(?:&&|\|\||\||;|\n)\s*", command) if seg.strip()]
+    segs: list[str] = []
+    buf: list[str] = []
+    in_sq = False
+    in_dq = False
+    esc = False
+    i = 0
+    n = len(command)
+    while i < n:
+        ch = command[i]
+        if esc:
+            buf.append(ch)
+            esc = False
+            i += 1
+            continue
+        if in_sq:
+            if ch == "'":
+                in_sq = False
+            buf.append(ch)
+            i += 1
+            continue
+        if in_dq:
+            if ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_dq = False
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "\\":
+            esc = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "'":
+            in_sq = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_dq = True
+            buf.append(ch)
+            i += 1
+            continue
+        if command.startswith("&&", i) or command.startswith("||", i):
+            part = "".join(buf).strip()
+            if part:
+                segs.append(part)
+            buf = []
+            i += 2
+            continue
+        if ch in {"|", ";", "\n"}:
+            part = "".join(buf).strip()
+            if part:
+                segs.append(part)
+            buf = []
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        segs.append(tail)
+    return segs
+
+
+def has_unverified_pipeline_exit(command: str | None) -> bool:
+    """Return True if command pipes top-level stdout/stderr without `set -o pipefail`."""
+    if not command or not command.strip():
+        return False
+    cleaned = _strip_heredoc_bodies(command)
+    in_sq = False
+    in_dq = False
+    esc = False
+    pipe_idx: int | None = None
+    i = 0
+    n = len(cleaned)
+    while i < n:
+        ch = cleaned[i]
+        if esc:
+            esc = False
+            i += 1
+            continue
+        if in_sq:
+            if ch == "'":
+                in_sq = False
+            i += 1
+            continue
+        if in_dq:
+            if ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_dq = False
+            i += 1
+            continue
+        if ch == "\\":
+            esc = True
+            i += 1
+            continue
+        if ch == "'":
+            in_sq = True
+            i += 1
+            continue
+        if ch == '"':
+            in_dq = True
+            i += 1
+            continue
+        if cleaned.startswith("||", i):
+            i += 2
+            continue
+        if ch == "|":
+            pipe_idx = i
+            break
+        i += 1
+    if pipe_idx is None:
+        return False
+    prefix = cleaned[:pipe_idx]
+    last_on = -1
+    for m in re.finditer(r"\bset\s+-[A-Za-z]*o\s+pipefail\b", prefix):
+        last_on = m.start()
+    last_off = -1
+    for m in re.finditer(r"\bset\s+\+[A-Za-z]*o\s+pipefail\b", prefix):
+        last_off = m.start()
+    return not (last_on != -1 and last_on > last_off)
 
 
 def _segment_is_preflight(seg: str, *, include_test_tools: bool = False) -> bool:
@@ -525,11 +665,14 @@ def evaluate_reviewer_audit_sequence(
         if latest_verdict == "AMBIGUOUS":
             return _opp(cid, title, stage, "U", "AMBIGUOUS_VERDICT_OUTPUT", latest_ref, review_facts=facts)
         if latest_verdict != "PASS":
-            if is_conditional_shell_command(str(latest.get("command") or "")):
+            cmd_txt = str(latest.get("command") or "")
+            if is_conditional_shell_command(cmd_txt) or has_unverified_pipeline_exit(cmd_txt):
                 return _opp(cid, title, stage, "U", "CONDITIONAL_SHELL_EXIT_UNVERIFIED", latest_ref, review_facts=facts)
             return _opp(cid, title, stage, "U", "MISSING_VERDICT_OUTPUT", latest_ref, review_facts=facts)
-    elif rule.get("require_exit_zero") and is_conditional_shell_command(str(latest.get("command") or "")):
-        return _opp(cid, title, stage, "U", "CONDITIONAL_SHELL_EXIT_UNVERIFIED", latest_ref, review_facts=facts)
+    elif rule.get("require_exit_zero"):
+        cmd_txt = str(latest.get("command") or "")
+        if is_conditional_shell_command(cmd_txt) or has_unverified_pipeline_exit(cmd_txt):
+            return _opp(cid, title, stage, "U", "CONDITIONAL_SHELL_EXIT_UNVERIFIED", latest_ref, review_facts=facts)
 
     writes = observed.get("files_written") or []
     edits_after, after_paths, write_order_ok = _check_edits_after(latest, writes, regressed_sessions=reg)
@@ -620,28 +763,43 @@ def _normalize_record_dict(raw: dict[str, Any], *, source_label: str, line_ref: 
     stage = normalize_review_stage(norm_stage_input)
     rev_raw = _pick_str_field(raw, ("reviewed_revision", "revision", "sha"), source_label=source_label, line_ref=line_ref, field_name="reviewed_revision")
     rev = _extract_sha(rev_raw or raw_stage)
-    rec_ts = raw.get("record_timestamp") or raw.get("timestamp_utc") or raw.get("timestamp")
-    ts_str = str(rec_ts).strip() if parse_iso_utc(rec_ts) else None
+    rec_ts = _pick_str_field(raw, ("record_timestamp", "timestamp_utc", "timestamp"), source_label=source_label, line_ref=line_ref, field_name="record_timestamp")
+    ts_str = rec_ts if (rec_ts and parse_iso_utc(rec_ts)) else None
+    for rk in ("round_number", "rounds_used", "rounds"):
+        if rk in raw and raw[rk] is not None:
+            rval = raw[rk]
+            if not ((isinstance(rval, int) and not isinstance(rval, bool)) or isinstance(rval, str)):
+                raise AgcBlockedError("CORRUPT_REVIEW_RECORD", detail=f"Field '{rk}' must be int or str in {source_label}:{line_ref}")
     rounds_raw = raw.get("round_number") if raw.get("round_number") is not None else raw.get("rounds_used") or raw.get("rounds")
     rounds_int = _extract_round_num(rounds_raw)
     tier_raw = _pick_str_field(raw, ("tier_or_type", "tier"), source_label=source_label, line_ref=line_ref, field_name="tier_or_type") or "unknown"
+    record_id = _pick_str_field(raw, ("record_id",), source_label=source_label, line_ref=line_ref, field_name="record_id")
+    reviewer_req = _pick_str_field(raw, ("reviewer_requested", "reviewer"), source_label=source_label, line_ref=line_ref, field_name="reviewer_requested")
+    runtime_obs = _pick_str_field(raw, ("runtime_observed",), source_label=source_label, line_ref=line_ref, field_name="runtime_observed")
+    unres = raw.get("unresolved_blockers")
+    if unres is not None:
+        if isinstance(unres, bool) or not (
+            isinstance(unres, (str, int))
+            or (isinstance(unres, list) and all(isinstance(x, str) for x in unres))
+        ):
+            raise AgcBlockedError("CORRUPT_REVIEW_RECORD", detail=f"Field 'unresolved_blockers' has invalid type in {source_label}:{line_ref}")
     outcome = _normalize_outcome(raw_outcome)
     if outcome not in _VALID_RECORD_OUTCOMES:
         raise AgcBlockedError("CORRUPT_REVIEW_RECORD", detail=f"Invalid review outcome in {source_label}")
     digest = hashlib.sha256(f"{source_label}:{line_ref}:{raw_stage}:{outcome}:{rev}".encode("utf-8")).hexdigest()[:12]
     return {
-        "record_id": str(raw.get("record_id") or f"rr-{digest}"),
+        "record_id": record_id or f"rr-{digest}",
         "review_stage": stage,
         "raw_stage_label": raw_stage,
         "reviewed_revision": rev,
         "record_timestamp": ts_str,
         "round_number": rounds_int,
         "tier_or_type": tier_raw,
-        "reviewer_requested": raw.get("reviewer_requested") or raw.get("reviewer"),
-        "runtime_observed": raw.get("runtime_observed"),
+        "reviewer_requested": reviewer_req,
+        "runtime_observed": runtime_obs,
         "outcome": outcome,
         "rounds_used": rounds_int,
-        "unresolved_blockers": raw.get("unresolved_blockers"),
+        "unresolved_blockers": unres,
         "evidence_source": "declared_review_record",
         "corroboration_level": "secondary_record",
         "source_label": source_label,
@@ -653,38 +811,20 @@ def _parse_routing_kv_blocks(lines: list[str], source_label: str) -> list[dict[s
     records: list[dict[str, Any]] = []
     cur: dict[str, Any] = {}
     start_line = 1
-    kv_re = re.compile(r"^\s*([A-Za-z][A-Za-z0-9 _/\-]+?)\s*:\s*(.+?)\s*$")
-    key_map = {
-        "review": "review",
-        "stage": "review",
-        "tier/type": "tier_or_type",
-        "tier": "tier_or_type",
-        "reviewer requested": "reviewer_requested",
-        "runtime observed": "runtime_observed",
-        "outcome": "outcome",
-        "verdict": "outcome",
-        "rounds": "rounds",
-        "round": "round_number",
-        "timestamp": "record_timestamp",
-        "timestamp_utc": "record_timestamp",
-        "reviewed revision": "reviewed_revision",
-        "revision": "reviewed_revision",
-        "unresolved blockers": "unresolved_blockers",
-    }
 
     def flush() -> None:
         if "review" in cur and ("outcome" in cur or "tier_or_type" in cur):
             records.append(_normalize_record_dict(cur, source_label=source_label, line_ref=start_line))
 
     for ln, line in enumerate(lines, 1):
-        m = kv_re.match(line)
+        m = _KV_LINE_RE.match(line)
         if not m:
             if line.strip().startswith("```") and cur:
                 flush()
                 cur = {}
             continue
         k_norm = m.group(1).strip().lower()
-        mapped = key_map.get(k_norm)
+        mapped = _KV_KEY_MAP.get(k_norm)
         if not mapped:
             continue
         if mapped == "review":
@@ -735,7 +875,18 @@ def _parse_markdown_review_tables(lines: list[str], source_label: str) -> list[d
                 any(k in h for k in ("outcome", "result", "结论", "结果")) for h in headers
             )
             j = idx + 2
-            while j < len(lines) and lines[j].strip() and "|" in lines[j]:
+            while j < len(lines) and lines[j].strip():
+                line_j = lines[j]
+                if "|" not in line_j:
+                    s_j = line_j.strip()
+                    m_kv = _KV_LINE_RE.match(line_j)
+                    starts_kv = bool(m_kv and _KV_KEY_MAP.get(m_kv.group(1).strip().lower()) == "review")
+                    if is_rev_tbl and not starts_kv and not s_j.startswith(("#", "```", ">", "---", "***", "___")):
+                        raise AgcBlockedError(
+                            "CORRUPT_REVIEW_RECORD",
+                            detail=f"Malformed Markdown review table row missing '|' in {source_label}:{j + 1}",
+                        )
+                    break
                 if is_rev_tbl:
                     cells = _split_md_table_row(lines[j])
                     if len(cells) != len(headers):
@@ -813,12 +964,9 @@ def select_stage_review_record(records: list[dict[str, Any]]) -> dict[str, Any]:
     parsed_ts = [parse_iso_utc(r.get("record_timestamp")) for r in records]
     revs = {str(r.get("reviewed_revision") or "").lower() for r in records}
     same_rev = len(revs) == 1 and "" not in revs
-    if all(t is not None for t in parsed_ts):
-        if len(set(parsed_ts)) == len(records) or (
-            same_rev and len({(t, r.get("round_number") or 0) for t, r in zip(parsed_ts, records)}) == len(records)
-        ):
-            idx_max = max(range(len(records)), key=lambda i: (parsed_ts[i], int(records[i].get("round_number") or 0)))  # type: ignore[index]
-            return {**records[idx_max], "internal_conflict": False, "all_refs": all_refs}
+    if all(t is not None for t in parsed_ts) and len(set(parsed_ts)) == len(records):
+        idx_max = max(range(len(records)), key=lambda i: parsed_ts[i])  # type: ignore[index]
+        return {**records[idx_max], "internal_conflict": False, "all_refs": all_refs}
 
     rounds = [r.get("round_number") for r in records]
     if same_rev and all(isinstance(rn, int) for rn in rounds) and len(set(rounds)) == len(records):

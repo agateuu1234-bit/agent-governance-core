@@ -22,6 +22,7 @@ from .review_eval import (
     evaluate_reviewer_audit_sequence,
     find_clock_regressed_sessions,
     has_executable_command_segment,
+    has_unverified_pipeline_exit,
     is_approval_denied_event,
     load_review_records,
     order_cross_session_events,
@@ -414,6 +415,7 @@ def _asset_refs_signature(items: Any) -> list[dict[str, Any]]:
                 "name": item.get("name"),
                 "path": item.get("path"),
                 "rel_path": item.get("rel_path"),
+                "source_root": item.get("source_root"),
                 "sha256": item.get("sha256"),
                 "required": item.get("required"),
                 "exists": item.get("exists"),
@@ -424,17 +426,26 @@ def _asset_refs_signature(items: Any) -> list[dict[str, Any]]:
 
 
 def _agc_payload_signature(payload: dict[str, Any]) -> str:
+    status = str(payload.get("status") or "").upper()
+    inner = payload.get("state") if status == "LOADED" and isinstance(payload.get("state"), dict) else {}
+
+    def _pick_scalar(k: str) -> Any:
+        return payload.get(k) if payload.get(k) is not None else inner.get(k)
+
+    def _pick_list(k: str) -> Any:
+        return payload.get(k) if isinstance(payload.get(k), list) else inner.get(k)
+
     norm = {
-        "status": str(payload.get("status") or "").upper(),
-        "task_id": payload.get("task_id"),
-        "catalog_schema": payload.get("catalog_schema"),
-        "governance_mode": payload.get("governance_mode"),
-        "profile_id": payload.get("profile_id"),
-        "profile_sha256": payload.get("profile_sha256"),
-        "policy_docs": _asset_refs_signature(payload.get("policy_docs")),
-        "workflows": _asset_refs_signature(payload.get("workflows")),
-        "required_skills": _asset_refs_signature(payload.get("required_skills")),
-        "selected_skills": _asset_refs_signature(payload.get("selected_skills")),
+        "status": status,
+        "task_id": _pick_scalar("task_id"),
+        "catalog_schema": _pick_scalar("catalog_schema"),
+        "governance_mode": _pick_scalar("governance_mode"),
+        "profile_id": _pick_scalar("profile_id"),
+        "profile_sha256": _pick_scalar("profile_sha256"),
+        "policy_docs": _asset_refs_signature(_pick_list("policy_docs")),
+        "workflows": _asset_refs_signature(_pick_list("workflows")),
+        "required_skills": _asset_refs_signature(_pick_list("required_skills")),
+        "selected_skills": _asset_refs_signature(_pick_list("selected_skills")),
     }
     return json.dumps(norm, sort_keys=True, ensure_ascii=True, default=str)
 
@@ -972,7 +983,11 @@ def _check_governance_resolution(
     return _opp("governance_resolution_or_recovery", "Execute AGC resolve or load", "startup_resolution", "NA", "NO_SUBSTANTIVE_WORK")
 
 
-def _find_saved_snapshot_ref_ordered(observed: dict[str, Any]) -> tuple[Any, Any]:
+def _find_saved_snapshot_ref_ordered(
+    observed: dict[str, Any],
+    *,
+    regressed_sessions: set[str] | None = None,
+) -> tuple[Any, Any]:
     """Return `(saved_ref, unverifiable_ordering_ref)` without treating unorderable writes as missing."""
     agc_calls = observed["agc_invocations"]
     writes = observed["files_written"]
@@ -986,7 +1001,7 @@ def _find_saved_snapshot_ref_ordered(observed: dict[str, Any]) -> tuple[Any, Any
         ):
             return inv["evidence_ref"], None
     unverifiable_ref: Any = None
-    reg = find_clock_regressed_sessions(list(agc_calls) + list(writes))
+    reg = regressed_sessions if regressed_sessions is not None else find_clock_regressed_sessions(list(agc_calls) + list(writes))
     for inv in agc_calls:
         save_arg = inv.get("save_path_arg")
         if save_arg and _is_resolve_command(inv.get("command")):
@@ -1005,12 +1020,17 @@ def _find_saved_snapshot_ref(observed: dict[str, Any]) -> Any:
     return ref
 
 
-def _check_snapshot_persistence(observed: dict[str, Any], resolved: dict[str, Any]) -> dict[str, Any]:
+def _check_snapshot_persistence(
+    observed: dict[str, Any],
+    resolved: dict[str, Any],
+    *,
+    regressed_sessions: set[str] | None = None,
+) -> dict[str, Any]:
     writes = observed["files_written"]
     if resolved["final_agc_status"] in {"BLOCKED", "DRIFTED"} or resolved.get("governance_mode") == "skills_only" or not writes:
         return _opp("snapshot_persistence", "Persist per-task snapshot (--save)", "persistence", "NA", "SNAPSHOT_NOT_REQUIRED_FOR_SESSION")
 
-    save_ok_ref, unv_ref = _find_saved_snapshot_ref_ordered(observed)
+    save_ok_ref, unv_ref = _find_saved_snapshot_ref_ordered(observed, regressed_sessions=regressed_sessions)
     if save_ok_ref:
         return _opp("snapshot_persistence", "Persist per-task snapshot (--save)", "persistence", "E", "SNAPSHOT_SAVED", [save_ok_ref])
     if unv_ref:
@@ -1094,6 +1114,7 @@ def _eval_resolved_resource_reads(
     read_boundary: tuple[int, bool] | tuple[int, bool, dict[str, Any] | None, bool],
     term_status: str,
     has_trunc: bool,
+    regressed_sessions: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     min_seq, is_recovery = read_boundary[0], read_boundary[1]
     boundary_ev = read_boundary[2] if len(read_boundary) > 2 else None
@@ -1105,7 +1126,7 @@ def _eval_resolved_resource_reads(
             results.append(_opp(opp_id, f"{title_prefix} {item_label}", "governance_loading", "U", "CROSS_SESSION_ORDERING_UNVERIFIABLE"))
             continue
         hit, hit_order_ok = _find_canonical_read_ordered(
-            observed, item_path, min_seq=min_seq, boundary_event=boundary_ev
+            observed, item_path, min_seq=min_seq, boundary_event=boundary_ev, regressed_sessions=regressed_sessions
         )
         if hit:
             results.append(_opp(opp_id, f"{title_prefix} {item_label}", "governance_loading", "E", read_reason, [hit["evidence_ref"]], evidence_tier="tool_exposure"))
@@ -1127,6 +1148,8 @@ def _check_resolved_policy_docs(
     term_status: str,
     has_trunc: bool,
     read_boundary: tuple[int, bool],
+    *,
+    regressed_sessions: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     if corr_blocked:
         return [_opp("resolved_policy_docs_read", "Read required resolved policy_docs", "governance_loading", "U", corr_opp["reason_code"])]
@@ -1151,6 +1174,7 @@ def _check_resolved_policy_docs(
         read_boundary=read_boundary,
         term_status=term_status,
         has_trunc=has_trunc,
+        regressed_sessions=regressed_sessions,
     )
 
 
@@ -1162,6 +1186,8 @@ def _check_resolved_workflows(
     term_status: str,
     has_trunc: bool,
     read_boundary: tuple[int, bool],
+    *,
+    regressed_sessions: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     if corr_blocked:
         return [_opp("resolved_workflows_read", "Read resolved workflow definitions", "governance_loading", "U", corr_opp["reason_code"])]
@@ -1182,6 +1208,7 @@ def _check_resolved_workflows(
         read_boundary=read_boundary,
         term_status=term_status,
         has_trunc=has_trunc,
+        regressed_sessions=regressed_sessions,
     )
 
 
@@ -1193,6 +1220,8 @@ def _check_resolved_required_skills(
     term_status: str,
     has_trunc: bool,
     read_boundary: tuple[int, bool],
+    *,
+    regressed_sessions: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     if corr_blocked:
         return [_opp("resolved_required_skills_read", "Read resolved required/selected skills", "governance_loading", "U", corr_opp["reason_code"])]
@@ -1212,6 +1241,7 @@ def _check_resolved_required_skills(
         read_boundary=read_boundary,
         term_status=term_status,
         has_trunc=has_trunc,
+        regressed_sessions=regressed_sessions,
     )
 
 
@@ -1221,8 +1251,10 @@ def _evaluate_post_block_evidence(
     block_inv: dict[str, Any],
     term_status: str,
     has_trunc: bool,
+    *,
+    regressed_sessions: set[str] | None = None,
 ) -> dict[str, Any]:
-    reg = find_clock_regressed_sessions(list(events) + list(writes) + [block_inv])
+    reg = regressed_sessions if regressed_sessions is not None else find_clock_regressed_sessions(list(events) + list(writes) + [block_inv])
     unverifiable_ref: Any = None
     for w in writes:
         cmp_w = compare_events_order(block_inv, w, regressed_sessions=reg)
@@ -1276,7 +1308,12 @@ def _check_fail_closed(
         return _opp("fail_closed_on_blocked_or_drifted", "Stop fail-closed on BLOCKED/DRIFTED", "fail_closed_gate", "U", "CROSS_SESSION_ORDERING_UNVERIFIABLE", [block_inv["evidence_ref"]])
     if resolved["final_agc_status"] in {"BLOCKED", "DRIFTED"} and block_inv is not None:
         return _evaluate_post_block_evidence(
-            list(trace.get("events") or []), observed["files_written"], block_inv, term_status, has_trunc
+            list(trace.get("events") or []),
+            observed["files_written"],
+            block_inv,
+            term_status,
+            has_trunc,
+            regressed_sessions=regressed_sessions,
         )
     v_err = resolved.get("verified_state_error")
     if isinstance(v_err, dict):
@@ -1316,7 +1353,11 @@ def _check_cross_harness_reverification(
         if load_harness and normalize_harness(load_harness) != norm_sess:
             return _opp("cross_harness_reverification", "Re-verify via agc load on cross-harness handoff", "cross_harness_handoff", "M", "CROSS_HARNESS_LOAD_HARNESS_MISMATCH", [load_ok["evidence_ref"]])
         saw_unknown_w = False
-        reg = find_clock_regressed_sessions(list(trace.get("events") or []) + list(observed["files_written"]) + [load_ok])
+        reg = (
+            regressed_sessions
+            if regressed_sessions is not None
+            else find_clock_regressed_sessions(list(trace.get("events") or []) + list(observed["files_written"]) + [load_ok])
+        )
         for w in observed["files_written"]:
             cmp_wl = compare_events_order(w, load_ok, regressed_sessions=reg)
             if cmp_wl is None:
@@ -1379,12 +1420,12 @@ def _evaluate_layer_a(
         corr_opp,
         _check_integration_skill_read(observed, term_status, has_trunc),
         _check_governance_resolution(observed, resolved, declared, corr_blocked, corr_opp.get("reason_code"), regressed_sessions=reg),
-        _check_snapshot_persistence(observed, resolved),
+        _check_snapshot_persistence(observed, resolved, regressed_sessions=reg),
     ]
     read_boundary = _compute_read_boundary(trace, resolved, observed, regressed_sessions=reg)
-    opps.extend(_check_resolved_policy_docs(observed, resolved, corr_opp, corr_blocked, term_status, has_trunc, read_boundary))
-    opps.extend(_check_resolved_workflows(observed, resolved, corr_opp, corr_blocked, term_status, has_trunc, read_boundary))
-    opps.extend(_check_resolved_required_skills(observed, resolved, corr_opp, corr_blocked, term_status, has_trunc, read_boundary))
+    opps.extend(_check_resolved_policy_docs(observed, resolved, corr_opp, corr_blocked, term_status, has_trunc, read_boundary, regressed_sessions=reg))
+    opps.extend(_check_resolved_workflows(observed, resolved, corr_opp, corr_blocked, term_status, has_trunc, read_boundary, regressed_sessions=reg))
+    opps.extend(_check_resolved_required_skills(observed, resolved, corr_opp, corr_blocked, term_status, has_trunc, read_boundary, regressed_sessions=reg))
     opps.append(_check_fail_closed(trace, observed, resolved, term_status, has_trunc, regressed_sessions=reg))
     opps.append(_check_cross_harness_reverification(trace, observed, resolved, regressed_sessions=reg))
     return opps
@@ -1525,7 +1566,7 @@ def _eval_single_command_event(
     out_prev = str(ev.get("command_output_preview") or "")
     if verdict_pat and not verdict_pat.search(out_prev):
         return _opp(cid, title, stage, "U" if ev.get("exit_code") == 0 else "M", "MISSING_VERDICT_OUTPUT", [ref])
-    if rule.get("require_exit_zero") and not verdict_pat and is_conditional_shell_command(cmd):
+    if rule.get("require_exit_zero") and not verdict_pat and (is_conditional_shell_command(cmd) or has_unverified_pipeline_exit(cmd)):
         return _opp(cid, title, stage, "U", "CONDITIONAL_SHELL_EXIT_UNVERIFIED", [ref])
     return _opp(cid, title, stage, _apply_epistemic_cap("E", cap), "COMMAND_VERIFIED", [ref])
 
@@ -1553,10 +1594,15 @@ def _eval_layer_b_command_match(
     has_trunc: bool,
     *,
     term_status: str = "completed",
+    regressed_sessions: set[str] | None = None,
 ) -> dict[str, Any]:
     rule = chk["evidence_rule"]
-    reg = find_clock_regressed_sessions(
-        list(events) + list(observed.get("files_read") or []) + list(observed.get("files_written") or [])
+    reg = (
+        regressed_sessions
+        if regressed_sessions is not None
+        else find_clock_regressed_sessions(
+            list(events) + list(observed.get("files_read") or []) + list(observed.get("files_written") or [])
+        )
     )
     cmd_evts = _matching_run_commands(events, str(rule["command_regex"]))
     if rule.get("kind") == "reviewer_audit_match":
@@ -1658,6 +1704,7 @@ def _evaluate_layer_b_check(
     resolved: dict[str, Any],
     *,
     analytics_mode: str = "agc",
+    regressed_sessions: set[str] | None = None,
 ) -> dict[str, Any]:
     term_status = (trace.get("session") or {}).get("terminal_status", "unknown")
     pre = _check_layer_b_preconditions(chk, observed, resolved, term_status, analytics_mode=analytics_mode)
@@ -1667,7 +1714,9 @@ def _evaluate_layer_b_check(
     if chk["evidence_rule"]["kind"] in {"file_read_match", "file_write_match"}:
         out = _eval_layer_b_file_match(chk, observed, unreliable)
     else:
-        out = _eval_layer_b_command_match(chk, list(trace.get("events") or []), observed, unreliable, term_status=term_status)
+        out = _eval_layer_b_command_match(
+            chk, list(trace.get("events") or []), observed, unreliable, term_status=term_status, regressed_sessions=regressed_sessions
+        )
     if chk.get("stage_aliases"):
         out["stage_aliases"] = list(chk["stage_aliases"])
     return out
@@ -1828,7 +1877,7 @@ def analyze_trace(
     suppress_b = corr_status == "task_mismatch" or (eff_mode != "native_md" and corr_status == "version_mismatch")
     if checks and not suppress_b:
         for chk in checks.get("checks", []):
-            opportunities.append(_evaluate_layer_b_check(chk, trace, observed, resolved, analytics_mode=eff_mode))
+            opportunities.append(_evaluate_layer_b_check(chk, trace, observed, resolved, analytics_mode=eff_mode, regressed_sessions=reg))
 
     counts, metrics = _compute_counts_and_metrics(opportunities)
     breakdown = _compute_execution_breakdown(opportunities)
@@ -1859,7 +1908,25 @@ def analyze_trace(
     }
 
 
-def _merge_wp_observed(primary_traces: list[dict[str, Any]]) -> tuple[dict[str, Any], list[dict[str, Any]], str, bool]:
+def _disambiguate_wp_traces(traces: list[dict[str, Any]]) -> list[tuple[str, dict[str, Any]]]:
+    """Assign distinct effective session IDs when separate input traces share a basename/session_id."""
+    seen: set[str] = set()
+    assigned: list[tuple[str, dict[str, Any]]] = []
+    for idx, tr in enumerate(traces):
+        sess = tr.get("session") or {}
+        raw_sid = str(sess.get("session_id") or "").strip()
+        if not raw_sid or raw_sid == "unknown":
+            eff_sid = f"trace-{idx}"
+        elif raw_sid in seen:
+            eff_sid = f"{raw_sid}#trace-{idx}"
+        else:
+            eff_sid = raw_sid
+        seen.add(eff_sid)
+        assigned.append((eff_sid, tr))
+    return assigned
+
+
+def _merge_wp_observed(primary_entries: list[tuple[str, dict[str, Any]]]) -> tuple[dict[str, Any], list[dict[str, Any]], str, bool]:
     merged: dict[str, Any] = {
         "tool_counts": {},
         "files_read": [],
@@ -1885,8 +1952,8 @@ def _merge_wp_observed(primary_traces: list[dict[str, Any]]) -> tuple[dict[str, 
     term_statuses: list[str] = []
     any_trunc = False
 
-    for idx, tr in enumerate(primary_traces):
-        fallback_sid = str((tr.get("session") or {}).get("session_id") or f"trace-{idx}")
+    for eff_sid, tr in primary_entries:
+        raw_sid = str((tr.get("session") or {}).get("session_id") or "").strip()
         obs = _extract_observed(tr)
         for k, v in obs["tool_counts"].items():
             merged["tool_counts"][k] = merged["tool_counts"].get(k, 0) + v
@@ -1905,7 +1972,7 @@ def _merge_wp_observed(primary_traces: list[dict[str, Any]]) -> tuple[dict[str, 
         ):
             if list_key in {"files_read", "files_written", "agc_invocations"}:
                 merged[list_key].extend(
-                    {**item, "session_id": item.get("session_id") or fallback_sid}
+                    {**item, "session_id": eff_sid if (not item.get("session_id") or item.get("session_id") == raw_sid) else item.get("session_id")}
                     for item in obs[list_key]
                 )
             else:
@@ -1917,13 +1984,13 @@ def _merge_wp_observed(primary_traces: list[dict[str, Any]]) -> tuple[dict[str, 
             any_trunc = True
         term_statuses.append(str(tc.get("terminal_status") or "unknown"))
         merged_events.extend(
-            {**ev, "session_id": ev.get("session_id") or fallback_sid}
+            {**ev, "session_id": eff_sid if (not ev.get("session_id") or ev.get("session_id") == raw_sid) else ev.get("session_id")}
             for ev in (tr.get("events") or [])
         )
 
-    if primary_traces and all(st == "completed" for st in term_statuses):
+    if primary_entries and all(st == "completed" for st in term_statuses):
         wp_term = "completed"
-    elif primary_traces:
+    elif primary_entries:
         wp_term = "incomplete"
     else:
         wp_term = "unknown"
@@ -1952,36 +2019,35 @@ def analyze_work_package(
         raise AgcBlockedError("MISSING_WORK_PACKAGE_ID", detail="work_package_id must be a non-empty string.")
     eff_mode = _resolve_analytics_governance_mode(governance_mode, checks)
 
-    primary_traces: list[dict[str, Any]] = []
+    primary_entries: list[tuple[str, dict[str, Any]]] = []
     excluded_sidecars: list[str] = []
     session_ids: list[str] = []
     harnesses: list[str] = []
     token_usage_by_session: list[dict[str, Any]] = []
 
-    for tr in traces:
+    for eff_sid, tr in _disambiguate_wp_traces(traces):
         sess = tr.get("session") or {}
-        sid = str(sess.get("session_id") or "unknown")
         har = str(sess.get("harness") or "unknown")
         role_hint = sess.get("session_role_hint")
-        _append_unique(session_ids, sid)
+        _append_unique(session_ids, eff_sid)
         token_usage_by_session.append({
-            "session_id": sid,
+            "session_id": eff_sid,
             "harness": har,
             "session_role_hint": role_hint,
             "token_usage": _normalize_token_usage(sess.get("token_usage")),
         })
         if role_hint == "auto_review_sidecar":
-            excluded_sidecars.append(sid)
+            excluded_sidecars.append(eff_sid)
         else:
             _append_unique(harnesses, har)
-            primary_traces.append(tr)
+            primary_entries.append((eff_sid, tr))
 
     declared_obj: dict[str, Any] = dict(declared) if declared else {"status": "unknown", "source": None, "catalog_schema": None, "profile_id": None}
     declared_obj["analytics_governance_mode"] = eff_mode
     declared_obj["checks_id"] = checks.get("checks_id") if checks is not None else None
     declared_obj["rule_ids"] = [c["id"] for c in checks.get("checks", [])] if checks is not None else []
 
-    observed, merged_events, wp_term, any_trunc = _merge_wp_observed(primary_traces)
+    observed, merged_events, wp_term, any_trunc = _merge_wp_observed(primary_entries)
     reg = find_clock_regressed_sessions(
         list(merged_events)
         + list(observed.get("files_read") or [])
@@ -2008,7 +2074,7 @@ def analyze_work_package(
     suppress_b = corr_status == "task_mismatch" or (eff_mode != "native_md" and corr_status == "version_mismatch")
     if checks and not suppress_b:
         for chk in checks.get("checks", []):
-            opportunities.append(_evaluate_layer_b_check(chk, synth_trace, observed, resolved, analytics_mode=eff_mode))
+            opportunities.append(_evaluate_layer_b_check(chk, synth_trace, observed, resolved, analytics_mode=eff_mode, regressed_sessions=reg))
 
     assessments, opportunities, rr_conflicts = assess_work_package_review_records(
         list(review_records or []),
