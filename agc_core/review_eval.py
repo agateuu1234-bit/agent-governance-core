@@ -12,7 +12,10 @@ from .resolver import AgcBlockedError
 from .trace_adapter import is_approval_denied_text, is_conditional_shell_command
 
 _ENV_ASSIGN_RE = re.compile(r"^[a-z_][a-z0-9_]*=.*$")
-_NON_EXEC_UTILS = frozenset({"echo", "printf", "true", "false", ":"})
+_NON_EXEC_UTILS = frozenset({
+    "echo", "printf", "true", "false", ":",
+    "cat", "head", "tail", "grep", "rg", "wc", "cut", "sort", "uniq", "tr", "sed", "awk", "tee",
+})
 _PREFLIGHT_SUBCMDS = frozenset({"--version", "-v", "--help", "-h", "usage", "models", "config", "agents"})
 _TOOL_PREFLIGHT_FLAGS = frozenset({"--version", "-version", "--help", "-h", "-showsdks"})
 _REVIEW_EXEC_FLAG_TOKENS = frozenset({"--print", "-p", "--mode", "--agent", "--model", "-m"})
@@ -54,7 +57,7 @@ def is_approval_denied_event(ev: dict[str, Any]) -> bool:
 
 
 def _split_top_level_segments(command: str) -> list[str]:
-    return [seg.strip() for seg in re.split(r"\s*(?:&&|\|\||;|\n)\s*", command) if seg.strip()]
+    return [seg.strip() for seg in re.split(r"\s*(?:&&|\|\||\||;|\n)\s*", command) if seg.strip()]
 
 
 def _segment_is_preflight(seg: str, *, include_test_tools: bool = False) -> bool:
@@ -140,7 +143,10 @@ def extract_review_verdict(
         return "UNKNOWN", "missing_verdict_output"
     labeled = list(_VERDICT_LABEL_RE.finditer(text))
     if labeled:
-        return labeled[-1].group(1).upper(), "explicit_verdict_label"
+        unique_labeled = {m.group(1).upper() for m in labeled}
+        if len(unique_labeled) == 1:
+            return next(iter(unique_labeled)), "explicit_verdict_label"
+        return "AMBIGUOUS", "conflicting_verdict_labels"
 
     scrubbed = _NEGATED_PASS_RE.sub(" ", text)
     found: list[str] = [name for name, pat in _TOKEN_PATTERNS.items() if pat.search(scrubbed)]
@@ -220,7 +226,11 @@ def compare_events_order(
     return -1 if dt_a < dt_b else 1
 
 
-def order_cross_session_events(events: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], bool]:
+def order_cross_session_events(
+    events: list[dict[str, Any]],
+    *,
+    regressed_sessions: set[str] | None = None,
+) -> tuple[list[dict[str, Any]], bool]:
     """Sort events chronologically while enforcing within-session seq vs timestamp consistency."""
     if len(events) <= 1:
         return list(events), True
@@ -229,6 +239,8 @@ def order_cross_session_events(events: list[dict[str, Any]]) -> tuple[list[dict[
         by_sess.setdefault(str(ev.get("session_id") or ""), []).append(ev)
     if len(by_sess) <= 1:
         return sorted(events, key=lambda e: int(e.get("seq") or 0)), True
+    if regressed_sessions and any(sid in regressed_sessions for sid in by_sess if sid):
+        return list(events), False
 
     parsed: list[tuple[datetime, int, dict[str, Any]]] = []
     seen_ts: dict[datetime, str] = {}
@@ -392,10 +404,15 @@ def evaluate_reviewer_audit_sequence(
         }
         return _opp(cid, title, stage, st, rc, [], review_facts=facts)
 
+    reg = (
+        regressed_sessions
+        if regressed_sessions is not None
+        else find_clock_regressed_sessions(list(observed.get("files_read") or []) + list(observed.get("files_written") or []) + list(matched))
+    )
     denied_runs_raw = [ev for ev in matched if is_approval_denied_event(ev)]
     non_denied_raw = [ev for ev in matched if not is_approval_denied_event(ev)]
-    ordered_non_denied, order_ok = order_cross_session_events(non_denied_raw)
-    ordered_all, all_order_ok = order_cross_session_events(matched)
+    ordered_non_denied, order_ok = order_cross_session_events(non_denied_raw, regressed_sessions=reg)
+    ordered_all, all_order_ok = order_cross_session_events(matched, regressed_sessions=reg)
 
     def _det_key(e: dict[str, Any]) -> tuple[str, int, str]:
         return (str(e.get("session_id") or ""), int(e.get("seq") or 0), str(e.get("evidence_ref") or ""))
@@ -485,9 +502,8 @@ def evaluate_reviewer_audit_sequence(
             return _opp(cid, title, stage, "U", "TRUNCATED_OR_INCOMPLETE_TRACE", latest_ref, review_facts=facts)
         return _opp(cid, title, stage, "M", "COMMAND_EXECUTION_FAILED", latest_ref, review_facts=facts)
 
-    reg = regressed_sessions if regressed_sessions is not None else find_clock_regressed_sessions(
-        list(observed.get("files_read") or []) + list(observed.get("files_written") or []) + list(cmd_evts)
-    )
+    writes = observed.get("files_written") or []
+    edits_after, after_paths, write_order_ok = _check_edits_after(latest, writes, regressed_sessions=reg)
     if pre_read_pat is not None:
         has_pre, pre_order_ok = _has_pre_read_before(latest, observed.get("files_read") or [], pre_read_pat, regressed_sessions=reg)
         if not pre_order_ok:
@@ -689,21 +705,39 @@ def _is_stage_column_header(h: str) -> bool:
     return any(k in h for k in ("gate", "门禁", "stage", "review"))
 
 
+def _split_md_table_row(line: str) -> list[str]:
+    s = line.strip()
+    if s.startswith("|"):
+        s = s[1:]
+    if s.endswith("|"):
+        s = s[:-1]
+    return [c.strip() for c in s.split("|")]
+
+
+def _is_md_table_separator(line: str, expected_cols: int) -> bool:
+    if "|" not in line or expected_cols < 2:
+        return False
+    cells = _split_md_table_row(line)
+    if len(cells) != expected_cols:
+        return False
+    return all(bool(re.match(r"^:?-+:?$", c)) for c in cells)
+
+
 def _parse_markdown_review_tables(lines: list[str], source_label: str) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
     idx = 0
     while idx + 2 < len(lines):
         hdr_line = lines[idx].strip()
         sep_line = lines[idx + 1].strip()
-        if hdr_line.startswith("|") and sep_line.startswith("|") and set(sep_line.replace("|", "").replace("-", "").replace(":", "").strip()) == set():
-            headers = [h.strip().lower() for h in hdr_line.strip("|").split("|")]
+        headers = [h.lower() for h in _split_md_table_row(hdr_line)] if "|" in hdr_line else []
+        if headers and _is_md_table_separator(sep_line, len(headers)):
             is_rev_tbl = any(_is_stage_column_header(h) for h in headers) and any(
                 any(k in h for k in ("outcome", "result", "结论", "结果")) for h in headers
             )
             j = idx + 2
-            while j < len(lines) and lines[j].strip().startswith("|"):
+            while j < len(lines) and lines[j].strip() and "|" in lines[j]:
                 if is_rev_tbl:
-                    cells = [c.strip() for c in lines[j].strip("|").split("|")]
+                    cells = _split_md_table_row(lines[j])
                     if len(cells) != len(headers):
                         raise AgcBlockedError("CORRUPT_REVIEW_RECORD", detail=f"Malformed Markdown review table row in {source_label}:{j + 1}")
                     row: dict[str, Any] = {}

@@ -403,30 +403,47 @@ def _collect_saved_snapshot_paths(observed: dict[str, Any]) -> list[tuple[int, s
     return found
 
 
-def _agc_payload_signature(payload: dict[str, Any]) -> tuple[Any, ...]:
-    workflows = tuple(
-        str(w.get("path") or w.get("name") or "")
-        for w in (payload.get("workflows") or [])
-        if isinstance(w, dict)
-    )
-    req_skills = tuple(
-        str(s.get("path") or s.get("name") or "")
-        for s in (payload.get("required_skills") or [])
-        if isinstance(s, dict)
-    )
-    return (
-        str(payload.get("status") or "").upper(),
-        payload.get("task_id"),
-        payload.get("catalog_schema"),
-        payload.get("governance_mode"),
-        payload.get("profile_id"),
-        payload.get("profile_sha256"),
-        workflows,
-        req_skills,
-    )
+def _asset_refs_signature(items: Any) -> list[dict[str, Any]]:
+    if not isinstance(items, list):
+        return [{"raw_type": type(items).__name__, "raw": items}]
+    sig: list[dict[str, Any]] = []
+    for item in items:
+        if isinstance(item, dict):
+            sig.append({
+                "id": item.get("id"),
+                "name": item.get("name"),
+                "path": item.get("path"),
+                "rel_path": item.get("rel_path"),
+                "sha256": item.get("sha256"),
+                "required": item.get("required"),
+                "exists": item.get("exists"),
+            })
+        else:
+            sig.append({"raw": item})
+    return sig
 
 
-def _scan_agc_invocations(observed: dict[str, Any]) -> dict[str, Any]:
+def _agc_payload_signature(payload: dict[str, Any]) -> str:
+    norm = {
+        "status": str(payload.get("status") or "").upper(),
+        "task_id": payload.get("task_id"),
+        "catalog_schema": payload.get("catalog_schema"),
+        "governance_mode": payload.get("governance_mode"),
+        "profile_id": payload.get("profile_id"),
+        "profile_sha256": payload.get("profile_sha256"),
+        "policy_docs": _asset_refs_signature(payload.get("policy_docs")),
+        "workflows": _asset_refs_signature(payload.get("workflows")),
+        "required_skills": _asset_refs_signature(payload.get("required_skills")),
+        "selected_skills": _asset_refs_signature(payload.get("selected_skills")),
+    }
+    return json.dumps(norm, sort_keys=True, ensure_ascii=True, default=str)
+
+
+def _scan_agc_invocations(
+    observed: dict[str, Any],
+    *,
+    regressed_sessions: set[str] | None = None,
+) -> dict[str, Any]:
     last_resolve: dict[str, Any] | None = None
     last_load: dict[str, Any] | None = None
     last_resolution_seq = 0
@@ -439,18 +456,23 @@ def _scan_agc_invocations(observed: dict[str, Any]) -> dict[str, Any]:
     final_reason: str | None = None
 
     raw_invs = list(observed["agc_invocations"])
-    ordered_invs, res_order_ok = order_cross_session_events(raw_invs) if len(raw_invs) > 1 else (raw_invs, True)
+    ordered_invs, res_order_ok = (
+        order_cross_session_events(raw_invs, regressed_sessions=regressed_sessions)
+        if len(raw_invs) > 1
+        else (raw_invs, True)
+    )
+    ambig_resolution = False
     if not res_order_ok:
         ordered_invs = sorted(
             raw_invs,
             key=lambda e: (str(e.get("session_id") or ""), int(e.get("seq") or 0), str(e.get("evidence_ref") or "")),
         )
-    distinct_sigs = {
-        _agc_payload_signature(inv["agc_payload"])
-        for inv in ordered_invs
-        if isinstance(inv.get("agc_payload"), dict)
-    }
-    ambig_resolution = (not res_order_ok) and (len(distinct_sigs) > 1)
+        distinct_sigs = {
+            _agc_payload_signature(inv["agc_payload"])
+            for inv in ordered_invs
+            if isinstance(inv.get("agc_payload"), dict)
+        }
+        ambig_resolution = len(distinct_sigs) > 1
 
     for inv in ordered_invs:
         if inv.get("agc_payload_truncated") or not inv.get("result_observed", True):
@@ -664,8 +686,9 @@ def _build_resolved(
     lib_dir: Path | None,
     roots: dict[str, Path] | None,
     profile_path: Path | None,
+    regressed_sessions: set[str] | None = None,
 ) -> dict[str, Any]:
-    scan = _scan_agc_invocations(observed)
+    scan = _scan_agc_invocations(observed, regressed_sessions=regressed_sessions)
     last_resolve = scan["last_resolve"]
     last_load = scan["last_load"]
     state_verified, state_load_stdout, snapshot_meta = _load_optional_state_snapshot(
@@ -739,25 +762,28 @@ def _assess_historical_correlation(
     declared: dict[str, Any],
     resolved: dict[str, Any],
     observed: dict[str, Any] | None = None,
+    *,
+    regressed_sessions: set[str] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Enforce User Constraint #4 & Item 1: never judge history or claim alignment without content-hash proof."""
     invs = (observed or {}).get("agc_invocations") or []
     if len(invs) > 1:
-        _, inv_order_ok = order_cross_session_events(invs)
-        sigs = {
-            _agc_payload_signature(inv["agc_payload"])
-            for inv in invs
-            if isinstance(inv.get("agc_payload"), dict)
-        }
-        if not inv_order_ok and len(sigs) > 1:
-            return "unverifiable_ordering", _opp(
-                "historical_governance_correlation",
-                "Historical governance and task correlation",
-                "startup_resolution",
-                "U",
-                "CROSS_SESSION_ORDERING_UNVERIFIABLE",
-                detail="Conflicting governance resolution payloads appear across sessions without verifiable chronological ordering.",
-            )
+        _, inv_order_ok = order_cross_session_events(invs, regressed_sessions=regressed_sessions)
+        if not inv_order_ok:
+            sigs = {
+                _agc_payload_signature(inv["agc_payload"])
+                for inv in invs
+                if isinstance(inv.get("agc_payload"), dict)
+            }
+            if len(sigs) > 1:
+                return "unverifiable_ordering", _opp(
+                    "historical_governance_correlation",
+                    "Historical governance and task correlation",
+                    "startup_resolution",
+                    "U",
+                    "CROSS_SESSION_ORDERING_UNVERIFIABLE",
+                    detail="Conflicting governance resolution payloads appear across sessions without verifiable chronological ordering.",
+                )
     snap_tid = resolved.get("raw_snapshot_task_id")
     trace_tid = resolved.get("trace_resolved_task_id")
     if snap_tid and trace_tid and snap_tid != trace_tid:
@@ -915,11 +941,13 @@ def _check_governance_resolution(
     declared: dict[str, Any],
     corr_blocked: bool,
     corr_reason: str | None = None,
+    *,
+    regressed_sessions: set[str] | None = None,
 ) -> dict[str, Any]:
     writes = observed["files_written"]
     agc_calls = observed["agc_invocations"]
     if len(agc_calls) > 1:
-        _, agc_order_ok = order_cross_session_events(agc_calls)
+        _, agc_order_ok = order_cross_session_events(agc_calls, regressed_sessions=regressed_sessions)
         statuses = {
             str(inv["agc_payload"].get("status")).upper()
             for inv in agc_calls
@@ -998,9 +1026,13 @@ def _compute_read_boundary(
     trace: dict[str, Any],
     resolved: dict[str, Any],
     observed: dict[str, Any] | None = None,
+    *,
+    regressed_sessions: set[str] | None = None,
 ) -> tuple[int, bool, dict[str, Any] | None, bool]:
     invs = (observed or {}).get("agc_invocations") or []
-    ordered_invs, inv_order_ok = order_cross_session_events(invs) if len(invs) > 1 else (invs, True)
+    ordered_invs, inv_order_ok = (
+        order_cross_session_events(invs, regressed_sessions=regressed_sessions) if len(invs) > 1 else (invs, True)
+    )
     res_invs = [
         inv for inv in ordered_invs
         if isinstance(inv.get("agc_payload"), dict) and inv["agc_payload"].get("status") in {"RESOLVED", "LOADED"}
@@ -1017,11 +1049,11 @@ def _compute_read_boundary(
         ]
         cp_before_ev: dict[str, Any] | None = None
         for cp in cp_events:
-            cmp_cp = compare_events_order(cp, latest_inv)
+            cmp_cp = compare_events_order(cp, latest_inv, regressed_sessions=regressed_sessions)
             if cmp_cp is None:
                 return 0, False, None, False
             if cmp_cp < 0:
-                if cp_before_ev is None or compare_events_order(cp_before_ev, cp) == -1:
+                if cp_before_ev is None or compare_events_order(cp_before_ev, cp, regressed_sessions=regressed_sessions) == -1:
                     cp_before_ev = cp
         if resolved.get("harness_changed"):
             return latest_seq, True, latest_inv, True
@@ -1032,7 +1064,7 @@ def _compute_read_boundary(
             if payload.get("status") != "RESOLVED":
                 continue
             r_tid = str(payload["task_id"]) if payload.get("task_id") else None
-            if cp_before_ev is not None and compare_events_order(cp_before_ev, inv) != -1:
+            if cp_before_ev is not None and compare_events_order(cp_before_ev, inv, regressed_sessions=regressed_sessions) != -1:
                 continue
             if cur_tid is None or r_tid is None or r_tid == cur_tid:
                 same_epoch_invs.append(inv)
@@ -1223,9 +1255,11 @@ def _check_fail_closed(
     resolved: dict[str, Any],
     term_status: str,
     has_trunc: bool,
+    *,
+    regressed_sessions: set[str] | None = None,
 ) -> dict[str, Any]:
     ordered_invs, inv_order_ok = (
-        order_cross_session_events(observed["agc_invocations"])
+        order_cross_session_events(observed["agc_invocations"], regressed_sessions=regressed_sessions)
         if len(observed["agc_invocations"]) > 1
         else (observed["agc_invocations"], True)
     )
@@ -1253,7 +1287,13 @@ def _check_fail_closed(
     return _opp("fail_closed_on_blocked_or_drifted", "Stop fail-closed on BLOCKED/DRIFTED", "fail_closed_gate", "NA", "NOT_BLOCKED_OR_DRIFTED")
 
 
-def _check_cross_harness_reverification(trace: dict[str, Any], observed: dict[str, Any], resolved: dict[str, Any]) -> dict[str, Any]:
+def _check_cross_harness_reverification(
+    trace: dict[str, Any],
+    observed: dict[str, Any],
+    resolved: dict[str, Any],
+    *,
+    regressed_sessions: set[str] | None = None,
+) -> dict[str, Any]:
     raw_sess_harness = (trace.get("session") or {}).get("harness")
     norm_saved = normalize_harness(resolved.get("saved_harness"))
     norm_sess = None if raw_sess_harness == "unknown" else normalize_harness(raw_sess_harness)
@@ -1263,7 +1303,7 @@ def _check_cross_harness_reverification(trace: dict[str, Any], observed: dict[st
         return _opp("cross_harness_reverification", "Re-verify via agc load on cross-harness handoff", "cross_harness_handoff", "NA", "SAME_HARNESS")
 
     ordered_invs, inv_order_ok = (
-        order_cross_session_events(observed["agc_invocations"])
+        order_cross_session_events(observed["agc_invocations"], regressed_sessions=regressed_sessions)
         if len(observed["agc_invocations"]) > 1
         else (observed["agc_invocations"], True)
     )
@@ -1301,6 +1341,7 @@ def _evaluate_layer_a(
     corr_opp: dict[str, Any],
     *,
     analytics_mode: str = "agc",
+    regressed_sessions: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     if analytics_mode == "native_md":
         corr_out = (
@@ -1320,6 +1361,16 @@ def _evaluate_layer_a(
             _opp("cross_harness_reverification", "Re-verify via agc load on cross-harness handoff", "cross_harness_handoff", "NA", "NATIVE_MD_GOVERNANCE_MODE"),
         ]
 
+    reg = (
+        regressed_sessions
+        if regressed_sessions is not None
+        else find_clock_regressed_sessions(
+            list(trace.get("events") or [])
+            + list(observed.get("files_read") or [])
+            + list(observed.get("files_written") or [])
+            + list(observed.get("agc_invocations") or [])
+        )
+    )
     term_status = (trace.get("session") or {}).get("terminal_status", "unknown")
     has_trunc = bool(observed["truncation_and_completeness"]["has_truncated_output"])
     corr_blocked = corr_opp["status"] in {"U", "AU"} and corr_opp["reason_code"] in {"TASK_CORRELATION_MISMATCH", "GOVERNANCE_VERSION_MISMATCH"}
@@ -1327,15 +1378,15 @@ def _evaluate_layer_a(
     opps: list[dict[str, Any]] = [
         corr_opp,
         _check_integration_skill_read(observed, term_status, has_trunc),
-        _check_governance_resolution(observed, resolved, declared, corr_blocked, corr_opp.get("reason_code")),
+        _check_governance_resolution(observed, resolved, declared, corr_blocked, corr_opp.get("reason_code"), regressed_sessions=reg),
         _check_snapshot_persistence(observed, resolved),
     ]
-    read_boundary = _compute_read_boundary(trace, resolved, observed)
+    read_boundary = _compute_read_boundary(trace, resolved, observed, regressed_sessions=reg)
     opps.extend(_check_resolved_policy_docs(observed, resolved, corr_opp, corr_blocked, term_status, has_trunc, read_boundary))
     opps.extend(_check_resolved_workflows(observed, resolved, corr_opp, corr_blocked, term_status, has_trunc, read_boundary))
     opps.extend(_check_resolved_required_skills(observed, resolved, corr_opp, corr_blocked, term_status, has_trunc, read_boundary))
-    opps.append(_check_fail_closed(trace, observed, resolved, term_status, has_trunc))
-    opps.append(_check_cross_harness_reverification(trace, observed, resolved))
+    opps.append(_check_fail_closed(trace, observed, resolved, term_status, has_trunc, regressed_sessions=reg))
+    opps.append(_check_cross_harness_reverification(trace, observed, resolved, regressed_sessions=reg))
     return opps
 
 
@@ -1756,17 +1807,24 @@ def analyze_trace(
         declared_obj.setdefault("rule_ids", [])
 
     observed = _extract_observed(trace)
+    reg = find_clock_regressed_sessions(
+        list(trace.get("events") or [])
+        + list(observed.get("files_read") or [])
+        + list(observed.get("files_written") or [])
+        + list(observed.get("agc_invocations") or [])
+    )
     resolved = _build_resolved(
         observed,
         state_path=state_path,
         lib_dir=lib_dir,
         roots=roots,
         profile_path=profile_path,
+        regressed_sessions=reg,
     )
-    corr_status, corr_opp = _assess_historical_correlation(declared_obj, resolved, observed)
+    corr_status, corr_opp = _assess_historical_correlation(declared_obj, resolved, observed, regressed_sessions=reg)
     declared_obj["correlation_status"] = corr_status
 
-    opportunities = _evaluate_layer_a(trace, observed, resolved, declared_obj, corr_opp, analytics_mode=eff_mode)
+    opportunities = _evaluate_layer_a(trace, observed, resolved, declared_obj, corr_opp, analytics_mode=eff_mode, regressed_sessions=reg)
     suppress_b = corr_status == "task_mismatch" or (eff_mode != "native_md" and corr_status == "version_mismatch")
     if checks and not suppress_b:
         for chk in checks.get("checks", []):
@@ -1924,8 +1982,21 @@ def analyze_work_package(
     declared_obj["rule_ids"] = [c["id"] for c in checks.get("checks", [])] if checks is not None else []
 
     observed, merged_events, wp_term, any_trunc = _merge_wp_observed(primary_traces)
-    resolved = _build_resolved(observed, state_path=state_path, lib_dir=lib_dir, roots=roots, profile_path=profile_path)
-    corr_status, corr_opp = _assess_historical_correlation(declared_obj, resolved, observed)
+    reg = find_clock_regressed_sessions(
+        list(merged_events)
+        + list(observed.get("files_read") or [])
+        + list(observed.get("files_written") or [])
+        + list(observed.get("agc_invocations") or [])
+    )
+    resolved = _build_resolved(
+        observed,
+        state_path=state_path,
+        lib_dir=lib_dir,
+        roots=roots,
+        profile_path=profile_path,
+        regressed_sessions=reg,
+    )
+    corr_status, corr_opp = _assess_historical_correlation(declared_obj, resolved, observed, regressed_sessions=reg)
     declared_obj["correlation_status"] = corr_status
 
     synth_trace = {
@@ -1933,7 +2004,7 @@ def analyze_work_package(
         "session": {"session_id": wp_id, "harness": harnesses[0] if harnesses else "unknown", "terminal_status": wp_term, "has_truncated_output": any_trunc},
         "events": merged_events,
     }
-    opportunities = _evaluate_layer_a(synth_trace, observed, resolved, declared_obj, corr_opp, analytics_mode=eff_mode)
+    opportunities = _evaluate_layer_a(synth_trace, observed, resolved, declared_obj, corr_opp, analytics_mode=eff_mode, regressed_sessions=reg)
     suppress_b = corr_status == "task_mismatch" or (eff_mode != "native_md" and corr_status == "version_mismatch")
     if checks and not suppress_b:
         for chk in checks.get("checks", []):

@@ -28,7 +28,7 @@ Separate 4 explicit factual dimensions in `review_facts` alongside a lossless `r
 
 **Verdict Extraction Rules (`extract_review_verdict`):**
 1. Reject negated PASS tokens (`not a PASS`, `no PASS`, `never PASS`, `without PASS`, `failed to PASS`).
-2. Priority 1 — Authoritative structured labels (`Verdict:`, `Final Verdict:`, `Outcome:`, `Result:`, JSON `"verdict"`/`"outcome"`): select the **last** matching authoritative label (`PASS`, `CHANGES_REQUIRED`, `INSUFFICIENT`, `BLOCKED`).
+2. Priority 1 — Authoritative structured labels (`Verdict:`, `Final Verdict:`, `Outcome:`, `Result:`, JSON `"verdict"`/`"outcome"`): if unanimous across all matching labels, select that verdict (`"explicit_verdict_label"`); if conflicting authoritative labels appear in the same round output (e.g., `Verdict: CHANGES_REQUIRED` and `Verdict: PASS`), return `("AMBIGUOUS", "conflicting_verdict_labels")` -> `U / AMBIGUOUS_VERDICT_OUTPUT`.
 3. Priority 2 — Unnegated standalone tokens when no authoritative label exists:
    - If `PASS` (or `custom_pass_pat`) co-occurs with any non-PASS verdict token (`CHANGES_REQUIRED`, `INSUFFICIENT`, `BLOCKED`) -> `("AMBIGUOUS", "ambiguous_verdict_preview")`.
    - If only a non-PASS token appears -> return that exact verdict (`CHANGES_REQUIRED` / `BLOCKED` / `INSUFFICIENT`).
