@@ -11,6 +11,8 @@ from typing import Any
 from .resolver import AgcBlockedError
 from .trace_adapter import is_approval_denied_text, is_conditional_shell_command
 
+_ENV_ASSIGN_RE = re.compile(r"^[a-z_][a-z0-9_]*=.*$")
+_NON_EXEC_UTILS = frozenset({"echo", "printf", "true", "false", ":"})
 _PREFLIGHT_SUBCMDS = frozenset({"--version", "-v", "--help", "-h", "usage", "models", "config", "agents"})
 _TOOL_PREFLIGHT_FLAGS = frozenset({"--version", "-version", "--help", "-h", "-showsdks"})
 _REVIEW_EXEC_FLAG_TOKENS = frozenset({"--print", "-p", "--mode", "--agent", "--model", "-m"})
@@ -57,11 +59,15 @@ def _split_top_level_segments(command: str) -> list[str]:
 
 def _segment_is_preflight(seg: str, *, include_test_tools: bool = False) -> bool:
     tokens = seg.lower().split()
+    while tokens and _ENV_ASSIGN_RE.match(tokens[0]):
+        tokens = tokens[1:]
     if not tokens:
         return False
+    prog = Path(tokens[0]).name
+    if prog in _NON_EXEC_UTILS:
+        return True
     if tokens[0] in {"command", "which", "type"}:
         return len(tokens) <= 3 and not any(t in _REVIEW_EXEC_FLAG_TOKENS for t in tokens[1:])
-    prog = Path(tokens[0]).name
     if prog in {"omp", "agy", "codex"}:
         rest = tokens[1:]
         if prog == "codex" and rest and rest[0] == "exec":
@@ -170,13 +176,43 @@ def parse_iso_utc(ts: Any) -> datetime | None:
     return dt.astimezone(timezone.utc)
 
 
-def compare_events_order(ev_a: dict[str, Any], ev_b: dict[str, Any]) -> int | None:
+def find_clock_regressed_sessions(events: list[dict[str, Any]]) -> set[str]:
+    """Identify any session whose timestamps move backward relative to seq."""
+    by_sess: dict[str, list[dict[str, Any]]] = {}
+    for ev in events:
+        sid = ev.get("session_id")
+        if sid:
+            by_sess.setdefault(str(sid), []).append(ev)
+    regressed: set[str] = set()
+    for sid, sess_evts in by_sess.items():
+        if len(sess_evts) <= 1:
+            continue
+        prev_dt: datetime | None = None
+        for ev in sorted(sess_evts, key=lambda e: int(e.get("seq") or 0)):
+            dt = parse_iso_utc(ev.get("timestamp_utc") or ev.get("ts"))
+            if dt is None:
+                continue
+            if prev_dt is not None and dt < prev_dt:
+                regressed.add(sid)
+                break
+            prev_dt = dt
+    return regressed
+
+
+def compare_events_order(
+    ev_a: dict[str, Any],
+    ev_b: dict[str, Any],
+    *,
+    regressed_sessions: set[str] | None = None,
+) -> int | None:
     """Compare chronological order of two events; returns None if cross-session order is unverifiable."""
     sa = ev_a.get("session_id")
     sb = ev_b.get("session_id")
     if not sa or not sb or sa == sb:
         sq_a, sq_b = int(ev_a.get("seq") or 0), int(ev_b.get("seq") or 0)
         return -1 if sq_a < sq_b else (1 if sq_a > sq_b else 0)
+    if regressed_sessions and (str(sa) in regressed_sessions or str(sb) in regressed_sessions):
+        return None
     dt_a = parse_iso_utc(ev_a.get("timestamp_utc") or ev_a.get("ts"))
     dt_b = parse_iso_utc(ev_b.get("timestamp_utc") or ev_b.get("ts"))
     if dt_a is None or dt_b is None or dt_a == dt_b:
@@ -246,14 +282,17 @@ def _has_pre_read_before(
     ev: dict[str, Any],
     files_read: list[dict[str, Any]],
     pre_read_pat: re.Pattern[str],
+    *,
+    regressed_sessions: set[str] | None = None,
 ) -> tuple[bool, bool]:
     """Return (found_before, ordering_verifiable) without masking confirmed pre-reads."""
     matching = [f for f in files_read if not f.get("is_error") and pre_read_pat.search(str(f.get("path") or ""))]
     if not matching:
         return False, True
+    reg = regressed_sessions if regressed_sessions is not None else find_clock_regressed_sessions(list(files_read) + [ev])
     saw_unknown = False
     for r in matching:
-        cmp_res = compare_events_order(r, ev)
+        cmp_res = compare_events_order(r, ev, regressed_sessions=reg)
         if cmp_res is None:
             saw_unknown = True
         elif cmp_res < 0:
@@ -264,14 +303,17 @@ def _has_pre_read_before(
 def _check_edits_after(
     ev: dict[str, Any],
     files_written: list[dict[str, Any]],
+    *,
+    regressed_sessions: set[str] | None = None,
 ) -> tuple[bool, list[str], bool]:
     """Return (has_edits_after, paths, ordering_verifiable) checking all writes."""
     if not files_written:
         return False, [], True
+    reg = regressed_sessions if regressed_sessions is not None else find_clock_regressed_sessions(list(files_written) + [ev])
     after_paths: list[str] = []
     saw_unknown = False
     for w in files_written:
-        cmp_res = compare_events_order(ev, w)
+        cmp_res = compare_events_order(ev, w, regressed_sessions=reg)
         if cmp_res is None:
             saw_unknown = True
         elif cmp_res < 0:
@@ -305,6 +347,7 @@ def evaluate_reviewer_audit_sequence(
     has_trunc: bool,
     *,
     term_status: str = "completed",
+    regressed_sessions: set[str] | None = None,
 ) -> dict[str, Any]:
     """Evaluate all non-preflight reviewer commands chronologically with full precedence."""
     cid = chk["id"]
@@ -349,18 +392,27 @@ def evaluate_reviewer_audit_sequence(
         }
         return _opp(cid, title, stage, st, rc, [], review_facts=facts)
 
-    ordered_matched, all_order_ok = order_cross_session_events(matched)
-    if not all_order_ok:
-        ordered_matched = sorted(
-            matched,
-            key=lambda e: (str(e.get("session_id") or ""), int(e.get("seq") or 0), str(e.get("evidence_ref") or "")),
-        )
+    denied_runs_raw = [ev for ev in matched if is_approval_denied_event(ev)]
+    non_denied_raw = [ev for ev in matched if not is_approval_denied_event(ev)]
+    ordered_non_denied, order_ok = order_cross_session_events(non_denied_raw)
+    ordered_all, all_order_ok = order_cross_session_events(matched)
+
+    def _det_key(e: dict[str, Any]) -> tuple[str, int, str]:
+        return (str(e.get("session_id") or ""), int(e.get("seq") or 0), str(e.get("evidence_ref") or ""))
+
+    if all_order_ok:
+        display_runs = ordered_all
+    elif order_ok:
+        # Keep chronologically ordered non-denied runs intact even if an unorderable denied call lacks a timestamp
+        display_runs = sorted(denied_runs_raw, key=_det_key) + ordered_non_denied
+    else:
+        display_runs = sorted(matched, key=_det_key)
 
     denied_runs: list[dict[str, Any]] = []
     non_denied_runs: list[dict[str, Any]] = []
     rounds: list[dict[str, Any]] = []
 
-    for idx, ev in enumerate(ordered_matched, 1):
+    for idx, ev in enumerate(display_runs, 1):
         denied = is_approval_denied_event(ev)
         if denied:
             denied_runs.append(ev)
@@ -381,11 +433,7 @@ def evaluate_reviewer_audit_sequence(
             "evidence_ref": ev.get("evidence_ref"),
         })
 
-    ordered_non_denied, order_ok = order_cross_session_events(non_denied_runs)
-    non_denied_runs = ordered_non_denied if order_ok else sorted(
-        non_denied_runs,
-        key=lambda e: (str(e.get("session_id") or ""), int(e.get("seq") or 0), str(e.get("evidence_ref") or "")),
-    )
+    non_denied_runs = ordered_non_denied if order_ok else sorted(non_denied_raw, key=_det_key)
     inv_approval = "denied" if (denied_runs and not non_denied_runs) else ("mixed" if (denied_runs and non_denied_runs) else "approved")
     failed_count = sum(1 for r in non_denied_runs if bool(r.get("result_observed", True)) and (r.get("exit_code") not in (None, 0) or bool(r.get("is_error"))))
     executed_count = sum(1 for r in non_denied_runs if bool(r.get("result_observed", True)) and r.get("exit_code") == 0 and not bool(r.get("is_error")))
@@ -437,8 +485,11 @@ def evaluate_reviewer_audit_sequence(
             return _opp(cid, title, stage, "U", "TRUNCATED_OR_INCOMPLETE_TRACE", latest_ref, review_facts=facts)
         return _opp(cid, title, stage, "M", "COMMAND_EXECUTION_FAILED", latest_ref, review_facts=facts)
 
+    reg = regressed_sessions if regressed_sessions is not None else find_clock_regressed_sessions(
+        list(observed.get("files_read") or []) + list(observed.get("files_written") or []) + list(cmd_evts)
+    )
     if pre_read_pat is not None:
-        has_pre, pre_order_ok = _has_pre_read_before(latest, observed.get("files_read") or [], pre_read_pat)
+        has_pre, pre_order_ok = _has_pre_read_before(latest, observed.get("files_read") or [], pre_read_pat, regressed_sessions=reg)
         if not pre_order_ok:
             facts["coverage_scope"] = "unverifiable_ordering"
             return _opp(cid, title, stage, "U", "CROSS_SESSION_ORDERING_UNVERIFIABLE", latest_ref, review_facts=facts)
@@ -465,7 +516,7 @@ def evaluate_reviewer_audit_sequence(
         return _opp(cid, title, stage, "U", "CONDITIONAL_SHELL_EXIT_UNVERIFIED", latest_ref, review_facts=facts)
 
     writes = observed.get("files_written") or []
-    edits_after, after_paths, write_order_ok = _check_edits_after(latest, writes)
+    edits_after, after_paths, write_order_ok = _check_edits_after(latest, writes, regressed_sessions=reg)
     if not write_order_ok:
         facts["coverage_scope"] = "unverifiable_ordering"
         return _opp(cid, title, stage, "U", "CROSS_SESSION_ORDERING_UNVERIFIABLE", latest_ref, review_facts=facts)
@@ -682,11 +733,10 @@ def parse_review_records_markdown(text: str, source_label: str) -> list[dict[str
     """Parse review-routing §5 key-value blocks and Markdown summary tables."""
     lines = text.splitlines()
     blocks = _parse_routing_kv_blocks(lines, source_label)
-    if blocks:
-        return blocks
     tables = _parse_markdown_review_tables(lines, source_label)
-    if tables:
-        return tables
+    combined = blocks + tables
+    if combined:
+        return combined
     raise AgcBlockedError("CORRUPT_REVIEW_RECORD", detail=f"No valid review records parsed from Markdown {source_label}.")
 
 
@@ -769,6 +819,10 @@ def _check_revision_alignment(reviewed_rev: str | None, target_rev: str | None) 
     return "revision_differs_needs_assessment"
 
 
+def _id_tokens(text: str) -> set[str]:
+    return {tok for tok in re.split(r"[^a-z0-9]+", text.lower()) if tok}
+
+
 def _correlate_stage_opportunity(stage: str, opportunities: list[dict[str, Any]]) -> dict[str, Any] | None:
     review_opps = [
         o for o in opportunities
@@ -776,30 +830,31 @@ def _correlate_stage_opportunity(stage: str, opportunities: list[dict[str, Any]]
         or str(o.get("stage") or "").lower() in {"spec_review", "plan_review", "product_experience", "pre_pr_review", "pre_pr", "independent_review", "ui_review", "ux_review", "review"}
         or o.get("stage_aliases")
     ]
-    # Pass 1: exact stage / stage_aliases / exact-prefix matches so specific gates precede generic independent_review
+    # Pass 1: exact stage / stage_aliases / word-token matches (never match 'spec' inside 'inspect_reviewer')
     for opp in review_opps:
         ost = str(opp.get("stage") or "").lower()
         oid = str(opp.get("id") or "").lower()
+        toks = _id_tokens(oid)
         aliases = {normalize_review_stage(str(a)) for a in (opp.get("stage_aliases") or []) if isinstance(a, str)}
         if stage in aliases:
             return opp
-        if stage == "pre_pr" and (ost in {"pre_pr_review", "pre_pr"} or any(k in oid for k in ("pre_pr", "pre-pr", "pr_review"))):
+        if stage == "pre_pr" and (ost in {"pre_pr_review", "pre_pr"} or ({"pre", "pr"} <= toks or "prepr" in toks or {"pr", "review"} <= toks)):
             return opp
-        if stage == "spec" and ("spec" in ost or "spec" in oid):
+        if stage == "spec" and ("spec" in _id_tokens(ost) or "spec" in toks):
             return opp
-        if stage == "plan" and ("plan" in ost or "plan" in oid):
+        if stage == "plan" and ("plan" in _id_tokens(ost) or "plan" in toks):
             return opp
-        if stage == "product_experience" and (ost in {"product_experience", "ui_review", "ux_review"} or any(k in oid for k in ("visual", "experience", "ui_", "ux_"))):
+        if stage == "product_experience" and (ost in {"product_experience", "ui_review", "ux_review"} or bool({"visual", "experience", "ui", "ux"} & toks)):
             return opp
         if stage == "independent_review" and ost == "independent_review":
             return opp
     # Pass 2: generic independent_review <-> pre_pr fallback
     for opp in review_opps:
         ost = str(opp.get("stage") or "").lower()
-        oid = str(opp.get("id") or "").lower()
-        if stage == "pre_pr" and (ost in {"independent_review", "review"} or "reviewer" in oid):
+        toks = _id_tokens(str(opp.get("id") or ""))
+        if stage == "pre_pr" and (ost in {"independent_review", "review"} or "reviewer" in toks):
             return opp
-        if stage == "independent_review" and (ost in {"pre_pr_review", "pre_pr", "review"} or any(k in oid for k in ("reviewer", "review"))):
+        if stage == "independent_review" and (ost in {"pre_pr_review", "pre_pr", "review"} or bool({"reviewer", "review"} & toks)):
             return opp
     return None
 
