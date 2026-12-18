@@ -280,16 +280,47 @@ class Phase2AObservabilityTests(unittest.TestCase):
         self.assertEqual(sum(agg["summary"]["execution_breakdown"].values()), agg["summary"]["counts"]["A"])
         self.assertEqual(agg["execution_breakdown"], bd)
 
-        # Test preflight filtering (pytest --help) & missing exit_code (None, not error) -> EXECUTION_RESULT_UNOBSERVED
+        # Test preflight filtering (pytest --help & pytest --help && echo ready) & missing exit_code (None, not error) -> EXECUTION_RESULT_UNOBSERVED
         trace_preflight = _trace([
             _ev(1, tool_name="write_file", target_path="/repo/a.py"),
-            _ev(2, tool_name="run_command", command="pytest --help", exit_code=0, command_output_preview="usage: pytest"),
+            _ev(2, tool_name="run_command", command="pytest --help && echo ready", exit_code=0, command_output_preview="ready"),
             _ev(3, tool_name="run_command", command="pytest -q", exit_code=None, is_error=False, result_observed=True),
         ])
         rep_pf = analyze_trace(trace_preflight, checks=checkpack)
         t_opp = {o["id"]: o for o in rep_pf["opportunities"]}["tests_after_edit"]
         self.assertEqual(t_opp["status"], "U")
         self.assertEqual(t_opp["reason_code"], "EXECUTION_RESULT_UNOBSERVED")
+
+        # Only preflight + echo -> M EXPECTED_COMMAND_MISSING (never E COMMAND_VERIFIED)
+        rep_pf_only = analyze_trace(_trace([
+            _ev(1, tool_name="write_file", target_path="/repo/a.py"),
+            _ev(2, tool_name="run_command", command="pytest --help && echo ready", exit_code=0, command_output_preview="ready"),
+        ]), checks=checkpack)
+        self.assertEqual({o["id"]: o for o in rep_pf_only["opportunities"]}["tests_after_edit"]["reason_code"], "EXPECTED_COMMAND_MISSING")
+
+        # Multi-candidate command_match: unorderable pre-read candidate followed by proven same-session pre-read candidate -> E COMMAND_VERIFIED in either order
+        pre_check = {
+            "schema": "agc-analytics-checks/v1",
+            "checks_id": "multi-cand",
+            "governance_mode": "native_md",
+            "checks": [{
+                "id": "cmd_pre",
+                "stage": "verification",
+                "applies_when": {"requires_file_writes": True},
+                "evidence_rule": {"kind": "command_match", "command_regex": r"\bpytest\b", "required_pre_read_regex": r"models\.yaml$", "require_exit_zero": True},
+            }],
+        }
+        s_pre = _trace([
+            _ev(1, ts=None, session_id="sa", tool_name="read_file", target_path="/repo/models.yaml"),
+            _ev(2, ts=None, session_id="sa", tool_name="run_command", command="pytest -q", exit_code=0),
+        ], session_id="sa")
+        s_unord = _trace([
+            _ev(1, ts=None, session_id="sb", tool_name="write_file", target_path="/repo/a.py"),
+            _ev(2, ts=None, session_id="sb", tool_name="run_command", command="pytest -q", exit_code=0),
+        ], session_id="sb")
+        from agc_core.analytics import analyze_work_package
+        self.assertEqual({o["id"]: o for o in analyze_work_package([s_unord, s_pre], work_package_id="WP-MC1", checks=pre_check)["opportunities"]}["cmd_pre"]["status"], "E")
+        self.assertEqual({o["id"]: o for o in analyze_work_package([s_pre, s_unord], work_package_id="WP-MC2", checks=pre_check)["opportunities"]}["cmd_pre"]["status"], "E")
 
     def test_codex_0178_turn_aborted_compaction_approval_and_guardian(self) -> None:
         from agc_core.trace_adapter import load_trace
@@ -413,6 +444,39 @@ class Phase2AObservabilityTests(unittest.TestCase):
         wp_blk = analyze_work_package([s_blk, s_wrt], work_package_id="WP-BLK-ORD")
         self.assertEqual({o["id"]: o for o in wp_blk["opportunities"]}["fail_closed_on_blocked_or_drifted"]["reason_code"], "CROSS_SESSION_ORDERING_UNVERIFIABLE")
 
+        # Layer A unorderable dual-task resolves + snapshot write -> U CROSS_SESSION_ORDERING_UNVERIFIABLE (never flips TASK_CORRELATION_MISMATCH or false M snapshot)
+        r_t1 = _ev(1, ts=None, session_id="st1", event_type="governance_cli", command="agc resolve --task-json '{}' --save .agc/tasks/t1.json")
+        r_t1["exit_code"] = None
+        r_t1["agc_payload"] = {"status": "RESOLVED", "task_id": "T1"}
+        r_t2 = _ev(2, ts=None, session_id="st2", event_type="governance_cli", command="agc resolve --task-json '{}'")
+        r_t2["agc_payload"] = {"status": "RESOLVED", "task_id": "T2"}
+        st1 = _trace([r_t1], session_id="st1")
+        st2 = _trace([r_t2, _ev(1, ts=None, session_id="st2", tool_name="write_file", target_path="/repo/.agc/tasks/t1.json")], session_id="st2")
+        state_p = self.tmp / "st.json"
+        state_p.write_text(json.dumps({"schema": "agc-state/v1", "task_id": "T1", "work_class": "development"}), encoding="utf-8")
+        wp_rev1 = analyze_work_package([st1, st2], work_package_id="WP-R1", state_path=state_p)
+        wp_rev2 = analyze_work_package([st2, st1], work_package_id="WP-R2", state_path=state_p)
+        opps_r1 = {o["id"]: o for o in wp_rev1["opportunities"]}
+        opps_r2 = {o["id"]: o for o in wp_rev2["opportunities"]}
+        self.assertEqual(opps_r1["historical_governance_correlation"]["reason_code"], "CROSS_SESSION_ORDERING_UNVERIFIABLE")
+        self.assertEqual(opps_r2["historical_governance_correlation"]["reason_code"], "CROSS_SESSION_ORDERING_UNVERIFIABLE")
+        self.assertEqual(opps_r1["snapshot_persistence"]["status"], "U")
+        self.assertEqual(opps_r1["snapshot_persistence"]["reason_code"], "CROSS_SESSION_ORDERING_UNVERIFIABLE")
+
+        # Clock regression within session A + earlier session B -> order_cross_session_events rejects -> CROSS_SESSION_ORDERING_UNVERIFIABLE
+        s_reg = _trace([
+            _ev(1, ts="2026-12-18T10:05:00Z", session_id="sr", tool_name="write_file", target_path="/repo/a.swift"),
+            _ev(2, ts="2026-12-18T10:05:00Z", session_id="sr", tool_name="read_file", target_path="/repo/review-models.yaml"),
+            _ev(3, ts="2026-12-18T10:06:00Z", session_id="sr", tool_name="run_command", command="omp --print", exit_code=0, command_output_preview="Verdict: PASS"),
+            _ev(4, ts="2026-12-18T10:01:00Z", session_id="sr", tool_name="run_command", command="omp --print", exit_code=0, command_output_preview="Verdict: CHANGES_REQUIRED"),
+        ], session_id="sr")
+        s_other = _trace([
+            _ev(1, ts="2026-12-18T10:03:00Z", session_id="so", tool_name="read_file", target_path="/repo/review-models.yaml"),
+            _ev(2, ts="2026-12-18T10:03:30Z", session_id="so", tool_name="run_command", command="omp --print", exit_code=0, command_output_preview="Verdict: PASS"),
+        ], session_id="so")
+        wp_reg = analyze_work_package([s_reg, s_other], work_package_id="WP-REG", checks=native_checks)
+        self.assertEqual({o["id"]: o for o in wp_reg["opportunities"]}["manifest_read_before_reviewer"]["reason_code"], "CROSS_SESSION_ORDERING_UNVERIFIABLE")
+
         # Cross-session PASS vs CHANGES_REQUIRED WITHOUT timestamps -> U CROSS_SESSION_ORDERING_UNVERIFIABLE & identical input-order-invariant review_facts
         s_pass = _trace([
             _ev(1, ts=None, session_id="sa", tool_name="write_file", target_path="/repo/app.swift"),
@@ -509,10 +573,45 @@ class Phase2AObservabilityTests(unittest.TestCase):
         self.assertTrue(eq_conf["internal_conflict"])
         self.assertEqual(eq_conf["conflicting_outcomes"], ["CHANGES_REQUIRED", "PASS"])
 
-        # Fail-closed review-record edge cases ({}, {"records": "bad"}, "BYPASS", bad UTF-8, Markdown table Reviewer requested / Reviewed revision)
+        # Rule B: exact stage match & stage_aliases take precedence over earlier generic independent_review; untimestamped final PASS never uses R1 PASS ts to dismiss declared blocker
+        dual_gate_checks = {
+            "schema": "agc-analytics-checks/v1",
+            "checks_id": "dual-gates",
+            "governance_mode": "native_md",
+            "checks": [
+                {
+                    "id": "generic_rev",
+                    "stage": "independent_review",
+                    "applies_when": {"requires_file_writes": True},
+                    "evidence_rule": {"kind": "reviewer_audit_match", "command_regex": r"\bcodex\s+exec\b", "require_exit_zero": True, "require_stdout_verdict_regex": r"\bPASS\b"},
+                },
+                {
+                    "id": "pre_pr_gate",
+                    "stage": "pre_pr_review",
+                    "stage_aliases": ["Pre-PR Gate"],
+                    "applies_when": {"requires_file_writes": True},
+                    "evidence_rule": {"kind": "reviewer_audit_match", "command_regex": r"\bomp\b", "require_exit_zero": True, "require_stdout_verdict_regex": r"\bPASS\b"},
+                },
+            ],
+        }
+        dual_tr = _trace([
+            _ev(1, ts="2026-12-18T10:00:00Z", session_id="d1", tool_name="write_file", target_path="/repo/a.py"),
+            _ev(2, ts="2026-12-18T10:01:00Z", session_id="d1", tool_name="run_command", command="codex exec -m x", exit_code=0, command_output_preview="Verdict: PASS"),
+            _ev(3, ts="2026-12-18T10:02:00Z", session_id="d1", tool_name="run_command", command="omp --print", exit_code=0, command_output_preview="Verdict: PASS"),
+            _ev(4, ts=None, session_id="d1", tool_name="run_command", command="omp --print", exit_code=0, command_output_preview="Verdict: PASS"),
+        ], session_id="d1")
+        wp_dual = analyze_work_package([dual_tr], work_package_id="WP-DUAL", checks=dual_gate_checks, review_records=[
+            load_review_records(rr_md)[0] | {"outcome": "CHANGES_REQUIRED", "record_timestamp": "2026-12-18T09:00:00Z"}
+        ])
+        self.assertEqual(wp_dual["review_record_assessments"][0]["correlated_opportunity_id"], "pre_pr_gate")
+        self.assertTrue(wp_dual["review_record_assessments"][0]["conflict_detected"])
+
+        # Fail-closed review-record edge cases ({}, {"records": "bad"}, non-scalar list fields, malformed Markdown row, "BYPASS", bad UTF-8)
         for bad_name, bad_bytes in [
             ("empty.json", b"{}"),
             ("bad_wrap.json", b'{"records": "bad"}'),
+            ("bad_types.json", b'{"stage": ["pre_pr"], "outcome": ["PASS"]}'),
+            ("bad_md_row.md", b"| Gate | Outcome |\n| --- | --- |\n| Pre-PR | PASS |\n| Spec | |\n"),
             ("bad_utf8.md", b"\xff\xfe"),
         ]:
             bp = self.tmp / bad_name

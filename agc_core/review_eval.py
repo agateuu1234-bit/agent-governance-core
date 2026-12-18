@@ -90,6 +90,27 @@ def is_command_preflight(command: str | None) -> bool:
     return bool(segs) and all(_segment_is_preflight(s, include_test_tools=True) for s in segs)
 
 
+def has_executable_command_segment(
+    command: str | None,
+    cmd_pat: re.Pattern[str],
+    *,
+    excl_pat: re.Pattern[str] | None = None,
+    include_test_tools: bool = True,
+) -> bool:
+    """Return True only when at least one non-preflight shell segment matches cmd_pat."""
+    if not command or not command.strip():
+        return False
+    if excl_pat and excl_pat.search(command):
+        return False
+    segs = _split_top_level_segments(command)
+    if not segs:
+        return False
+    return any(
+        cmd_pat.search(seg) and not _segment_is_preflight(seg, include_test_tools=include_test_tools)
+        for seg in segs
+    )
+
+
 def is_reviewer_preflight_command(command: str | None) -> bool:
     """Return True if command consists solely of reviewer binary/quota/help preflight checks."""
     if not command or not command.strip():
@@ -164,25 +185,32 @@ def compare_events_order(ev_a: dict[str, Any], ev_b: dict[str, Any]) -> int | No
 
 
 def order_cross_session_events(events: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], bool]:
-    """Sort events chronologically. Returns (sorted_events, ordering_verifiable)."""
+    """Sort events chronologically while enforcing within-session seq vs timestamp consistency."""
     if len(events) <= 1:
         return list(events), True
-    sess_ids = {str(e.get("session_id") or "") for e in events}
-    if len(sess_ids) <= 1:
+    by_sess: dict[str, list[dict[str, Any]]] = {}
+    for ev in events:
+        by_sess.setdefault(str(ev.get("session_id") or ""), []).append(ev)
+    if len(by_sess) <= 1:
         return sorted(events, key=lambda e: int(e.get("seq") or 0)), True
 
     parsed: list[tuple[datetime, int, dict[str, Any]]] = []
     seen_ts: dict[datetime, str] = {}
-    for ev in events:
-        dt = parse_iso_utc(ev.get("timestamp_utc") or ev.get("ts"))
-        if dt is None:
-            return list(events), False
-        sid = str(ev.get("session_id") or "")
-        prev_sid = seen_ts.get(dt)
-        if prev_sid is not None and prev_sid != sid:
-            return list(events), False
-        seen_ts[dt] = sid
-        parsed.append((dt, int(ev.get("seq") or 0), ev))
+    for sid, sess_events in by_sess.items():
+        seq_sorted = sorted(sess_events, key=lambda e: int(e.get("seq") or 0))
+        prev_dt: datetime | None = None
+        for ev in seq_sorted:
+            dt = parse_iso_utc(ev.get("timestamp_utc") or ev.get("ts"))
+            if dt is None:
+                return list(events), False
+            if prev_dt is not None and dt < prev_dt:
+                return list(events), False
+            prev_dt = dt
+            prev_sid = seen_ts.get(dt)
+            if prev_sid is not None and prev_sid != sid:
+                return list(events), False
+            seen_ts[dt] = sid
+            parsed.append((dt, int(ev.get("seq") or 0), ev))
     parsed.sort(key=lambda item: (item[0], item[1]))
     return [item[2] for item in parsed], True
 
@@ -286,6 +314,7 @@ def evaluate_reviewer_audit_sequence(
     cap = chk.get("epistemic_cap")
 
     excl_pat = re.compile(str(rule["exclude_command_regex"])) if rule.get("exclude_command_regex") else None
+    cmd_pat = re.compile(str(rule["command_regex"]))
     dis_pat = re.compile(str(rule["disallow_command_regex"])) if rule.get("disallow_command_regex") else None
     pre_read_pat = re.compile(str(rule["required_pre_read_regex"])) if rule.get("required_pre_read_regex") else None
     verdict_pat = re.compile(str(rule["require_stdout_verdict_regex"])) if rule.get("require_stdout_verdict_regex") else None
@@ -294,7 +323,7 @@ def evaluate_reviewer_audit_sequence(
     matched: list[dict[str, Any]] = []
     for ev in cmd_evts:
         cmd = str(ev.get("command") or "")
-        if is_reviewer_preflight_command(cmd) or (excl_pat and excl_pat.search(cmd)):
+        if not has_executable_command_segment(cmd, cmd_pat, excl_pat=excl_pat, include_test_tools=False):
             preflight_filtered += 1
             continue
         matched.append(ev)
@@ -501,20 +530,35 @@ def _extract_round_num(raw: Any) -> int | None:
     return int(val) if val and val.isdigit() else None
 
 
+def _pick_str_field(raw: dict[str, Any], keys: tuple[str, ...], *, source_label: str, line_ref: int, field_name: str, required: bool = False) -> str | None:
+    for k in keys:
+        if k in raw and raw[k] is not None:
+            val = raw[k]
+            if not isinstance(val, str):
+                raise AgcBlockedError("CORRUPT_REVIEW_RECORD", detail=f"Field '{k}' must be a string in {source_label}:{line_ref}")
+            stripped = val.strip()
+            if stripped:
+                return stripped
+    if required:
+        raise AgcBlockedError("CORRUPT_REVIEW_RECORD", detail=f"Review record missing {field_name} in {source_label}:{line_ref}")
+    return None
+
+
 def _normalize_record_dict(raw: dict[str, Any], *, source_label: str, line_ref: int) -> dict[str, Any]:
-    raw_stage_val = raw.get("raw_stage_label") or raw.get("review_stage") or raw.get("stage") or raw.get("review")
-    raw_outcome_val = raw.get("outcome") or raw.get("verdict")
-    if not str(raw_stage_val or "").strip() or not str(raw_outcome_val or "").strip():
-        raise AgcBlockedError("CORRUPT_REVIEW_RECORD", detail=f"Review record missing stage or outcome in {source_label}:{line_ref}")
-    raw_stage = str(raw_stage_val).strip()
-    stage = normalize_review_stage(str(raw.get("review_stage") or raw_stage))
-    rev = _extract_sha(raw.get("reviewed_revision") or raw.get("revision") or raw.get("sha") or raw_stage)
+    raw_stage = _pick_str_field(raw, ("raw_stage_label", "review_stage", "stage", "review"), source_label=source_label, line_ref=line_ref, field_name="stage", required=True)
+    assert raw_stage is not None
+    norm_stage_input = _pick_str_field(raw, ("review_stage",), source_label=source_label, line_ref=line_ref, field_name="review_stage") or raw_stage
+    raw_outcome = _pick_str_field(raw, ("outcome", "verdict"), source_label=source_label, line_ref=line_ref, field_name="outcome", required=True)
+    assert raw_outcome is not None
+    stage = normalize_review_stage(norm_stage_input)
+    rev_raw = _pick_str_field(raw, ("reviewed_revision", "revision", "sha"), source_label=source_label, line_ref=line_ref, field_name="reviewed_revision")
+    rev = _extract_sha(rev_raw or raw_stage)
     rec_ts = raw.get("record_timestamp") or raw.get("timestamp_utc") or raw.get("timestamp")
     ts_str = str(rec_ts).strip() if parse_iso_utc(rec_ts) else None
     rounds_raw = raw.get("round_number") if raw.get("round_number") is not None else raw.get("rounds_used") or raw.get("rounds")
     rounds_int = _extract_round_num(rounds_raw)
-    tier_raw = str(raw.get("tier_or_type") or raw.get("tier") or "unknown").strip()
-    outcome = _normalize_outcome(raw_outcome_val)
+    tier_raw = _pick_str_field(raw, ("tier_or_type", "tier"), source_label=source_label, line_ref=line_ref, field_name="tier_or_type") or "unknown"
+    outcome = _normalize_outcome(raw_outcome)
     if outcome not in _VALID_RECORD_OUTCOMES:
         raise AgcBlockedError("CORRUPT_REVIEW_RECORD", detail=f"Invalid review outcome in {source_label}")
     digest = hashlib.sha256(f"{source_label}:{line_ref}:{raw_stage}:{outcome}:{rev}".encode("utf-8")).hexdigest()[:12]
@@ -609,24 +653,24 @@ def _parse_markdown_review_tables(lines: list[str], source_label: str) -> list[d
             while j < len(lines) and lines[j].strip().startswith("|"):
                 if is_rev_tbl:
                     cells = [c.strip() for c in lines[j].strip("|").split("|")]
-                    if len(cells) == len(headers):
-                        row: dict[str, Any] = {}
-                        for h, val in zip(headers, cells):
-                            if "revision" in h or "sha" in h:
-                                row["reviewed_revision"] = val
-                            elif "reviewer" in h:
-                                row["reviewer_requested"] = val
-                            elif any(k in h for k in ("tier", "等级")):
-                                row["tier_or_type"] = val
-                            elif any(k in h for k in ("outcome", "result", "结论", "结果", "轮次")):
-                                row["outcome"] = val
-                                row.setdefault("rounds", val)
-                            elif "timestamp" in h or "time" in h:
-                                row["record_timestamp"] = val
-                            elif _is_stage_column_header(h):
-                                row["review"] = val
-                        if row.get("review") and row.get("outcome"):
-                            records.append(_normalize_record_dict(row, source_label=source_label, line_ref=j + 1))
+                    if len(cells) != len(headers):
+                        raise AgcBlockedError("CORRUPT_REVIEW_RECORD", detail=f"Malformed Markdown review table row in {source_label}:{j + 1}")
+                    row: dict[str, Any] = {}
+                    for h, val in zip(headers, cells):
+                        if "revision" in h or "sha" in h:
+                            row["reviewed_revision"] = val
+                        elif "reviewer" in h:
+                            row["reviewer_requested"] = val
+                        elif any(k in h for k in ("tier", "等级")):
+                            row["tier_or_type"] = val
+                        elif any(k in h for k in ("outcome", "result", "结论", "结果", "轮次")):
+                            row["outcome"] = val
+                            row.setdefault("rounds", val)
+                        elif "timestamp" in h or "time" in h:
+                            row["record_timestamp"] = val
+                        elif _is_stage_column_header(h):
+                            row["review"] = val
+                    records.append(_normalize_record_dict(row, source_label=source_label, line_ref=j + 1))
                 j += 1
             idx = j
             continue
@@ -730,11 +774,16 @@ def _correlate_stage_opportunity(stage: str, opportunities: list[dict[str, Any]]
         o for o in opportunities
         if o.get("review_facts") is not None
         or str(o.get("stage") or "").lower() in {"spec_review", "plan_review", "product_experience", "pre_pr_review", "pre_pr", "independent_review", "ui_review", "ux_review", "review"}
+        or o.get("stage_aliases")
     ]
+    # Pass 1: exact stage / stage_aliases / exact-prefix matches so specific gates precede generic independent_review
     for opp in review_opps:
         ost = str(opp.get("stage") or "").lower()
         oid = str(opp.get("id") or "").lower()
-        if stage == "pre_pr" and (ost in {"pre_pr_review", "pre_pr", "independent_review", "review"} or any(k in oid for k in ("pre_pr", "pre-pr", "reviewer", "pr_review"))):
+        aliases = {normalize_review_stage(str(a)) for a in (opp.get("stage_aliases") or []) if isinstance(a, str)}
+        if stage in aliases:
+            return opp
+        if stage == "pre_pr" and (ost in {"pre_pr_review", "pre_pr"} or any(k in oid for k in ("pre_pr", "pre-pr", "pr_review"))):
             return opp
         if stage == "spec" and ("spec" in ost or "spec" in oid):
             return opp
@@ -742,7 +791,15 @@ def _correlate_stage_opportunity(stage: str, opportunities: list[dict[str, Any]]
             return opp
         if stage == "product_experience" and (ost in {"product_experience", "ui_review", "ux_review"} or any(k in oid for k in ("visual", "experience", "ui_", "ux_"))):
             return opp
-        if stage == "independent_review" and (ost in {"independent_review", "pre_pr_review", "pre_pr", "review"} or any(k in oid for k in ("reviewer", "review"))):
+        if stage == "independent_review" and ost == "independent_review":
+            return opp
+    # Pass 2: generic independent_review <-> pre_pr fallback
+    for opp in review_opps:
+        ost = str(opp.get("stage") or "").lower()
+        oid = str(opp.get("id") or "").lower()
+        if stage == "pre_pr" and (ost in {"independent_review", "review"} or "reviewer" in oid):
+            return opp
+        if stage == "independent_review" and (ost in {"pre_pr_review", "pre_pr", "review"} or any(k in oid for k in ("reviewer", "review"))):
             return opp
     return None
 
@@ -751,13 +808,13 @@ def _latest_verified_pass_ts(opp: dict[str, Any] | None) -> datetime | None:
     if opp is None:
         return None
     rounds = (opp.get("review_facts") or {}).get("rounds") or []
-    pass_ts = [
-        parse_iso_utc(r.get("timestamp_utc"))
-        for r in rounds
+    pass_rounds = [
+        r for r in rounds
         if r.get("verdict") == "PASS" and not r.get("approval_denied") and r.get("exit_code") == 0
     ]
-    valid = [t for t in pass_ts if t is not None]
-    return max(valid) if valid else None
+    if not pass_rounds:
+        return None
+    return parse_iso_utc(pass_rounds[-1].get("timestamp_utc"))
 
 
 def assess_work_package_review_records(

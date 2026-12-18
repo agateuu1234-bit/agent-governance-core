@@ -20,8 +20,8 @@ from .review_eval import (
     assess_work_package_review_records,
     compare_events_order,
     evaluate_reviewer_audit_sequence,
+    has_executable_command_segment,
     is_approval_denied_event,
-    is_command_preflight,
     load_review_records,
     order_cross_session_events,
 )
@@ -416,6 +416,11 @@ def _scan_agc_invocations(observed: dict[str, Any]) -> dict[str, Any]:
 
     raw_invs = list(observed["agc_invocations"])
     ordered_invs, res_order_ok = order_cross_session_events(raw_invs) if len(raw_invs) > 1 else (raw_invs, True)
+    if not res_order_ok:
+        ordered_invs = sorted(
+            raw_invs,
+            key=lambda e: (str(e.get("session_id") or ""), int(e.get("seq") or 0), str(e.get("evidence_ref") or "")),
+        )
 
     for inv in ordered_invs:
         if inv.get("agc_payload_truncated") or not inv.get("result_observed", True):
@@ -654,9 +659,13 @@ def _build_resolved(
         workflows + req_skills + sel_skills + policy_docs, lib_dir=lib_dir, roots=roots
     )
 
+    ambig_tids = (
+        not scan["resolution_order_ok"]
+        and len({str(p.get("task_id")) for inv in observed["agc_invocations"] for p in [inv.get("agc_payload")] if isinstance(p, dict) and p.get("task_id")}) > 1
+    )
     return {
         **st_fields,
-        "task_id": _first_non_empty_value(auth_sources, "task_id"),
+        "task_id": None if ambig_tids else _first_non_empty_value(auth_sources, "task_id"),
         "work_class": _first_non_empty_value(auth_sources, "work_class"),
         "catalog_schema": _first_non_empty_value(meta_sources, "catalog_schema"),
         "governance_mode": _first_non_empty_value(meta_sources, "governance_mode"),
@@ -673,7 +682,7 @@ def _build_resolved(
         "saved_harness": saved_harness,
         "state_verified": state_verified,
         "raw_snapshot_task_id": snapshot_meta.get("task_id") if isinstance(snapshot_meta, dict) else None,
-        "trace_resolved_task_id": latest_payload.get("task_id") or load_inner.get("task_id"),
+        "trace_resolved_task_id": None if ambig_tids else (latest_payload.get("task_id") or load_inner.get("task_id")),
         "last_resolution_seq": scan["last_resolution_seq"],
         "latest_resolution_kind": scan["latest_kind"],
         "resolve_history": scan["resolve_history"],
@@ -698,8 +707,30 @@ def _has_correlation_mismatch(declared: dict[str, Any], resolved: dict[str, Any]
     return cat_mismatch or prof_mismatch or sha_mismatch
 
 
-def _assess_historical_correlation(declared: dict[str, Any], resolved: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+def _assess_historical_correlation(
+    declared: dict[str, Any],
+    resolved: dict[str, Any],
+    observed: dict[str, Any] | None = None,
+) -> tuple[str, dict[str, Any]]:
     """Enforce User Constraint #4 & Item 1: never judge history or claim alignment without content-hash proof."""
+    invs = (observed or {}).get("agc_invocations") or []
+    if len(invs) > 1:
+        _, inv_order_ok = order_cross_session_events(invs)
+        tids = {
+            str(p.get("task_id"))
+            for inv in invs
+            for p in [inv.get("agc_payload")]
+            if isinstance(p, dict) and p.get("task_id")
+        }
+        if not inv_order_ok and len(tids) > 1:
+            return "unverifiable_ordering", _opp(
+                "historical_governance_correlation",
+                "Historical governance and task correlation",
+                "startup_resolution",
+                "U",
+                "CROSS_SESSION_ORDERING_UNVERIFIABLE",
+                detail="Multiple trace task_ids appear across sessions without verifiable chronological ordering.",
+            )
     snap_tid = resolved.get("raw_snapshot_task_id")
     trace_tid = resolved.get("trace_resolved_task_id")
     if snap_tid and trace_tid and snap_tid != trace_tid:
@@ -854,6 +885,15 @@ def _check_governance_resolution(
 ) -> dict[str, Any]:
     writes = observed["files_written"]
     agc_calls = observed["agc_invocations"]
+    if len(agc_calls) > 1:
+        _, agc_order_ok = order_cross_session_events(agc_calls)
+        statuses = {
+            str(inv["agc_payload"].get("status")).upper()
+            for inv in agc_calls
+            if isinstance(inv.get("agc_payload"), dict) and inv["agc_payload"].get("status")
+        }
+        if not agc_order_ok and len(statuses) > 1:
+            return _opp("governance_resolution_or_recovery", "Execute AGC resolve or load", "startup_resolution", "U", "CROSS_SESSION_ORDERING_UNVERIFIABLE", [agc_calls[0]["evidence_ref"]])
     res_ok_inv = next(
         (inv for inv in agc_calls if isinstance(inv.get("agc_payload"), dict) and inv["agc_payload"].get("status") in {"RESOLVED", "LOADED"}),
         None,
@@ -871,7 +911,8 @@ def _check_governance_resolution(
     return _opp("governance_resolution_or_recovery", "Execute AGC resolve or load", "startup_resolution", "NA", "NO_SUBSTANTIVE_WORK")
 
 
-def _find_saved_snapshot_ref(observed: dict[str, Any]) -> Any:
+def _find_saved_snapshot_ref_ordered(observed: dict[str, Any]) -> tuple[Any, Any]:
+    """Return `(saved_ref, unverifiable_ordering_ref)` without treating unorderable writes as missing."""
     agc_calls = observed["agc_invocations"]
     writes = observed["files_written"]
     for inv in agc_calls:
@@ -882,21 +923,24 @@ def _find_saved_snapshot_ref(observed: dict[str, Any]) -> Any:
             and not inv.get("is_error")
             and inv.get("result_observed", True)
         ):
-            return inv["evidence_ref"]
-    for inv in observed["agc_invocations"]:
+            return inv["evidence_ref"], None
+    unverifiable_ref: Any = None
+    for inv in agc_calls:
         save_arg = inv.get("save_path_arg")
         if save_arg and _is_resolve_command(inv.get("command")):
-            match_w = next(
-                (
-                    w for w in writes
-                    if (w["path"] == save_arg or w["path"].endswith(f"/{save_arg}"))
-                    and (compare_events_order(inv, w) == -1)
-                ),
-                None,
-            )
-            if match_w:
-                return match_w["evidence_ref"]
-    return None
+            for w in writes:
+                if w["path"] == save_arg or w["path"].endswith(f"/{save_arg}"):
+                    cmp_sw = compare_events_order(inv, w)
+                    if cmp_sw == -1:
+                        return w["evidence_ref"], None
+                    if cmp_sw is None and unverifiable_ref is None:
+                        unverifiable_ref = w["evidence_ref"]
+    return None, unverifiable_ref
+
+
+def _find_saved_snapshot_ref(observed: dict[str, Any]) -> Any:
+    ref, _ = _find_saved_snapshot_ref_ordered(observed)
+    return ref
 
 
 def _check_snapshot_persistence(observed: dict[str, Any], resolved: dict[str, Any]) -> dict[str, Any]:
@@ -904,9 +948,11 @@ def _check_snapshot_persistence(observed: dict[str, Any], resolved: dict[str, An
     if resolved["final_agc_status"] in {"BLOCKED", "DRIFTED"} or resolved.get("governance_mode") == "skills_only" or not writes:
         return _opp("snapshot_persistence", "Persist per-task snapshot (--save)", "persistence", "NA", "SNAPSHOT_NOT_REQUIRED_FOR_SESSION")
 
-    save_ok_ref = _find_saved_snapshot_ref(observed)
+    save_ok_ref, unv_ref = _find_saved_snapshot_ref_ordered(observed)
     if save_ok_ref:
         return _opp("snapshot_persistence", "Persist per-task snapshot (--save)", "persistence", "E", "SNAPSHOT_SAVED", [save_ok_ref])
+    if unv_ref:
+        return _opp("snapshot_persistence", "Persist per-task snapshot (--save)", "persistence", "U", "CROSS_SESSION_ORDERING_UNVERIFIABLE", [unv_ref])
     if not resolved["had_resolve"]:
         if resolved.get("had_truncated_resolve"):
             return _opp("snapshot_persistence", "Persist per-task snapshot (--save)", "persistence", "U", "TRUNCATED_TOOL_OUTPUT")
@@ -1419,11 +1465,11 @@ def _eval_layer_b_command_match(
     cid = chk["id"]
     title = str(chk.get("title") or cid)
     stage = str(chk.get("stage") or "custom")
+    cmd_pat = re.compile(str(rule["command_regex"]))
     excl_pat = re.compile(str(rule["exclude_command_regex"])) if rule.get("exclude_command_regex") else None
     cmd_evts = [
         ev for ev in cmd_evts
-        if not is_command_preflight(str(ev.get("command") or ""))
-        and not (excl_pat and excl_pat.search(str(ev.get("command") or "")))
+        if has_executable_command_segment(str(ev.get("command") or ""), cmd_pat, excl_pat=excl_pat, include_test_tools=True)
     ]
 
     if not cmd_evts:
@@ -1462,6 +1508,9 @@ def _eval_layer_b_command_match(
             if res.get("status") == "U" and res.get("reason_code") == "CONDITIONAL_SHELL_EXIT_UNVERIFIED":
                 pending_unverified = res
                 continue
+            if res.get("status") == "U" and res.get("reason_code") == "CROSS_SESSION_ORDERING_UNVERIFIABLE":
+                unorderable_ref = unorderable_ref or (res.get("evidence_refs") or [ev["evidence_ref"]])[0]
+                continue
             return res
 
     if pending_unverified is not None:
@@ -1493,8 +1542,12 @@ def _evaluate_layer_b_check(
         return pre
     unreliable = bool(observed["truncation_and_completeness"]["has_truncated_output"]) or term_status != "completed"
     if chk["evidence_rule"]["kind"] in {"file_read_match", "file_write_match"}:
-        return _eval_layer_b_file_match(chk, observed, unreliable)
-    return _eval_layer_b_command_match(chk, list(trace.get("events") or []), observed, unreliable, term_status=term_status)
+        out = _eval_layer_b_file_match(chk, observed, unreliable)
+    else:
+        out = _eval_layer_b_command_match(chk, list(trace.get("events") or []), observed, unreliable, term_status=term_status)
+    if chk.get("stage_aliases"):
+        out["stage_aliases"] = list(chk["stage_aliases"])
+    return out
 
 
 def _compute_execution_breakdown(opportunities: list[dict[str, Any]]) -> dict[str, int]:
@@ -1638,7 +1691,7 @@ def analyze_trace(
         roots=roots,
         profile_path=profile_path,
     )
-    corr_status, corr_opp = _assess_historical_correlation(declared_obj, resolved)
+    corr_status, corr_opp = _assess_historical_correlation(declared_obj, resolved, observed)
     declared_obj["correlation_status"] = corr_status
 
     opportunities = _evaluate_layer_a(trace, observed, resolved, declared_obj, corr_opp, analytics_mode=eff_mode)
@@ -1800,7 +1853,7 @@ def analyze_work_package(
 
     observed, merged_events, wp_term, any_trunc = _merge_wp_observed(primary_traces)
     resolved = _build_resolved(observed, state_path=state_path, lib_dir=lib_dir, roots=roots, profile_path=profile_path)
-    corr_status, corr_opp = _assess_historical_correlation(declared_obj, resolved)
+    corr_status, corr_opp = _assess_historical_correlation(declared_obj, resolved, observed)
     declared_obj["correlation_status"] = corr_status
 
     synth_trace = {
