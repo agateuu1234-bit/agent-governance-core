@@ -74,7 +74,7 @@ def _trace(
     sess: dict[str, object] = {
         "session_id": session_id,
         "harness": harness,
-        "cwd": "/tmp/ws",
+        "cwd": "/repo",
         "terminal_status": terminal_status,
         "model": "gemini-test",
         "governance_version": "unknown",
