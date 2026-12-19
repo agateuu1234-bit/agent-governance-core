@@ -137,6 +137,12 @@ def _split_top_level_segments(command: str) -> list[str]:
     return [seg for seg, _ in _split_top_level_delims(command, ("&&", "||", "|", ";", "\n")) if seg]
 
 
+_OUTER_SHELL_OR_LAUNCHER_BINS = frozenset({
+    "sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish",
+    "env", "command", "builtin", "exec", "eval", "nohup", "timeout", "nice", "ionice", "sudo",
+})
+
+
 def has_unverified_shell_exit(
     command: str | None,
     *,
@@ -192,10 +198,10 @@ def has_unverified_shell_exit(
     if in_sq or in_dq or esc:
         return True
     for seg, _ in _split_top_level_delims(command, ("&&",)):
-        tokens = seg.split()
-        while tokens and (_ENV_ASSIGN_RE.match(tokens[0]) or Path(tokens[0]).name == "env"):
+        tokens = [t.strip("'\"") for t in seg.split()]
+        while tokens and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=.*", tokens[0]):
             tokens = tokens[1:]
-        if tokens and Path(tokens[0]).name.lower() in {"sh", "bash", "zsh", "dash", "ksh"}:
+        if tokens and Path(tokens[0]).name.lower() in _OUTER_SHELL_OR_LAUNCHER_BINS:
             return True
     return False
 

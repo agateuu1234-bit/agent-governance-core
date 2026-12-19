@@ -242,6 +242,9 @@ class Phase2AObservabilityTests(unittest.TestCase):
             ("omp --model x --print || true", "Verdict: CHANGES_REQUIRED"),
             ("! omp --model x --print", "Verdict: PASS"),
             ("bash -c 'omp --model x --print || true'", "Verdict: PASS"),
+            ("env -i bash -c 'omp --model x --print; true'", "Verdict: PASS"),
+            ("env -- bash -c 'omp --model x --print || true'", "Verdict: PASS"),
+            ("command bash -c 'omp --model x --print || true'", "Verdict: PASS"),
         ):
             r_wrap = _eval_layer_b_command_match(
                 check,
@@ -398,6 +401,9 @@ class Phase2AObservabilityTests(unittest.TestCase):
             "cd /repo && ! pytest -q",
             "bash -c 'pytest -q; true'",
             "sh -c 'pytest -q'",
+            "env -i bash -c 'pytest -q; true'",
+            "env -- bash -c 'pytest -q; true'",
+            "command bash -c 'pytest -q; true'",
         ):
             rep_u = analyze_trace(_trace([
                 _ev(1, tool_name="write_file", target_path="/repo/a.py"),
