@@ -391,7 +391,7 @@ def _make_event(
         "harness": harness,
         "timestamp_utc": ts,
         "event_type": event_type,
-        "evidence_ref": {"source_label": source_label, "line_number": line_number, "step_index": step_index},
+        "evidence_ref": {"source_label": source_label, "session_id": session_id or source_label, "line_number": line_number, "step_index": step_index},
         "truncated": truncated,
         "result_observed": result_observed,
         "tool_name": tool_name,
@@ -1739,7 +1739,17 @@ def load_trace(
         unique_sid = f"{source_label}#{sid_hash}"
         session = {**session, "session_id": unique_sid}
         events = [
-            {**ev, "session_id": unique_sid} if ev.get("session_id") == source_label else ev
+            {
+                **ev,
+                "session_id": unique_sid,
+                "evidence_ref": (
+                    {**ev["evidence_ref"], "session_id": unique_sid}
+                    if isinstance(ev.get("evidence_ref"), dict)
+                    else ev.get("evidence_ref")
+                ),
+            }
+            if ev.get("session_id") == source_label
+            else ev
             for ev in events
         ]
 

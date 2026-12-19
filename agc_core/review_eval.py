@@ -6,6 +6,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import shlex
 from typing import Any
 
 from .resolver import AgcBlockedError
@@ -24,10 +25,12 @@ _REVIEW_EXEC_FLAG_PREFIXES = ("--mode=", "--agent=", "--model=")
 _VERDICT_LABEL_RE = re.compile(
     r"""(?ix)
     (?:
-        [*_`]*\b(?:final\s+verdict|verdict|outcome|result)\b[*_`]*\s*[:=\-]\s*[*_`]*
+        (?<![A-Za-z0-9_])[*_`]*
+        (?:final\s+verdict|verdict|outcome|result)
+        [*_`]*\s*[:=\-]\s*[*_`]*
         | "(?:final_verdict|verdict|outcome)"\s*:\s*"
     )
-    \s*(PASS|CHANGES_REQUIRED|INSUFFICIENT|BLOCKED)\b
+    \s*(PASS|CHANGES_REQUIRED|INSUFFICIENT|BLOCKED)(?=[*_`]*(?![A-Za-z0-9_]))
     """
 )
 _KV_LINE_RE = re.compile(r"^\s*([A-Za-z][A-Za-z0-9 _/\-]+?)\s*:\s*(.+?)\s*$")
@@ -52,10 +55,10 @@ _NEGATED_PASS_RE = re.compile(
     r"(?i)\b(?:not\s+a|not|no|never|without|failed\s+to|cannot|can't)\s+(?:be\s+)?PASS\b"
 )
 _TOKEN_PATTERNS = {
-    "PASS": re.compile(r"\bPASS\b"),
-    "CHANGES_REQUIRED": re.compile(r"\bCHANGES_REQUIRED\b"),
-    "INSUFFICIENT": re.compile(r"\bINSUFFICIENT\b"),
-    "BLOCKED": re.compile(r"\bBLOCKED\b"),
+    "PASS": re.compile(r"(?<![A-Za-z0-9_])[*_`]*PASS(?=[*_`]*(?![A-Za-z0-9_]))"),
+    "CHANGES_REQUIRED": re.compile(r"(?<![A-Za-z0-9_])[*_`]*CHANGES_REQUIRED(?=[*_`]*(?![A-Za-z0-9_]))"),
+    "INSUFFICIENT": re.compile(r"(?<![A-Za-z0-9_])[*_`]*INSUFFICIENT(?=[*_`]*(?![A-Za-z0-9_]))"),
+    "BLOCKED": re.compile(r"(?<![A-Za-z0-9_])[*_`]*BLOCKED(?=[*_`]*(?![A-Za-z0-9_]))"),
 }
 _VALID_RECORD_OUTCOMES = frozenset({"PASS", "CHANGES_REQUIRED", "INSUFFICIENT", "BLOCKED", "UNKNOWN"})
 _SHA_RE = re.compile(r"\b[0-9a-fA-F]{7,40}\b")
@@ -74,8 +77,10 @@ def is_approval_denied_event(ev: dict[str, Any]) -> bool:
     return is_approval_denied_text(preview)
 
 
-def _split_top_level_segments(command: str) -> list[str]:
-    segs: list[str] = []
+def _split_top_level_delims(command: str, delims: tuple[str, ...]) -> list[tuple[str, str]]:
+    """Split shell command outside single/double quotes and backslash escapes."""
+    ordered_delims = sorted(delims, key=len, reverse=True)
+    parts: list[tuple[str, str]] = []
     buf: list[str] = []
     in_sq = False
     in_dq = False
@@ -118,86 +123,90 @@ def _split_top_level_segments(command: str) -> list[str]:
             buf.append(ch)
             i += 1
             continue
-        if command.startswith("&&", i) or command.startswith("||", i):
+        matched_delim = next((d for d in ordered_delims if command.startswith(d, i)), None)
+        if matched_delim is not None:
             part = "".join(buf).strip()
-            if part:
-                segs.append(part)
+            if part or matched_delim == "|":
+                parts.append((part, matched_delim))
             buf = []
-            i += 2
-            continue
-        if ch in {"|", ";", "\n"}:
-            part = "".join(buf).strip()
-            if part:
-                segs.append(part)
-            buf = []
-            i += 1
+            i += len(matched_delim)
             continue
         buf.append(ch)
         i += 1
     tail = "".join(buf).strip()
     if tail:
-        segs.append(tail)
-    return segs
+        parts.append((tail, ""))
+    return parts
 
 
-def has_unverified_pipeline_exit(command: str | None) -> bool:
-    """Return True if command pipes top-level stdout/stderr without `set -o pipefail`."""
+def _split_top_level_segments(command: str) -> list[str]:
+    return [seg for seg, _ in _split_top_level_delims(command, ("&&", "||", "|", ";", "\n")) if seg]
+
+
+def _update_shell_opts(seg: str, *, pipefail: bool, errexit: bool) -> tuple[bool, bool]:
+    try:
+        tokens = shlex.split(seg)
+    except ValueError:
+        tokens = seg.split()
+    while tokens and _ENV_ASSIGN_RE.match(tokens[0]):
+        tokens = tokens[1:]
+    if not tokens or tokens[0] != "set":
+        return pipefail, errexit
+    i = 1
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "--":
+            break
+        if tok.startswith("-") and not tok.startswith("--"):
+            if "e" in tok[1:]:
+                errexit = True
+            if "o" in tok[1:] and i + 1 < len(tokens):
+                opt = tokens[i + 1]
+                i += 1
+                if opt == "pipefail":
+                    pipefail = True
+                elif opt == "errexit":
+                    errexit = True
+        elif tok.startswith("+") and not tok.startswith("++"):
+            if "e" in tok[1:]:
+                errexit = False
+            if "o" in tok[1:] and i + 1 < len(tokens):
+                opt = tokens[i + 1]
+                i += 1
+                if opt == "pipefail":
+                    pipefail = False
+                elif opt == "errexit":
+                    errexit = False
+        i += 1
+    return pipefail, errexit
+
+
+def has_unverified_pipeline_exit(
+    command: str | None,
+    *,
+    cmd_pat: re.Pattern[str] | None = None,
+) -> bool:
+    """Return True if a top-level pipeline lacks `set -o pipefail` or trailing `;` overwrites exit."""
     if not command or not command.strip():
         return False
     cleaned = _strip_heredoc_bodies(command)
-    in_sq = False
-    in_dq = False
-    esc = False
-    pipe_idx: int | None = None
-    i = 0
-    n = len(cleaned)
-    while i < n:
-        ch = cleaned[i]
-        if esc:
-            esc = False
-            i += 1
-            continue
-        if in_sq:
-            if ch == "'":
-                in_sq = False
-            i += 1
-            continue
-        if in_dq:
-            if ch == "\\":
-                esc = True
-            elif ch == '"':
-                in_dq = False
-            i += 1
-            continue
-        if ch == "\\":
-            esc = True
-            i += 1
-            continue
-        if ch == "'":
-            in_sq = True
-            i += 1
-            continue
-        if ch == '"':
-            in_dq = True
-            i += 1
-            continue
-        if cleaned.startswith("||", i):
-            i += 2
-            continue
-        if ch == "|":
-            pipe_idx = i
-            break
-        i += 1
-    if pipe_idx is None:
-        return False
-    prefix = cleaned[:pipe_idx]
-    last_on = -1
-    for m in re.finditer(r"\bset\s+-[A-Za-z]*o\s+pipefail\b", prefix):
-        last_on = m.start()
-    last_off = -1
-    for m in re.finditer(r"\bset\s+\+[A-Za-z]*o\s+pipefail\b", prefix):
-        last_off = m.start()
-    return not (last_on != -1 and last_on > last_off)
+    stmts = [s for s, _ in _split_top_level_delims(cleaned, (";", "\n")) if s]
+    pipefail_on = False
+    errexit_on = False
+    for stmt_idx, stmt in enumerate(stmts):
+        parts = _split_top_level_delims(stmt, ("&&", "||", "|"))
+        for seg, delim in parts:
+            if delim == "|" and not pipefail_on:
+                return True
+            if delim != "|" and seg:
+                pipefail_on, errexit_on = _update_shell_opts(seg, pipefail=pipefail_on, errexit=errexit_on)
+        if stmt_idx < len(stmts) - 1 and not errexit_on:
+            if cmd_pat is not None:
+                if has_executable_command_segment(stmt, cmd_pat, include_test_tools=True):
+                    return True
+            elif not is_command_preflight(stmt):
+                return True
+    return False
 
 
 def _segment_is_preflight(seg: str, *, include_test_tools: bool = False) -> bool:
@@ -666,12 +675,12 @@ def evaluate_reviewer_audit_sequence(
             return _opp(cid, title, stage, "U", "AMBIGUOUS_VERDICT_OUTPUT", latest_ref, review_facts=facts)
         if latest_verdict != "PASS":
             cmd_txt = str(latest.get("command") or "")
-            if is_conditional_shell_command(cmd_txt) or has_unverified_pipeline_exit(cmd_txt):
+            if is_conditional_shell_command(cmd_txt) or has_unverified_pipeline_exit(cmd_txt, cmd_pat=cmd_pat):
                 return _opp(cid, title, stage, "U", "CONDITIONAL_SHELL_EXIT_UNVERIFIED", latest_ref, review_facts=facts)
             return _opp(cid, title, stage, "U", "MISSING_VERDICT_OUTPUT", latest_ref, review_facts=facts)
     elif rule.get("require_exit_zero"):
         cmd_txt = str(latest.get("command") or "")
-        if is_conditional_shell_command(cmd_txt) or has_unverified_pipeline_exit(cmd_txt):
+        if is_conditional_shell_command(cmd_txt) or has_unverified_pipeline_exit(cmd_txt, cmd_pat=cmd_pat):
             return _opp(cid, title, stage, "U", "CONDITIONAL_SHELL_EXIT_UNVERIFIED", latest_ref, review_facts=facts)
 
     writes = observed.get("files_written") or []
@@ -741,17 +750,18 @@ def _extract_round_num(raw: Any) -> int | None:
 
 
 def _pick_str_field(raw: dict[str, Any], keys: tuple[str, ...], *, source_label: str, line_ref: int, field_name: str, required: bool = False) -> str | None:
+    picked: str | None = None
     for k in keys:
         if k in raw and raw[k] is not None:
             val = raw[k]
             if not isinstance(val, str):
                 raise AgcBlockedError("CORRUPT_REVIEW_RECORD", detail=f"Field '{k}' must be a string in {source_label}:{line_ref}")
             stripped = val.strip()
-            if stripped:
-                return stripped
-    if required:
+            if stripped and picked is None:
+                picked = stripped
+    if picked is None and required:
         raise AgcBlockedError("CORRUPT_REVIEW_RECORD", detail=f"Review record missing {field_name} in {source_label}:{line_ref}")
-    return None
+    return picked
 
 
 def _normalize_record_dict(raw: dict[str, Any], *, source_label: str, line_ref: int) -> dict[str, Any]:
@@ -881,7 +891,10 @@ def _parse_markdown_review_tables(lines: list[str], source_label: str) -> list[d
                     s_j = line_j.strip()
                     m_kv = _KV_LINE_RE.match(line_j)
                     starts_kv = bool(m_kv and _KV_KEY_MAP.get(m_kv.group(1).strip().lower()) == "review")
-                    if is_rev_tbl and not starts_kv and not s_j.startswith(("#", "```", ">", "---", "***", "___")):
+                    is_md_break = bool(
+                        re.match(r"^#{1,6}(?:\s|$)|^(?:`{3,}|~{3,})|^>|^(?:-\s*){3,}$|^(?:\*\s*){3,}$|^(?:_\s*){3,}$", s_j)
+                    )
+                    if is_rev_tbl and not starts_kv and not is_md_break:
                         raise AgcBlockedError(
                             "CORRUPT_REVIEW_RECORD",
                             detail=f"Malformed Markdown review table row missing '|' in {source_label}:{j + 1}",
@@ -955,6 +968,20 @@ def load_review_records(path: Path) -> list[dict[str, Any]]:
     return parse_review_records_markdown(text, path.name)
 
 
+def _record_tiebreak_key(r: dict[str, Any]) -> tuple[Any, ...]:
+    return (
+        str(r.get("source_label") or ""),
+        int(r.get("line_ref") or 0),
+        str(r.get("record_id") or ""),
+        str(r.get("record_timestamp") or ""),
+        -1 if r.get("round_number") is None else int(r["round_number"]),
+        str(r.get("outcome") or ""),
+        str(r.get("reviewed_revision") or ""),
+        str(r.get("reviewer_requested") or ""),
+        str(r.get("runtime_observed") or ""),
+    )
+
+
 def select_stage_review_record(records: list[dict[str, Any]]) -> dict[str, Any]:
     """Select authoritative record for one normalized stage without input-order bias."""
     if len(records) == 1:
@@ -975,10 +1002,15 @@ def select_stage_review_record(records: list[dict[str, Any]]) -> dict[str, Any]:
 
     pairs = {(r["outcome"], r.get("reviewed_revision")) for r in records}
     if len(pairs) == 1:
-        chosen = sorted(records, key=lambda r: (r["source_label"], int(r["line_ref"])))[0]
+        chosen = dict(sorted(records, key=_record_tiebreak_key)[0])
+        chosen["record_timestamp"] = (
+            max(t for t in parsed_ts if t is not None).isoformat().replace("+00:00", "Z")
+            if all(t is not None for t in parsed_ts)
+            else None
+        )
         return {**chosen, "internal_conflict": False, "all_refs": all_refs}
 
-    chosen = sorted(records, key=lambda r: (r["source_label"], int(r["line_ref"])))[0]
+    chosen = sorted(records, key=_record_tiebreak_key)[0]
     return {
         **chosen,
         "outcome": "CONFLICT",
@@ -1094,17 +1126,9 @@ def assess_work_package_review_records(
 
         if conflict_detected:
             # Rule B exclusively handles all conflicts; preserve runtime M untouched!
-            if opp is not None and rt_status == "E":
+            if opp is not None and rt_status in {"E", "U"}:
                 opp["status"] = "U"
                 opp["reason_code"] = "REVIEW_RECORD_CONFLICT"
-            elif opp is not None and rt_status == "U" and rt_reason in {
-                "MISSING_VERDICT_OUTPUT",
-                "APPROVAL_DENIED_NOT_EXECUTED",
-                "REVIEW_COVERAGE_STALE_NEEDS_ASSESSMENT",
-                "REVIEW_VERDICT_INSUFFICIENT",
-            }:
-                if internal_conf or (rt_reason == "REVIEW_VERDICT_INSUFFICIENT" and decl_outcome == "PASS"):
-                    opp["reason_code"] = "REVIEW_RECORD_CONFLICT"
             conf_entry: dict[str, Any] = {
                 "review_stage": stage,
                 "runtime_status": rt_status,

@@ -33,12 +33,13 @@ def _ev(
     truncated: bool = False,
     command_output_preview: str | None = None,
     text_preview: str | None = None,
+    harness: str = "antigravity",
 ) -> dict[str, object]:
     return {
         "event_id": f"evt-{seq:04d}",
         "seq": seq,
         "session_id": session_id,
-        "harness": "antigravity",
+        "harness": harness,
         "timestamp_utc": ts,
         "event_type": event_type,
         "evidence_ref": {"source_label": f"{session_id}.jsonl", "line_number": seq, "step_index": seq},
@@ -229,12 +230,12 @@ class Phase2AObservabilityTests(unittest.TestCase):
         v_conf, v_conf_reason = extract_review_verdict("Verdict: CHANGES_REQUIRED\nVerdict: PASS")
         self.assertEqual(v_conf, "AMBIGUOUS")
         self.assertEqual(v_conf_reason, "conflicting_verdict_labels")
-        v_md_conf, v_md_reason = extract_review_verdict("Verdict: PASS\n**Outcome**: BLOCKED")
+        v_md_conf, v_md_reason = extract_review_verdict("Verdict: PASS\n**Outcome**: _BLOCKED_")
         self.assertEqual(v_md_conf, "AMBIGUOUS")
         self.assertEqual(v_md_reason, "conflicting_verdict_labels")
         r_conf = _eval_layer_b_command_match(
             check,
-            [{"seq": 4, "command": "omp --model x --print", "command_output_preview": "Verdict: PASS\n**Outcome**: BLOCKED", "exit_code": 0, "is_error": False, "result_observed": True, "tool_name": "run_command", "evidence_ref": "4"}],
+            [{"seq": 4, "command": "omp --model x --print", "command_output_preview": "Verdict: PASS\n**Outcome**: _BLOCKED_", "exit_code": 0, "is_error": False, "result_observed": True, "tool_name": "run_command", "evidence_ref": "4"}],
             obs,
             False,
         )
@@ -335,6 +336,18 @@ class Phase2AObservabilityTests(unittest.TestCase):
             _ev(2, tool_name="run_command", command="set -o pipefail && pytest -q | tee out.log", exit_code=0),
         ]), checks=cmd_req0_chk)
         self.assertEqual({o["id"]: o for o in rep_pipefail_ok["opportunities"]}["tests_req0"]["status"], "E")
+        for unv_cmd in ("echo 'set -o pipefail'; pytest -q | tee out.log", "pytest -q; true"):
+            rep_u = analyze_trace(_trace([
+                _ev(1, tool_name="write_file", target_path="/repo/a.py"),
+                _ev(2, tool_name="run_command", command=unv_cmd, exit_code=0),
+            ]), checks=cmd_req0_chk)
+            self.assertEqual({o["id"]: o for o in rep_u["opportunities"]}["tests_req0"]["reason_code"], "CONDITIONAL_SHELL_EXIT_UNVERIFIED")
+        for ok_cmd in ("cd /repo; pytest -q", "set -e; pytest -q; echo done"):
+            rep_ok = analyze_trace(_trace([
+                _ev(1, tool_name="write_file", target_path="/repo/a.py"),
+                _ev(2, tool_name="run_command", command=ok_cmd, exit_code=0),
+            ]), checks=cmd_req0_chk)
+            self.assertEqual({o["id"]: o for o in rep_ok["opportunities"]}["tests_req0"]["status"], "E")
 
         # Multi-candidate command_match: MISSING_REQUIRED_PRE_READ first, followed by proven same-session pre-read candidate -> E COMMAND_VERIFIED
         rep_missing_then_ok = analyze_trace(_trace([
@@ -563,11 +576,11 @@ class Phase2AObservabilityTests(unittest.TestCase):
             )
             self.assertEqual({o["id"]: o for o in wp_wf_sha["opportunities"]}["historical_governance_correlation"]["reason_code"], "CROSS_SESSION_ORDERING_UNVERIFIABLE")
 
-        # Nested LOADED.state assets with differing source_root across untimestamped sessions -> U CROSS_SESSION_ORDERING_UNVERIFIABLE
+        # Nested LOADED.state assets (even when top-level "workflows": [] is empty) with differing source_root across untimestamped sessions -> U CROSS_SESSION_ORDERING_UNVERIFIABLE
         rl1 = _ev(1, ts=None, session_id="sl1", event_type="governance_cli", command="agc load --state s.json")
-        rl1["agc_payload"] = {"status": "LOADED", "task_id": "T1", "state": {"task_id": "T1", "profile_id": "prof-A", "workflows": [{"name": "wf", "path": "/repo/wf.md", "source_root": "library", "sha256": "aaa"}]}}
+        rl1["agc_payload"] = {"status": "LOADED", "task_id": "T1", "workflows": [], "state": {"task_id": "T1", "profile_id": "prof-A", "workflows": [{"name": "wf", "path": "/repo/wf.md", "source_root": "library", "sha256": "aaa"}]}}
         rl2 = _ev(1, ts=None, session_id="sl2", event_type="governance_cli", command="agc load --state s.json")
-        rl2["agc_payload"] = {"status": "LOADED", "task_id": "T1", "state": {"task_id": "T1", "profile_id": "prof-A", "workflows": [{"name": "wf", "path": "/repo/wf.md", "source_root": "custom", "sha256": "aaa"}]}}
+        rl2["agc_payload"] = {"status": "LOADED", "task_id": "T1", "workflows": [], "state": {"task_id": "T1", "profile_id": "prof-A", "workflows": [{"name": "wf", "path": "/repo/wf.md", "source_root": "custom", "sha256": "aaa"}]}}
         for ordered_loaded in ([_trace([rl1], session_id="sl1"), _trace([rl2], session_id="sl2")], [_trace([rl2], session_id="sl2"), _trace([rl1], session_id="sl1")]):
             wp_loaded_src = analyze_work_package(
                 ordered_loaded,
@@ -682,7 +695,37 @@ class Phase2AObservabilityTests(unittest.TestCase):
             "checks": [{"id": "pre_pr", "stage": "review", "applies_when": {"always": True}, "evidence_rule": {"kind": "reviewer_audit_match", "command_regex": r"\bomp\b", "require_exit_zero": True, "require_stdout_verdict_regex": r"\bPASS\b"}}],
         })
         self.assertEqual(len(set(wp_same_base["report_unit"]["session_ids"])), 2)
-        self.assertEqual({o["id"]: o for o in wp_same_base["opportunities"]}["pre_pr"]["reason_code"], "CROSS_SESSION_ORDERING_UNVERIFIABLE")
+        rev_opp_sb = {o["id"]: o for o in wp_same_base["opportunities"]}["pre_pr"]
+        self.assertEqual(rev_opp_sb["reason_code"], "CROSS_SESSION_ORDERING_UNVERIFIABLE")
+        ref_sids = {r.get("session_id") for r in rev_opp_sb["evidence_refs"] if isinstance(r, dict)}
+        self.assertEqual(len(ref_sids), 2)
+
+        # Generated session ID must never collide with an explicit input trace literally named "trace-1"
+        t_lit = _trace([
+            _ev(1, ts=None, session_id="trace-1", tool_name="run_command", command="omp --print", exit_code=0, command_output_preview="Verdict: CHANGES_REQUIRED"),
+        ], session_id="trace-1")
+        t_anon = _trace([
+            _ev(1, ts=None, session_id="", tool_name="run_command", command="omp --print", exit_code=0, command_output_preview="Verdict: PASS"),
+        ], session_id="")
+        wp_col = analyze_work_package([t_lit, t_anon], work_package_id="WP-COL", checks={
+            "schema": "agc-analytics-checks/v1",
+            "checks_id": "col-chk",
+            "governance_mode": "native_md",
+            "checks": [{"id": "pre_pr", "stage": "review", "applies_when": {"always": True}, "evidence_rule": {"kind": "reviewer_audit_match", "command_regex": r"\bomp\b", "require_exit_zero": True, "require_stdout_verdict_regex": r"\bPASS\b"}}],
+        })
+        self.assertEqual(len(set(wp_col["report_unit"]["session_ids"])), 2)
+        self.assertEqual({o["id"]: o for o in wp_col["opportunities"]}["pre_pr"]["reason_code"], "CROSS_SESSION_ORDERING_UNVERIFIABLE")
+
+        # Multi-harness cross_harness_reverification must be invariant to trace input order
+        rl_agy = _ev(1, ts="2026-12-18T10:00:00Z", session_id="ha", event_type="governance_cli", command="agc resolve --task-json '{}'")
+        rl_agy["agc_payload"] = {"status": "RESOLVED", "task_id": "T1", "harness": "agy"}
+        tr_agy_only = _trace([rl_agy], session_id="ha", harness="antigravity")
+        tr_codex_write = _trace([
+            _ev(1, ts="2026-12-18T10:01:00Z", session_id="hc", tool_name="write_file", target_path="/repo/a.py", harness="codex"),
+        ], session_id="hc", harness="codex")
+        for mh_pair in ([tr_agy_only, tr_codex_write], [tr_codex_write, tr_agy_only]):
+            wp_mh = analyze_work_package(mh_pair, work_package_id="WP-MH-ORDER")
+            self.assertEqual({o["id"]: o for o in wp_mh["opportunities"]}["cross_harness_reverification"]["reason_code"], "CROSS_HARNESS_EDITS_WITHOUT_LOAD")
 
         # Review-record parsing + Rule A / B / C
         rr_md = self.tmp / "review_block.md"
@@ -769,6 +812,26 @@ class Phase2AObservabilityTests(unittest.TestCase):
         self.assertTrue(comp_conf["internal_conflict"])
         self.assertEqual(comp_conf["outcome"], "CONFLICT")
 
+        # Ties on (source_label, line_ref) with one dated older record and one undated record of same outcome -> deterministic REVIEW_RECORD_CONFLICT in either order
+        rec_dated = base_r | {"source_label": "review.json", "line_ref": 1, "record_timestamp": "2026-12-18T09:00:00Z", "outcome": "CHANGES_REQUIRED"}
+        rec_undated = base_r | {"source_label": "review.json", "line_ref": 1, "record_timestamp": None, "outcome": "CHANGES_REQUIRED"}
+        for rr_pair in ([rec_dated, rec_undated], [rec_undated, rec_dated]):
+            wp_tie = analyze_work_package([ceo, worker], work_package_id="WP-TIE", checks=native_checks, review_records=rr_pair)
+            self.assertEqual({o["id"]: o for o in wp_tie["opportunities"]}["manifest_read_before_reviewer"]["reason_code"], "REVIEW_RECORD_CONFLICT")
+
+        # Rule B upgrades any runtime U reason (including EXECUTION_RESULT_UNOBSERVED) to REVIEW_RECORD_CONFLICT on conflict
+        unobs_tr = _trace([
+            _ev(1, ts="2026-12-18T10:59:00Z", session_id="uobs", tool_name="read_file", target_path="/repo/review-models.yaml"),
+            _ev(2, ts="2026-12-18T11:00:00Z", session_id="uobs", tool_name="write_file", target_path="/repo/app.swift"),
+            _ev(3, ts="2026-12-18T11:01:00Z", session_id="uobs", tool_name="run_command", command="swift test", exit_code=0),
+            _ev(4, ts="2026-12-18T11:02:00Z", session_id="uobs", tool_name="run_command", command="omp --print", exit_code=None, result_observed=False),
+        ], session_id="uobs")
+        wp_uobs_conf = analyze_work_package([unobs_tr], work_package_id="WP-UOBS-CONF", checks=native_checks, review_records=[
+            base_r | {"record_id": "x1", "record_timestamp": "2026-12-18T11:03:00Z", "outcome": "CHANGES_REQUIRED"},
+            base_r | {"record_id": "x2", "record_timestamp": "2026-12-18T11:03:00Z", "outcome": "PASS"},
+        ])
+        self.assertEqual({o["id"]: o for o in wp_uobs_conf["opportunities"]}["manifest_read_before_reviewer"]["reason_code"], "REVIEW_RECORD_CONFLICT")
+
         # Rule B: token matching prevents "inspect_reviewer" from stealing "spec", and untimestamped denied run never scrambles non-denied rounds[] for final PASS timestamp
         dual_gate_checks = {
             "schema": "agc-analytics-checks/v1",
@@ -834,9 +897,11 @@ class Phase2AObservabilityTests(unittest.TestCase):
             ("empty.json", b"{}"),
             ("bad_wrap.json", b'{"records": "bad"}'),
             ("bad_types.json", b'{"stage": ["pre_pr"], "outcome": ["PASS"]}'),
+            ("bad_alias_type.json", b'{"stage": "pre_pr", "outcome": "PASS", "reviewer_requested": "omp", "reviewer": []}'),
             ("bad_runtime_list.json", b'{"stage": "pre_pr", "outcome": "PASS", "runtime_observed": ["bad"]}'),
             ("bad_md_row.md", b"| Gate | Outcome |\n| --- | --- |\n| Pre-PR | PASS |\n| Spec | |\n"),
             ("mid_missing_pipe.md", b"| Gate | Outcome |\n| --- | --- |\n| Pre-PR | PASS |\nSpec\n| Pre-PR | BLOCKED |\n"),
+            ("mid_malformed_dash.md", b"| Gate | Outcome |\n| --- | --- |\n| Pre-PR | PASS |\n--- malformed\n| Pre-PR | BLOCKED |\n"),
             ("bad_md_row_nopipe.md", b"Review: Pre-PR / abc1234\nOutcome: PASS\n\nGate | Outcome\n--- | ---\nPre-PR | PASS\nSpec | \n"),
             ("kv_plus_bad_tbl.md", b"Review: Pre-PR / abc1234\nOutcome: PASS\n\n| Gate | Outcome |\n| --- | --- |\n| Spec | |\n"),
             ("bad_utf8.md", b"\xff\xfe"),

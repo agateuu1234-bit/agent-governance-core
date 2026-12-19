@@ -358,6 +358,7 @@ def _extract_observed(trace: dict[str, Any]) -> dict[str, Any]:
             files_written.append({
                 "seq": ev.get("seq"),
                 "session_id": ev.get("session_id"),
+                "harness": ev.get("harness") or (trace.get("session") or {}).get("harness"),
                 "timestamp_utc": ev.get("timestamp_utc"),
                 "path": str(ev["target_path"]),
                 "tool_name": tname,
@@ -430,11 +431,19 @@ def _agc_payload_signature(payload: dict[str, Any]) -> str:
     inner = payload.get("state") if status == "LOADED" and isinstance(payload.get("state"), dict) else {}
 
     def _pick_scalar(k: str) -> Any:
-        return payload.get(k) if payload.get(k) is not None else inner.get(k)
+        val = payload.get(k)
+        return val if val not in (None, "") else inner.get(k)
 
-    def _pick_list(k: str) -> Any:
-        return payload.get(k) if isinstance(payload.get(k), list) else inner.get(k)
+    def _pick_non_empty_list(k: str) -> Any:
+        val = payload.get(k)
+        if isinstance(val, list) and val:
+            return val
+        inner_val = inner.get(k)
+        if isinstance(inner_val, list) and inner_val:
+            return inner_val
+        return val if isinstance(val, list) else inner_val
 
+    pdocs = payload.get("policy_docs") if isinstance(payload.get("policy_docs"), list) else inner.get("policy_docs")
     norm = {
         "status": status,
         "task_id": _pick_scalar("task_id"),
@@ -442,10 +451,10 @@ def _agc_payload_signature(payload: dict[str, Any]) -> str:
         "governance_mode": _pick_scalar("governance_mode"),
         "profile_id": _pick_scalar("profile_id"),
         "profile_sha256": _pick_scalar("profile_sha256"),
-        "policy_docs": _asset_refs_signature(_pick_list("policy_docs")),
-        "workflows": _asset_refs_signature(_pick_list("workflows")),
-        "required_skills": _asset_refs_signature(_pick_list("required_skills")),
-        "selected_skills": _asset_refs_signature(_pick_list("selected_skills")),
+        "policy_docs": _asset_refs_signature(pdocs),
+        "workflows": _asset_refs_signature(_pick_non_empty_list("workflows")),
+        "required_skills": _asset_refs_signature(_pick_non_empty_list("required_skills")),
+        "selected_skills": _asset_refs_signature(_pick_non_empty_list("selected_skills")),
     }
     return json.dumps(norm, sort_keys=True, ensure_ascii=True, default=str)
 
@@ -1331,12 +1340,21 @@ def _check_cross_harness_reverification(
     *,
     regressed_sessions: set[str] | None = None,
 ) -> dict[str, Any]:
-    raw_sess_harness = (trace.get("session") or {}).get("harness")
+    sess = trace.get("session") or {}
+    raw_sess_harness = sess.get("harness")
+    raw_list = sess.get("primary_harnesses") or ([raw_sess_harness] if raw_sess_harness else [])
+    norm_harnesses = sorted({
+        nh
+        for h in raw_list
+        if h and h != "unknown"
+        for nh in [normalize_harness(h)]
+        if nh
+    })
     norm_saved = normalize_harness(resolved.get("saved_harness"))
-    norm_sess = None if raw_sess_harness == "unknown" else normalize_harness(raw_sess_harness)
-    if not norm_saved or not norm_sess:
+    if not norm_saved or not norm_harnesses:
         return _opp("cross_harness_reverification", "Re-verify via agc load on cross-harness handoff", "cross_harness_handoff", "AU", "SAVED_HARNESS_UNAVAILABLE")
-    if norm_saved == norm_sess:
+    handoff_harnesses = [h for h in norm_harnesses if h != norm_saved]
+    if not handoff_harnesses:
         return _opp("cross_harness_reverification", "Re-verify via agc load on cross-harness handoff", "cross_harness_handoff", "NA", "SAME_HARNESS")
 
     ordered_invs, inv_order_ok = (
@@ -1344,33 +1362,89 @@ def _check_cross_harness_reverification(
         if len(observed["agc_invocations"]) > 1
         else (observed["agc_invocations"], True)
     )
-    load_ok = next((inv for inv in ordered_invs if _is_load_command(inv.get("command")) and isinstance(inv.get("agc_payload"), dict) and inv["agc_payload"].get("status") == "LOADED"), None)
     if not inv_order_ok and observed["agc_invocations"]:
         return _opp("cross_harness_reverification", "Re-verify via agc load on cross-harness handoff", "cross_harness_handoff", "U", "CROSS_SESSION_ORDERING_UNVERIFIABLE")
-    if load_ok:
-        payload = load_ok["agc_payload"]
-        load_harness = payload.get("current_harness") or payload.get("requested_harness") or payload.get("harness")
-        if load_harness and normalize_harness(load_harness) != norm_sess:
-            return _opp("cross_harness_reverification", "Re-verify via agc load on cross-harness handoff", "cross_harness_handoff", "M", "CROSS_HARNESS_LOAD_HARNESS_MISMATCH", [load_ok["evidence_ref"]])
-        saw_unknown_w = False
-        reg = (
-            regressed_sessions
-            if regressed_sessions is not None
-            else find_clock_regressed_sessions(list(trace.get("events") or []) + list(observed["files_written"]) + [load_ok])
+
+    reg = (
+        regressed_sessions
+        if regressed_sessions is not None
+        else find_clock_regressed_sessions(list(trace.get("events") or []) + list(observed["files_written"]) + list(ordered_invs))
+    )
+    loaded_invs = [
+        inv for inv in ordered_invs
+        if _is_load_command(inv.get("command")) and isinstance(inv.get("agc_payload"), dict) and inv["agc_payload"].get("status") == "LOADED"
+    ]
+    if len(norm_harnesses) == 1:
+        norm_sess = norm_harnesses[0]
+        load_ok = loaded_invs[0] if loaded_invs else None
+        if load_ok:
+            payload = load_ok["agc_payload"]
+            load_harness = payload.get("current_harness") or payload.get("requested_harness") or payload.get("harness")
+            if load_harness and normalize_harness(load_harness) != norm_sess:
+                return _opp("cross_harness_reverification", "Re-verify via agc load on cross-harness handoff", "cross_harness_handoff", "M", "CROSS_HARNESS_LOAD_HARNESS_MISMATCH", [load_ok["evidence_ref"]])
+            saw_unknown_w = False
+            for w in observed["files_written"]:
+                cmp_wl = compare_events_order(w, load_ok, regressed_sessions=reg)
+                if cmp_wl is None:
+                    saw_unknown_w = True
+                elif cmp_wl < 0:
+                    return _opp("cross_harness_reverification", "Re-verify via agc load on cross-harness handoff", "cross_harness_handoff", "M", "CROSS_HARNESS_EDITS_BEFORE_LOAD", [w["evidence_ref"], load_ok["evidence_ref"]])
+            if saw_unknown_w:
+                return _opp("cross_harness_reverification", "Re-verify via agc load on cross-harness handoff", "cross_harness_handoff", "U", "CROSS_SESSION_ORDERING_UNVERIFIABLE", [load_ok["evidence_ref"]])
+            return _opp("cross_harness_reverification", "Re-verify via agc load on cross-harness handoff", "cross_harness_handoff", "E", "CROSS_HARNESS_LOAD_VERIFIED", [load_ok["evidence_ref"]])
+        if any(_is_load_command(inv.get("command")) and inv.get("agc_payload_truncated") for inv in observed["agc_invocations"]):
+            return _opp("cross_harness_reverification", "Re-verify via agc load on cross-harness handoff", "cross_harness_handoff", "U", "CROSS_HARNESS_LOAD_TRUNCATED")
+        if observed["files_written"]:
+            return _opp("cross_harness_reverification", "Re-verify via agc load on cross-harness handoff", "cross_harness_handoff", "M", "CROSS_HARNESS_EDITS_WITHOUT_LOAD", [observed["files_written"][0]["evidence_ref"]])
+        return _opp("cross_harness_reverification", "Re-verify via agc load on cross-harness handoff", "cross_harness_handoff", "NA", "NO_CROSS_HARNESS_EDITS")
+
+    for inv in loaded_invs:
+        pl = inv["agc_payload"]
+        lh = pl.get("current_harness") or pl.get("requested_harness") or pl.get("harness")
+        if lh and normalize_harness(lh) not in norm_harnesses:
+            return _opp("cross_harness_reverification", "Re-verify via agc load on cross-harness handoff", "cross_harness_handoff", "M", "CROSS_HARNESS_LOAD_HARNESS_MISMATCH", [inv["evidence_ref"]])
+
+    verified_refs: list[Any] = []
+    for h in handoff_harnesses:
+        h_writes = [w for w in observed["files_written"] if normalize_harness(w.get("harness")) == h]
+        h_load = next(
+            (
+                inv for inv in loaded_invs
+                if (
+                    normalize_harness(
+                        inv["agc_payload"].get("current_harness")
+                        or inv["agc_payload"].get("requested_harness")
+                        or inv["agc_payload"].get("harness")
+                    ) == h
+                    or (
+                        len(handoff_harnesses) == 1
+                        and not (
+                            inv["agc_payload"].get("current_harness")
+                            or inv["agc_payload"].get("requested_harness")
+                            or inv["agc_payload"].get("harness")
+                        )
+                    )
+                )
+            ),
+            None,
         )
-        for w in observed["files_written"]:
-            cmp_wl = compare_events_order(w, load_ok, regressed_sessions=reg)
-            if cmp_wl is None:
-                saw_unknown_w = True
-            elif cmp_wl < 0:
-                return _opp("cross_harness_reverification", "Re-verify via agc load on cross-harness handoff", "cross_harness_handoff", "M", "CROSS_HARNESS_EDITS_BEFORE_LOAD", [w["evidence_ref"], load_ok["evidence_ref"]])
-        if saw_unknown_w:
-            return _opp("cross_harness_reverification", "Re-verify via agc load on cross-harness handoff", "cross_harness_handoff", "U", "CROSS_SESSION_ORDERING_UNVERIFIABLE", [load_ok["evidence_ref"]])
-        return _opp("cross_harness_reverification", "Re-verify via agc load on cross-harness handoff", "cross_harness_handoff", "E", "CROSS_HARNESS_LOAD_VERIFIED", [load_ok["evidence_ref"]])
-    if any(_is_load_command(inv.get("command")) and inv.get("agc_payload_truncated") for inv in observed["agc_invocations"]):
-        return _opp("cross_harness_reverification", "Re-verify via agc load on cross-harness handoff", "cross_harness_handoff", "U", "CROSS_HARNESS_LOAD_TRUNCATED")
-    if observed["files_written"]:
-        return _opp("cross_harness_reverification", "Re-verify via agc load on cross-harness handoff", "cross_harness_handoff", "M", "CROSS_HARNESS_EDITS_WITHOUT_LOAD", [observed["files_written"][0]["evidence_ref"]])
+        if h_load is not None:
+            saw_unknown_w = False
+            for w in h_writes:
+                cmp_wl = compare_events_order(w, h_load, regressed_sessions=reg)
+                if cmp_wl is None:
+                    saw_unknown_w = True
+                elif cmp_wl < 0:
+                    return _opp("cross_harness_reverification", "Re-verify via agc load on cross-harness handoff", "cross_harness_handoff", "M", "CROSS_HARNESS_EDITS_BEFORE_LOAD", [w["evidence_ref"], h_load["evidence_ref"]])
+            if saw_unknown_w:
+                return _opp("cross_harness_reverification", "Re-verify via agc load on cross-harness handoff", "cross_harness_handoff", "U", "CROSS_SESSION_ORDERING_UNVERIFIABLE", [h_load["evidence_ref"]])
+            verified_refs.append(h_load["evidence_ref"])
+        elif any(_is_load_command(inv.get("command")) and inv.get("agc_payload_truncated") for inv in observed["agc_invocations"]):
+            return _opp("cross_harness_reverification", "Re-verify via agc load on cross-harness handoff", "cross_harness_handoff", "U", "CROSS_HARNESS_LOAD_TRUNCATED")
+        elif h_writes:
+            return _opp("cross_harness_reverification", "Re-verify via agc load on cross-harness handoff", "cross_harness_handoff", "M", "CROSS_HARNESS_EDITS_WITHOUT_LOAD", [h_writes[0]["evidence_ref"]])
+    if verified_refs:
+        return _opp("cross_harness_reverification", "Re-verify via agc load on cross-harness handoff", "cross_harness_handoff", "E", "CROSS_HARNESS_LOAD_VERIFIED", verified_refs)
     return _opp("cross_harness_reverification", "Re-verify via agc load on cross-harness handoff", "cross_harness_handoff", "NA", "NO_CROSS_HARNESS_EDITS")
 
 
@@ -1566,7 +1640,10 @@ def _eval_single_command_event(
     out_prev = str(ev.get("command_output_preview") or "")
     if verdict_pat and not verdict_pat.search(out_prev):
         return _opp(cid, title, stage, "U" if ev.get("exit_code") == 0 else "M", "MISSING_VERDICT_OUTPUT", [ref])
-    if rule.get("require_exit_zero") and not verdict_pat and (is_conditional_shell_command(cmd) or has_unverified_pipeline_exit(cmd)):
+    if rule.get("require_exit_zero") and not verdict_pat and (
+        is_conditional_shell_command(cmd)
+        or has_unverified_pipeline_exit(cmd, cmd_pat=re.compile(str(rule["command_regex"])))
+    ):
         return _opp(cid, title, stage, "U", "CONDITIONAL_SHELL_EXIT_UNVERIFIED", [ref])
     return _opp(cid, title, stage, _apply_epistemic_cap("E", cap), "COMMAND_VERIFIED", [ref])
 
@@ -1909,21 +1986,39 @@ def analyze_trace(
 
 
 def _disambiguate_wp_traces(traces: list[dict[str, Any]]) -> list[tuple[str, dict[str, Any]]]:
-    """Assign distinct effective session IDs when separate input traces share a basename/session_id."""
+    """Assign guaranteed-unique effective session IDs across all work-package input traces."""
+    reserved = {
+        str((tr.get("session") or {}).get("session_id") or "").strip()
+        for tr in traces
+    } - {"", "unknown"}
     seen: set[str] = set()
     assigned: list[tuple[str, dict[str, Any]]] = []
     for idx, tr in enumerate(traces):
         sess = tr.get("session") or {}
         raw_sid = str(sess.get("session_id") or "").strip()
-        if not raw_sid or raw_sid == "unknown":
-            eff_sid = f"trace-{idx}"
-        elif raw_sid in seen:
-            eff_sid = f"{raw_sid}#trace-{idx}"
-        else:
+        if raw_sid and raw_sid != "unknown" and raw_sid not in seen:
             eff_sid = raw_sid
+        else:
+            cand = f"{raw_sid}#trace-{idx}" if (raw_sid and raw_sid != "unknown") else f"trace-{idx}"
+            bump = 0
+            while cand in seen or cand in reserved:
+                bump += 1
+                cand = (
+                    f"{raw_sid}#trace-{idx}-{bump}"
+                    if (raw_sid and raw_sid != "unknown")
+                    else f"trace-{idx}-{bump}"
+                )
+            eff_sid = cand
         seen.add(eff_sid)
+        reserved.add(eff_sid)
         assigned.append((eff_sid, tr))
     return assigned
+
+
+def _qualify_wp_ref(ref: Any, eff_sid: str) -> Any:
+    if isinstance(ref, dict) and ref.get("session_id") != eff_sid:
+        return {**ref, "session_id": eff_sid}
+    return ref
 
 
 def _merge_wp_observed(primary_entries: list[tuple[str, dict[str, Any]]]) -> tuple[dict[str, Any], list[dict[str, Any]], str, bool]:
@@ -1972,11 +2067,22 @@ def _merge_wp_observed(primary_entries: list[tuple[str, dict[str, Any]]]) -> tup
         ):
             if list_key in {"files_read", "files_written", "agc_invocations"}:
                 merged[list_key].extend(
-                    {**item, "session_id": eff_sid if (not item.get("session_id") or item.get("session_id") == raw_sid) else item.get("session_id")}
+                    {
+                        **item,
+                        "session_id": eff_sid if (not item.get("session_id") or item.get("session_id") == raw_sid) else item.get("session_id"),
+                        "evidence_ref": _qualify_wp_ref(item.get("evidence_ref"), eff_sid),
+                    }
                     for item in obs[list_key]
                 )
-            else:
+            elif list_key == "assistant_messages":
                 merged[list_key].extend(obs[list_key])
+            else:
+                merged[list_key].extend(
+                    {**item, "evidence_ref": _qualify_wp_ref(item.get("evidence_ref"), eff_sid)}
+                    if isinstance(item, dict) and "evidence_ref" in item
+                    else item
+                    for item in obs[list_key]
+                )
         tc = obs["truncation_and_completeness"]
         merged["truncation_and_completeness"]["truncated_records"] += tc["truncated_records"]
         merged["truncation_and_completeness"]["malformed_lines"] += tc["malformed_lines"]
@@ -1984,7 +2090,11 @@ def _merge_wp_observed(primary_entries: list[tuple[str, dict[str, Any]]]) -> tup
             any_trunc = True
         term_statuses.append(str(tc.get("terminal_status") or "unknown"))
         merged_events.extend(
-            {**ev, "session_id": eff_sid if (not ev.get("session_id") or ev.get("session_id") == raw_sid) else ev.get("session_id")}
+            {
+                **ev,
+                "session_id": eff_sid if (not ev.get("session_id") or ev.get("session_id") == raw_sid) else ev.get("session_id"),
+                "evidence_ref": _qualify_wp_ref(ev.get("evidence_ref"), eff_sid),
+            }
             for ev in (tr.get("events") or [])
         )
 
@@ -2065,9 +2175,16 @@ def analyze_work_package(
     corr_status, corr_opp = _assess_historical_correlation(declared_obj, resolved, observed, regressed_sessions=reg)
     declared_obj["correlation_status"] = corr_status
 
+    canonical_harnesses = sorted(set(harnesses))
     synth_trace = {
         "schema": "agc-trace/v1",
-        "session": {"session_id": wp_id, "harness": harnesses[0] if harnesses else "unknown", "terminal_status": wp_term, "has_truncated_output": any_trunc},
+        "session": {
+            "session_id": wp_id,
+            "harness": canonical_harnesses[0] if canonical_harnesses else "unknown",
+            "primary_harnesses": canonical_harnesses,
+            "terminal_status": wp_term,
+            "has_truncated_output": any_trunc,
+        },
         "events": merged_events,
     }
     opportunities = _evaluate_layer_a(synth_trace, observed, resolved, declared_obj, corr_opp, analytics_mode=eff_mode, regressed_sessions=reg)
