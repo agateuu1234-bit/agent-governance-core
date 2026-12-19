@@ -1228,6 +1228,9 @@ class Phase2AObservabilityTests(unittest.TestCase):
             ("python3 -m pip show pytest", "U", 0),
             ("pytest --collect-only", "U", 0),
             ("pytest -q --collect-only", "U", 0),
+            ("python3.12 -m pytest --fixtures", "U", 0),
+            ("python3 -O -m pytest --markers", "U", 0),
+            ("python3 -O -m pytest -q", "E", 1),
             ("pytest -v", "E", 1),
             ("pytest -q", "E", 1),
             ("xcodebuild test", "E", 1),
@@ -1259,7 +1262,13 @@ class Phase2AObservabilityTests(unittest.TestCase):
 
         # Without assistant self-report, non-test build/query commands cleanly report M / EXPECTED_COMMAND_MISSING
         chk_obj = json.loads(checks_p.read_text(encoding="utf-8"))
-        for cmd_m in ("xcodebuild -scheme MyApp build", "python3 -m pip show pytest", "pytest --collect-only"):
+        for cmd_m in (
+            "xcodebuild -scheme MyApp build",
+            "python3 -m pip show pytest",
+            "pytest --collect-only",
+            "python3.12 -m pytest --fixtures",
+            "python3 -O -m pytest --markers",
+        ):
             rep_m = cli.analyze_work_package([_trace([
                 _ev(1, tool_name="write_file", target_path="/repo/a.py"),
                 _ev(2, tool_name="run_command", command=cmd_m, exit_code=0),

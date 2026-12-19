@@ -232,9 +232,15 @@ def _segment_is_preflight(seg: str, *, include_test_tools: bool = False) -> bool
             return False
         return bool(rest) and all(tok in _PREFLIGHT_SUBCMDS for tok in rest)
     if include_test_tools:
-        if prog in {"python", "python3"} and len(tokens) >= 3 and tokens[1] == "-m":
-            prog = tokens[2]
-            rest = tokens[3:]
+        if re.fullmatch(r"python(?:3(?:\.\d+)?)?", prog):
+            idx_t = 1
+            while idx_t < len(tokens) and tokens[idx_t].startswith("-") and tokens[idx_t] != "-m":
+                idx_t += 1
+            if idx_t + 1 < len(tokens) and tokens[idx_t] == "-m":
+                prog = tokens[idx_t + 1]
+                rest = tokens[idx_t + 2:]
+            else:
+                rest = tokens[1:]
         else:
             rest = tokens[1:]
         if prog == "swift" and rest and rest[0] == "test":
