@@ -273,17 +273,20 @@ def _record_error_bucket(
 def _record_command_artifact(
     ev: dict[str, Any],
     *,
+    session_harness: str | None = None,
     agc_invocations: list[dict[str, Any]],
     test_commands: list[dict[str, Any]],
     reviewer_invocations: list[dict[str, Any]],
 ) -> None:
     ref = ev.get("evidence_ref")
     err_cls = str(ev.get("error_class") or "none")
+    ev_harness = ev.get("harness") or session_harness
     if ev.get("event_type") == "governance_cli":
         cmd = ev.get("command") or ""
         agc_invocations.append({
             "seq": ev.get("seq"),
             "session_id": ev.get("session_id"),
+            "harness": ev_harness,
             "timestamp_utc": ev.get("timestamp_utc"),
             "command": cmd,
             "save_path_arg": _extract_save_path_from_command(cmd),
@@ -367,7 +370,13 @@ def _extract_observed(trace: dict[str, Any]) -> dict[str, Any]:
         elif tname == "subagent":
             subagent_invocations.append({"seq": ev.get("seq"), "call_id": ev.get("call_id"), "actor_provenance": ev.get("actor_provenance"), "evidence_ref": ref})
 
-        _record_command_artifact(ev, agc_invocations=agc_invocations, test_commands=test_commands, reviewer_invocations=reviewer_invocations)
+        _record_command_artifact(
+            ev,
+            session_harness=(trace.get("session") or {}).get("harness"),
+            agc_invocations=agc_invocations,
+            test_commands=test_commands,
+            reviewer_invocations=reviewer_invocations,
+        )
 
     session = trace.get("session") or {}
     source = trace.get("source") or {}
@@ -447,14 +456,20 @@ def _agc_payload_signature(payload: dict[str, Any]) -> str:
     norm = {
         "status": status,
         "task_id": _pick_scalar("task_id"),
+        "work_class": _pick_scalar("work_class"),
         "catalog_schema": _pick_scalar("catalog_schema"),
         "governance_mode": _pick_scalar("governance_mode"),
         "profile_id": _pick_scalar("profile_id"),
         "profile_sha256": _pick_scalar("profile_sha256"),
+        "saved_harness": _pick_scalar("saved_harness"),
+        "harness": _pick_scalar("harness"),
+        "harness_changed": payload.get("harness_changed"),
+        "governance_current": payload.get("governance_current"),
         "policy_docs": _asset_refs_signature(pdocs),
         "workflows": _asset_refs_signature(_pick_non_empty_list("workflows")),
         "required_skills": _asset_refs_signature(_pick_non_empty_list("required_skills")),
         "selected_skills": _asset_refs_signature(_pick_non_empty_list("selected_skills")),
+        "optional_skills": _asset_refs_signature(_pick_non_empty_list("optional_skills")),
     }
     return json.dumps(norm, sort_keys=True, ensure_ascii=True, default=str)
 
@@ -737,7 +752,7 @@ def _build_resolved(
     return {
         **st_fields,
         "task_id": None if ambig_res else _first_non_empty_value(auth_sources, "task_id"),
-        "work_class": _first_non_empty_value(auth_sources, "work_class"),
+        "work_class": None if ambig_res else _first_non_empty_value(auth_sources, "work_class"),
         "catalog_schema": None if ambig_res else _first_non_empty_value(meta_sources, "catalog_schema"),
         "governance_mode": None if ambig_res else _first_non_empty_value(meta_sources, "governance_mode"),
         "profile_id": None if ambig_res else _first_non_empty_value(meta_sources, "profile_id"),
@@ -1380,7 +1395,7 @@ def _check_cross_harness_reverification(
         if load_ok:
             payload = load_ok["agc_payload"]
             load_harness = payload.get("current_harness") or payload.get("requested_harness") or payload.get("harness")
-            if load_harness and normalize_harness(load_harness) != norm_sess:
+            if payload.get("harness_compatibility_reverified") is False or (load_harness and normalize_harness(load_harness) != norm_sess):
                 return _opp("cross_harness_reverification", "Re-verify via agc load on cross-harness handoff", "cross_harness_handoff", "M", "CROSS_HARNESS_LOAD_HARNESS_MISMATCH", [load_ok["evidence_ref"]])
             saw_unknown_w = False
             for w in observed["files_written"]:
@@ -1407,27 +1422,22 @@ def _check_cross_harness_reverification(
     verified_refs: list[Any] = []
     for h in handoff_harnesses:
         h_writes = [w for w in observed["files_written"] if normalize_harness(w.get("harness")) == h]
-        h_load = next(
-            (
-                inv for inv in loaded_invs
-                if (
-                    normalize_harness(
-                        inv["agc_payload"].get("current_harness")
-                        or inv["agc_payload"].get("requested_harness")
-                        or inv["agc_payload"].get("harness")
-                    ) == h
-                    or (
-                        len(handoff_harnesses) == 1
-                        and not (
-                            inv["agc_payload"].get("current_harness")
-                            or inv["agc_payload"].get("requested_harness")
-                            or inv["agc_payload"].get("harness")
-                        )
-                    )
-                )
-            ),
-            None,
-        )
+        h_load = None
+        for inv in loaded_invs:
+            pl = inv["agc_payload"]
+            lh_raw = pl.get("current_harness") or pl.get("requested_harness") or pl.get("harness")
+            lh = normalize_harness(lh_raw) if lh_raw else None
+            inv_h = normalize_harness(inv.get("harness")) if inv.get("harness") and inv.get("harness") != "unknown" else None
+            if inv_h is not None and inv_h != h:
+                continue
+            if lh is not None and lh != h:
+                continue
+            if pl.get("harness_compatibility_reverified") is False:
+                return _opp("cross_harness_reverification", "Re-verify via agc load on cross-harness handoff", "cross_harness_handoff", "M", "CROSS_HARNESS_LOAD_HARNESS_MISMATCH", [inv["evidence_ref"]])
+            if lh is None and not (inv_h == h and pl.get("harness_compatibility_reverified") is True):
+                continue
+            h_load = inv
+            break
         if h_load is not None:
             saw_unknown_w = False
             for w in h_writes:
@@ -1526,8 +1536,11 @@ def _check_layer_b_preconditions(
     gate = chk.get("stage_order_gate") or {}
     rule = chk["evidence_rule"]
 
-    if applies.get("work_classes") and resolved.get("work_class") not in applies["work_classes"]:
-        return _opp(cid, title, stage, "NA", "WORK_CLASS_NOT_APPLICABLE")
+    if applies.get("work_classes"):
+        if not resolved.get("work_class"):
+            return _opp(cid, title, stage, "AU", "WORK_CLASS_UNKNOWN")
+        if resolved.get("work_class") not in applies["work_classes"]:
+            return _opp(cid, title, stage, "NA", "WORK_CLASS_NOT_APPLICABLE")
     if applies.get("requires_resolved_workflow"):
         if analytics_mode == "native_md":
             return _opp(cid, title, stage, "NA", "REQUIRES_LEGACY_AGC_RESOLVE")
@@ -2021,6 +2034,17 @@ def _qualify_wp_ref(ref: Any, eff_sid: str) -> Any:
     return ref
 
 
+def _qualify_wp_item(item: Any, eff_sid: str, raw_sid: str, *, ensure_sid: bool = False) -> Any:
+    if not isinstance(item, dict):
+        return item
+    out = dict(item)
+    if "evidence_ref" in out:
+        out["evidence_ref"] = _qualify_wp_ref(out.get("evidence_ref"), eff_sid)
+    if ensure_sid or "session_id" in out:
+        out["session_id"] = eff_sid if (not out.get("session_id") or out.get("session_id") == raw_sid) else out.get("session_id")
+    return out
+
+
 def _merge_wp_observed(primary_entries: list[tuple[str, dict[str, Any]]]) -> tuple[dict[str, Any], list[dict[str, Any]], str, bool]:
     merged: dict[str, Any] = {
         "tool_counts": {},
@@ -2065,22 +2089,16 @@ def _merge_wp_observed(primary_entries: list[tuple[str, dict[str, Any]]]) -> tup
             "test_commands",
             "assistant_messages",
         ):
-            if list_key in {"files_read", "files_written", "agc_invocations"}:
+            if list_key in {"files_read", "files_written", "agc_invocations", "reviewer_invocations", "test_commands"}:
                 merged[list_key].extend(
-                    {
-                        **item,
-                        "session_id": eff_sid if (not item.get("session_id") or item.get("session_id") == raw_sid) else item.get("session_id"),
-                        "evidence_ref": _qualify_wp_ref(item.get("evidence_ref"), eff_sid),
-                    }
+                    _qualify_wp_item(item, eff_sid, raw_sid, ensure_sid=True)
                     for item in obs[list_key]
                 )
             elif list_key == "assistant_messages":
                 merged[list_key].extend(obs[list_key])
             else:
                 merged[list_key].extend(
-                    {**item, "evidence_ref": _qualify_wp_ref(item.get("evidence_ref"), eff_sid)}
-                    if isinstance(item, dict) and "evidence_ref" in item
-                    else item
+                    _qualify_wp_item(item, eff_sid, raw_sid, ensure_sid=False)
                     for item in obs[list_key]
                 )
         tc = obs["truncation_and_completeness"]

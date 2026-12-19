@@ -52,7 +52,7 @@ _KV_KEY_MAP = {
     "unresolved blockers": "unresolved_blockers",
 }
 _NEGATED_PASS_RE = re.compile(
-    r"(?i)\b(?:not\s+a|not|no|never|without|failed\s+to|cannot|can't)\s+(?:be\s+)?PASS\b"
+    r"(?i)(?<![A-Za-z0-9_])(?:not\s+a|not|no|never|without|failed\s+to|cannot|can't)\s+(?:be\s+)?[*_`]*PASS(?=[*_`]*(?![A-Za-z0-9_]))"
 )
 _TOKEN_PATTERNS = {
     "PASS": re.compile(r"(?<![A-Za-z0-9_])[*_`]*PASS(?=[*_`]*(?![A-Za-z0-9_]))"),
@@ -155,7 +155,7 @@ def _update_shell_opts(seg: str, *, pipefail: bool, errexit: bool) -> tuple[bool
     i = 1
     while i < len(tokens):
         tok = tokens[i]
-        if tok == "--":
+        if tok in {"--", "-", "+"} or not tok.startswith(("-", "+")) or tok.startswith(("--", "++")):
             break
         if tok.startswith("-") and not tok.startswith("--"):
             if "e" in tok[1:]:
@@ -817,14 +817,16 @@ def _normalize_record_dict(raw: dict[str, Any], *, source_label: str, line_ref: 
     }
 
 
-def _parse_routing_kv_blocks(lines: list[str], source_label: str) -> list[dict[str, Any]]:
+def _parse_routing_kv_blocks_with_lines(lines: list[str], source_label: str) -> tuple[list[dict[str, Any]], set[int]]:
     records: list[dict[str, Any]] = []
+    valid_starts: set[int] = set()
     cur: dict[str, Any] = {}
     start_line = 1
 
     def flush() -> None:
         if "review" in cur and ("outcome" in cur or "tier_or_type" in cur):
             records.append(_normalize_record_dict(cur, source_label=source_label, line_ref=start_line))
+            valid_starts.add(start_line)
 
     for ln, line in enumerate(lines, 1):
         m = _KV_LINE_RE.match(line)
@@ -846,6 +848,11 @@ def _parse_routing_kv_blocks(lines: list[str], source_label: str) -> list[dict[s
             cur[mapped] = m.group(2)
     if cur:
         flush()
+    return records, valid_starts
+
+
+def _parse_routing_kv_blocks(lines: list[str], source_label: str) -> list[dict[str, Any]]:
+    records, _ = _parse_routing_kv_blocks_with_lines(lines, source_label)
     return records
 
 
@@ -873,7 +880,12 @@ def _is_md_table_separator(line: str, expected_cols: int) -> bool:
     return all(bool(re.match(r"^:?-+:?$", c)) for c in cells)
 
 
-def _parse_markdown_review_tables(lines: list[str], source_label: str) -> list[dict[str, Any]]:
+def _parse_markdown_review_tables(
+    lines: list[str],
+    source_label: str,
+    *,
+    valid_kv_start_lines: set[int] | None = None,
+) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
     idx = 0
     while idx + 2 < len(lines):
@@ -889,8 +901,7 @@ def _parse_markdown_review_tables(lines: list[str], source_label: str) -> list[d
                 line_j = lines[j]
                 if "|" not in line_j:
                     s_j = line_j.strip()
-                    m_kv = _KV_LINE_RE.match(line_j)
-                    starts_kv = bool(m_kv and _KV_KEY_MAP.get(m_kv.group(1).strip().lower()) == "review")
+                    starts_kv = (j + 1) in (valid_kv_start_lines or set())
                     is_md_break = bool(
                         re.match(r"^#{1,6}(?:\s|$)|^(?:`{3,}|~{3,})|^>|^(?:-\s*){3,}$|^(?:\*\s*){3,}$|^(?:_\s*){3,}$", s_j)
                     )
@@ -930,8 +941,8 @@ def _parse_markdown_review_tables(lines: list[str], source_label: str) -> list[d
 def parse_review_records_markdown(text: str, source_label: str) -> list[dict[str, Any]]:
     """Parse review-routing §5 key-value blocks and Markdown summary tables."""
     lines = text.splitlines()
-    blocks = _parse_routing_kv_blocks(lines, source_label)
-    tables = _parse_markdown_review_tables(lines, source_label)
+    blocks, valid_starts = _parse_routing_kv_blocks_with_lines(lines, source_label)
+    tables = _parse_markdown_review_tables(lines, source_label, valid_kv_start_lines=valid_starts)
     combined = blocks + tables
     if combined:
         return combined
@@ -977,8 +988,10 @@ def _record_tiebreak_key(r: dict[str, Any]) -> tuple[Any, ...]:
         -1 if r.get("round_number") is None else int(r["round_number"]),
         str(r.get("outcome") or ""),
         str(r.get("reviewed_revision") or ""),
+        str(r.get("tier_or_type") or ""),
         str(r.get("reviewer_requested") or ""),
         str(r.get("runtime_observed") or ""),
+        json.dumps(r.get("unresolved_blockers"), sort_keys=True, ensure_ascii=True, default=str),
     )
 
 
@@ -1114,9 +1127,17 @@ def assess_work_package_review_records(
 
         conflict_detected = internal_conf
         if opp is not None and not internal_conf:
+            rt_final_verdict = (opp.get("review_facts") or {}).get("final_verdict")
             if rt_status == "M" and decl_outcome == "PASS":
                 conflict_detected = True
-            elif rt_status == "U" and rt_reason == "REVIEW_VERDICT_INSUFFICIENT" and decl_outcome == "PASS":
+            elif (
+                rt_status == "U"
+                and decl_outcome == "PASS"
+                and (
+                    rt_reason == "REVIEW_VERDICT_INSUFFICIENT"
+                    or rt_final_verdict in {"CHANGES_REQUIRED", "BLOCKED", "INSUFFICIENT"}
+                )
+            ):
                 conflict_detected = True
             elif rt_status == "E" and decl_outcome in {"CHANGES_REQUIRED", "BLOCKED", "INSUFFICIENT"}:
                 decl_ts = parse_iso_utc(sel.get("record_timestamp"))
