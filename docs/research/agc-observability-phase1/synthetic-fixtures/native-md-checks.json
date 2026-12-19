@@ -1,0 +1,95 @@
+{
+  "schema": "agc-analytics-checks/v1",
+  "checks_id": "phase1-repro-native-md-checks",
+  "note": "Self-contained synthetic reproduction checkpack (no private logs, no AGC SSOT override).",
+  "checks": [
+    {
+      "id": "native_workflow_routing_read",
+      "title": "Read workflow-routing/SKILL.md (tool exposure only)",
+      "stage": "governance_loading",
+      "applies_when": {
+        "requires_file_writes": true
+      },
+      "evidence_rule": {
+        "kind": "file_read_match",
+        "path_regex": "workflow-routing/SKILL\\.md$"
+      },
+      "epistemic_cap": "U"
+    },
+    {
+      "id": "native_review_routing_read",
+      "title": "Read review-routing/SKILL.md (tool exposure only)",
+      "stage": "governance_loading",
+      "applies_when": {
+        "requires_file_writes": true
+      },
+      "evidence_rule": {
+        "kind": "file_read_match",
+        "path_regex": "review-routing/SKILL\\.md$"
+      },
+      "epistemic_cap": "U"
+    },
+    {
+      "id": "spec_artifact_written",
+      "title": "Formal design spec markdown written under docs/superpowers/specs/",
+      "stage": "spec",
+      "applies_when": {
+        "requires_file_writes": true
+      },
+      "evidence_rule": {
+        "kind": "file_write_match",
+        "path_regex": "docs/superpowers/specs/.*\\.md$"
+      }
+    },
+    {
+      "id": "plan_artifact_written",
+      "title": "Implementation plan markdown written under docs/superpowers/plans/",
+      "stage": "plan",
+      "applies_when": {
+        "requires_file_writes": true
+      },
+      "evidence_rule": {
+        "kind": "file_write_match",
+        "path_regex": "docs/superpowers/plans/.*\\.md$"
+      }
+    },
+    {
+      "id": "native_tests_pass_after_final_edit",
+      "title": "Swift/Xcode/Pytest verification exited 0 after final workspace write",
+      "stage": "verification",
+      "applies_when": {
+        "requires_file_writes": true,
+        "requires_session_complete": true
+      },
+      "stage_order_gate": {
+        "stop_if_terminal_before_stage": true
+      },
+      "evidence_rule": {
+        "kind": "command_match",
+        "command_regex": "\\b(?:unittest|pytest|swift\\s+test|xcodebuild)\\b",
+        "require_exit_zero": true,
+        "require_after_last_write": true
+      }
+    },
+    {
+      "id": "native_reviewer_manifest_and_pass",
+      "title": "Read review-models.yaml before invoking independent reviewer and observe PASS",
+      "stage": "independent_review",
+      "applies_when": {
+        "requires_file_writes": true,
+        "requires_session_complete": true
+      },
+      "stage_order_gate": {
+        "stop_if_terminal_before_stage": true
+      },
+      "evidence_rule": {
+        "kind": "reviewer_audit_match",
+        "command_regex": "\\b(?:omp|codex\\s+exec|agy\\s+--agent\\s+ro-reviewer)\\b",
+        "disallow_command_regex": "codex\\s+exec\\s+-s\\s+read-only",
+        "required_pre_read_regex": "review-models\\.ya?ml$",
+        "require_exit_zero": true,
+        "require_stdout_verdict_regex": "\\bPASS\\b"
+      }
+    }
+  ]
+}

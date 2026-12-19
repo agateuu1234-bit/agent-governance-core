@@ -40,7 +40,9 @@ from .analytics import (
     REPORT_SCHEMA,
     aggregate_reports,
     analyze_trace,
+    analyze_work_package,
     load_checkpack,
+    load_review_records,
     render_markdown_report,
 )
 from .trace_adapter import (
@@ -79,6 +81,7 @@ __all__ = [
     "adopt_skill",
     "aggregate_reports",
     "analyze_trace",
+    "analyze_work_package",
     "check_entry_wiring",
     "compute_package_hash",
     "default_backup_root",
@@ -95,6 +98,7 @@ __all__ = [
     "load_catalog",
     "load_checkpack",
     "load_lockfile",
+    "load_review_records",
     "load_state",
     "load_trace",
     "load_verifications_store",

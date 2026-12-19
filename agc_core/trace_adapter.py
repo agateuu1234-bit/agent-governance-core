@@ -38,6 +38,7 @@ _ROLLOUT_RECORD_TYPES = frozenset({
     "token_usage_record",
     "response_item",
     "event_msg",
+    "compacted",
 })
 _EXEC_JSON_RECORD_TYPES = frozenset({
     "thread.started",
@@ -191,6 +192,22 @@ def _extract_json_payload(content: str, *, truncated: bool) -> tuple[dict[str, A
     return obj, truncated
 
 
+_APPROVAL_DENIED_TOKENS = (
+    "rejected by user",
+    "approval denied",
+    "user denied",
+    "user rejected",
+    "declined by user",
+    "command rejected",
+    "not approved by user",
+)
+
+
+def is_approval_denied_text(lowered: str) -> bool:
+    """Return True when tool output/error text indicates interactive user approval denial."""
+    return any(tok in lowered for tok in _APPROVAL_DENIED_TOKENS)
+
+
 def _is_native_sandbox_text(lowered: str) -> bool:
     tokens = (
         "permission denied",
@@ -230,6 +247,8 @@ def _classify_error(
         return True, "native_permission_or_sandbox"
     if any(tok in lowered for tok in ("quota exceeded", "rate limit", "usage limit", "http 429", "429 too many")):
         return True, "quota_or_rate_limit"
+    if is_approval_denied_text(lowered):
+        return True, "approval_denied"
     if exit_code is not None and exit_code != 0:
         return True, "command_failed"
     if is_error:
@@ -372,7 +391,7 @@ def _make_event(
         "harness": harness,
         "timestamp_utc": ts,
         "event_type": event_type,
-        "evidence_ref": {"source_label": source_label, "line_number": line_number, "step_index": step_index},
+        "evidence_ref": {"source_label": source_label, "session_id": session_id or source_label, "line_number": line_number, "step_index": step_index},
         "truncated": truncated,
         "result_observed": result_observed,
         "tool_name": tool_name,
@@ -1230,6 +1249,9 @@ def _handle_rollout_item_completed(
             cwd=cwd,
             raw_failed=(str(item.get("status", "")).lower() == "failed"),
         )
+    elif itype == "ContextCompaction":
+        seq += 1
+        events.append(_make_event(seq, source_label=source_label, session_id=session_id, harness="codex", line_number=line_no, step_index=None, ts=ts, event_type="system_note", raw_tool_name="CHECKPOINT", text_preview="CHECKPOINT"))
     elif itype == "SubAgentActivity":
         sub_key = str(item.get("agent_thread_id") or item.get("id") or f"line-{line_no}")
         if sub_key not in seen_subagents:
@@ -1444,15 +1466,23 @@ def _handle_rollout_event_msg(
 def _rollout_terminal_status(
     *,
     has_unpaired: bool,
-    saw_turn_aborted: bool,
     last_turn_state: str | None,
     turns_started: int,
 ) -> str:
-    if has_unpaired or saw_turn_aborted or last_turn_state in {"started", "aborted"}:
+    if has_unpaired or last_turn_state in {"started", "aborted"}:
         return "incomplete"
     if last_turn_state == "completed":
         return "completed"
     return "incomplete" if turns_started > 0 else "unknown"
+
+
+def _extract_codex_role_hint(payload: dict[str, Any]) -> str | None:
+    src = payload.get("source")
+    if isinstance(src, dict):
+        sub = src.get("subagent")
+        if isinstance(sub, dict) and sub.get("other") == "guardian":
+            return "auto_review_sidecar"
+    return None
 
 
 def _parse_codex_rollout(
@@ -1471,7 +1501,8 @@ def _parse_codex_rollout(
     pending_calls: dict[str, dict[str, Any]] = {}
     turns_started = 0
     last_turn_state: str | None = None
-    saw_turn_aborted = False
+    aborted_turns_count = 0
+    session_role_hint: str | None = None
     item_types = _scan_rollout_item_types(records)
 
     for line_no, rec in records:
@@ -1483,6 +1514,10 @@ def _parse_codex_rollout(
         if rtype == "session_meta":
             session_id = _nonempty_str(pl, "id") or session_id
             cwd = _nonempty_str(pl, "cwd") or cwd
+            session_role_hint = _extract_codex_role_hint(pl) or session_role_hint
+        elif rtype == "compacted":
+            seq += 1
+            events.append(_make_event(seq, source_label=source_label, session_id=session_id, harness="codex", line_number=line_no, step_index=None, ts=ts, event_type="system_note", raw_tool_name="CHECKPOINT", text_preview="CHECKPOINT"))
         elif rtype == "turn_context":
             model_name = _nonempty_str(pl, "model") or model_name
             cwd = cwd or _nonempty_str(pl, "cwd")
@@ -1497,7 +1532,7 @@ def _parse_codex_rollout(
             if turn_state is not None:
                 last_turn_state = turn_state
                 if turn_state == "aborted":
-                    saw_turn_aborted = True
+                    aborted_turns_count += 1
             gov_version = found_ver or gov_version
         elif rtype == "response_item":
             seq, found_ver = _handle_rollout_response_item(
@@ -1515,20 +1550,22 @@ def _parse_codex_rollout(
 
     terminal_status = _rollout_terminal_status(
         has_unpaired=has_unpaired,
-        saw_turn_aborted=saw_turn_aborted,
         last_turn_state=last_turn_state,
         turns_started=turns_started,
     )
-    session = {
+    session: dict[str, Any] = {
         "session_id": session_id,
         "harness": "codex",
         "cwd": cwd,
         "terminal_status": terminal_status,
+        "aborted_turns_count": aborted_turns_count,
         "model": model_name,
         "governance_version": gov_version,
         "has_truncated_output": any(e["truncated"] for e in events),
         "token_usage": _finalize_codex_rollout_token_usage(usage_records, token_counts, turns_started),
     }
+    if session_role_hint is not None:
+        session["session_role_hint"] = session_role_hint
     return session, events, 0
 
 
@@ -1697,6 +1734,25 @@ def load_trace(
     raw_source = str(input_path)
     source_label = _redact_string(raw_source, active_home) if redact_paths else input_path.name
     session, events, truncated_records = _FORMAT_PARSERS[detected_fmt](records, source_label)
+    if session.get("session_id") == source_label:
+        sid_hash = hashlib.sha256(f"{sha256}:{str(input_path.resolve())}".encode("utf-8")).hexdigest()[:12]
+        unique_sid = f"{source_label}#{sid_hash}"
+        session = {**session, "session_id": unique_sid}
+    eff_session_id = str(session.get("session_id") or source_label)
+    events = [
+        {
+            **ev,
+            "session_id": eff_session_id,
+            "evidence_ref": (
+                {**ev["evidence_ref"], "session_id": eff_session_id}
+                if isinstance(ev.get("evidence_ref"), dict)
+                else ev.get("evidence_ref")
+            ),
+        }
+        if ev.get("session_id") in (None, "", source_label)
+        else ev
+        for ev in events
+    ]
 
     payload: dict[str, Any] = {
         "schema": TRACE_SCHEMA,

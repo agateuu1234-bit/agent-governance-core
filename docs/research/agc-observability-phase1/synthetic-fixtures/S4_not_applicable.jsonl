@@ -1,0 +1,5 @@
+{"type": "USER_INPUT", "step_index": 1, "status": "DONE", "content": "Run synthetic task"}
+{"type": "PLANNER_RESPONSE", "step_index": 2, "status": "DONE", "model": "gemini-4-hydrogen-high", "input_tokens": 1000, "output_tokens": 100, "cache_read_tokens": 500, "tool_calls": [{"name": "read_file", "args": {"Path": "\"/repo/README.md\""}}]}
+{"type": "GENERIC", "step_index": 3, "status": "DONE", "content": "docs"}
+{"type": "PLANNER_RESPONSE", "step_index": 4, "status": "DONE", "model": "gemini-4-hydrogen-high", "input_tokens": 500, "output_tokens": 50, "cache_read_tokens": 200, "content": "Answered your question without edits."}
+{"type": "PLANNER_RESPONSE", "step_index": 5, "status": "DONE", "model": "gemini-4-hydrogen-high", "input_tokens": 200, "output_tokens": 20, "cache_read_tokens": 100, "content": "Completed."}

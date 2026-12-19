@@ -1,0 +1,8 @@
+{"type": "session_meta", "timestamp": "2026-12-18T10:00:00Z", "payload": {"id": "syn-codex-s7", "cli_version": "0.178.0", "cwd": "/repo"}}
+{"type": "turn_context", "timestamp": "2026-12-18T10:00:01Z", "payload": {"model": "gpt-6.3-astra", "cwd": "/repo"}}
+{"type": "event_msg", "timestamp": "2026-12-18T10:00:01Z", "payload": {"type": "task_started"}}
+{"type": "event_msg", "timestamp": "2026-12-18T10:00:02Z", "payload": {"type": "item_completed", "item": {"type": "CommandExecution", "id": "c1", "command": "cat /repo/skills/review-routing/review-models.yaml", "status": "completed", "exit_code": 0, "aggregated_output": "version: 1.8.3"}}}
+{"type": "event_msg", "timestamp": "2026-12-18T10:00:03Z", "payload": {"type": "item_completed", "item": {"type": "FileChange", "id": "f1", "status": "completed", "changes": [{"path": "/repo/src/app.py", "kind": "update"}]}}}
+{"type": "event_msg", "timestamp": "2026-12-18T10:00:04Z", "payload": {"type": "item_completed", "item": {"type": "CommandExecution", "id": "c2", "command": "pytest -q", "status": "completed", "exit_code": 0, "aggregated_output": "3 passed"}}}
+{"type": "event_msg", "timestamp": "2026-12-18T10:00:05Z", "payload": {"type": "item_completed", "item": {"type": "CommandExecution", "id": "c3", "command": "omp --model kimi-code/k3.1-pro --print", "status": "failed", "exit_code": 1, "aggregated_output": "rejected by user: approval denied"}}}
+{"type": "event_msg", "timestamp": "2026-12-18T10:00:06Z", "payload": {"type": "task_complete"}}
