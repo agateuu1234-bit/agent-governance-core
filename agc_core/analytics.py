@@ -18,11 +18,13 @@ from typing import Any
 from .resolver import STATE_SCHEMA, AgcBlockedError, load_state, normalize_harness
 from .review_eval import (
     assess_work_package_review_records,
+    command_matches_pattern,
     compare_events_order,
     evaluate_reviewer_audit_sequence,
     extract_review_verdict,
     find_clock_regressed_sessions,
     has_executable_command_segment,
+    has_unparseable_shell_segment,
     has_unverified_shell_exit,
     is_approval_denied_event,
     load_review_records,
@@ -1639,7 +1641,7 @@ def _eval_single_command_event(
         list(observed.get("files_read") or []) + list(observed.get("files_written") or []) + [ev]
     )
 
-    if dis_pat and dis_pat.search(cmd):
+    if dis_pat and command_matches_pattern(cmd, dis_pat):
         return _opp(cid, title, stage, "M", "DISALLOWED_COMMAND_PATTERN", [ref])
     if rule.get("require_after_last_write"):
         after_ok, order_ok = _is_after_all_writes(ev, observed["files_written"], regressed_sessions=reg)
@@ -1664,9 +1666,12 @@ def _eval_single_command_event(
             return _opp(cid, title, stage, "U", "CROSS_SESSION_ORDERING_UNVERIFIABLE", [ref])
         if not has_pre:
             return _opp(cid, title, stage, "M", "MISSING_REQUIRED_PRE_READ", [ref])
-    if rule.get("require_exit_zero") and (
-        is_conditional_shell_command(cmd)
-        or has_unverified_shell_exit(cmd, cmd_pat=re.compile(str(rule["command_regex"])))
+    if has_unparseable_shell_segment(cmd) or (
+        rule.get("require_exit_zero")
+        and (
+            is_conditional_shell_command(cmd)
+            or has_unverified_shell_exit(cmd, cmd_pat=re.compile(str(rule["command_regex"])))
+        )
     ):
         return _opp(cid, title, stage, "U", "CONDITIONAL_SHELL_EXIT_UNVERIFIED", [ref])
     out_prev = str(ev.get("command_output_preview") or "")
@@ -1693,7 +1698,7 @@ def _matching_run_commands(events: list[dict[str, Any]], command_regex: str) -> 
     matched: list[dict[str, Any]] = []
     for ev in events:
         if ev.get("tool_name") == "run_command" and ev.get("command"):
-            if cmd_pat.search(str(ev["command"])):
+            if command_matches_pattern(str(ev["command"]), cmd_pat):
                 matched.append(ev)
     return matched
 

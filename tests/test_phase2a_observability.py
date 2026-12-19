@@ -311,6 +311,40 @@ class Phase2AObservabilityTests(unittest.TestCase):
         ]), checks=cmd_verdict_chk)
         self.assertEqual({o["id"]: o for o in r_cv_ok["opportunities"]}["cmd_v"]["status"], "E")
 
+        # POSIX normalization catches quoted disallow flags and unparseable segments fail closed even when require_exit_zero is false
+        cmd_dis_chk = {
+            "schema": "agc-analytics-checks/v1",
+            "checks_id": "test-disallow-unclosed",
+            "governance_mode": "native_md",
+            "checks": [{
+                "id": "cmd_d",
+                "stage": "verification",
+                "applies_when": {"requires_file_writes": True},
+                "evidence_rule": {
+                    "kind": "command_match",
+                    "command_regex": r"\bpytest\b",
+                    "disallow_command_regex": r"--no-verify\b",
+                    "require_exit_zero": False,
+                },
+            }],
+        }
+        r_dis_q = analyze_trace(_trace([
+            _ev(1, tool_name="write_file", target_path="/repo/a.py"),
+            _ev(2, tool_name="run_command", command='pytest "--no-verify" -q', exit_code=0),
+        ]), checks=cmd_dis_chk)
+        self.assertEqual(
+            ({o["id"]: o for o in r_dis_q["opportunities"]}["cmd_d"]["status"], {o["id"]: o for o in r_dis_q["opportunities"]}["cmd_d"]["reason_code"]),
+            ("M", "DISALLOWED_COMMAND_PATTERN"),
+        )
+        r_unclosed_noreq0 = analyze_trace(_trace([
+            _ev(1, tool_name="write_file", target_path="/repo/a.py"),
+            _ev(2, tool_name="run_command", command='pytest -q "unclosed', exit_code=0),
+        ]), checks=cmd_dis_chk)
+        self.assertEqual(
+            ({o["id"]: o for o in r_unclosed_noreq0["opportunities"]}["cmd_d"]["status"], {o["id"]: o for o in r_unclosed_noreq0["opportunities"]}["cmd_d"]["reason_code"]),
+            ("U", "CONDITIONAL_SHELL_EXIT_UNVERIFIED"),
+        )
+
     def test_execution_breakdown_partition_invariant_and_command_match_separation(self) -> None:
         from agc_core.analytics import aggregate_reports, analyze_trace
 
@@ -404,6 +438,9 @@ class Phase2AObservabilityTests(unittest.TestCase):
             "env -i bash -c 'pytest -q; true'",
             "env -- bash -c 'pytest -q; true'",
             "command bash -c 'pytest -q; true'",
+            "FOO=\"a b\" sh -c 'pytest -q'",
+            r"b\ash -c 'pytest -q'",
+            r"en\v pytest -q",
         ):
             rep_u = analyze_trace(_trace([
                 _ev(1, tool_name="write_file", target_path="/repo/a.py"),
@@ -1250,6 +1287,20 @@ class Phase2AObservabilityTests(unittest.TestCase):
             ("xcodebuild test -enumerate-tests", "U", 0),
             ("xcodebuild test-without-building -enumerate-tests", "U", 0),
             ("xcodebuild -scheme MyApp test-without-building -enumerate-tests", "U", 0),
+            ('swift test "list"', "U", 0),
+            ("swift test 'list'", "U", 0),
+            (r"swift test l\ist", "U", 0),
+            ('xcodebuild test "-enumerate-tests"', "U", 0),
+            ("xcodebuild test-without-building '-enumerate-tests'", "U", 0),
+            (r"xcodebuild test -enumerate\-tests", "U", 0),
+            ('pytest "--collect-only"', "U", 0),
+            ('python3 -m "pytest" "--fixtures"', "U", 0),
+            ("swift test $'list'", "U", 0),
+            ("xcodebuild test $'-enumerate-tests'", "U", 0),
+            ('swift test "list', "U", 0),
+            ("FOO=\"a b\" sh -c 'pytest -q'", "U", 0),
+            (r"b\ash -c 'pytest -q'", "U", 0),
+            (r"en\v pytest -q", "U", 0),
             ("python3 -m pip show pytest", "U", 0),
             ("pytest --collect-only", "U", 0),
             ("pytest -q --collect-only", "U", 0),
@@ -1258,11 +1309,14 @@ class Phase2AObservabilityTests(unittest.TestCase):
             ("python3 -O -m pytest -q", "E", 1),
             ("pytest -v", "E", 1),
             ("pytest -q", "E", 1),
+            ('pytest -k "test_a or test_b"', "E", 1),
             ("swift test", "E", 1),
             ("swift test --filter list", "E", 1),
+            ('swift test --filter "list"', "E", 1),
             ("xcodebuild test", "E", 1),
             ("xcodebuild -scheme MyApp test", "E", 1),
             ("xcodebuild -scheme MyApp test-without-building", "E", 1),
+            ('xcodebuild -scheme "My App" test-without-building', "E", 1),
             ("cd /repo && pytest -q", "E", 1),
             ("pytest -q; true", "U", 0),
         ]):
@@ -1289,23 +1343,46 @@ class Phase2AObservabilityTests(unittest.TestCase):
             self.assertEqual(rep_j["review_record_assessments"][0]["status"], "U")
 
         # Without assistant self-report, non-test build/query commands cleanly report M / EXPECTED_COMMAND_MISSING
+        # and ANSI-C / unclosed quotes / obfuscated wrappers conservatively report U / CONDITIONAL_SHELL_EXIT_UNVERIFIED
         chk_obj = json.loads(checks_p.read_text(encoding="utf-8"))
         for cmd_m in (
             "xcodebuild -scheme MyApp build",
             "swift test list",
+            'swift test "list"',
+            "swift test 'list'",
+            r"swift test l\ist",
             "xcodebuild test -enumerate-tests",
+            'xcodebuild test "-enumerate-tests"',
             "xcodebuild test-without-building -enumerate-tests",
+            "xcodebuild test-without-building '-enumerate-tests'",
+            r"xcodebuild test -enumerate\-tests",
             "python3 -m pip show pytest",
             "pytest --collect-only",
+            'pytest "--collect-only"',
+            'python3 -m "pytest" "--fixtures"',
             "python3.12 -m pytest --fixtures",
             "python3 -O -m pytest --markers",
+            "FOO=\"a b\" sh -c 'pytest -q'",
+            r"b\ash -c 'pytest -q'",
+            r"en\v pytest -q",
         ):
             rep_m = cli.analyze_work_package([_trace([
                 _ev(1, tool_name="write_file", target_path="/repo/a.py"),
                 _ev(2, tool_name="run_command", command=cmd_m, exit_code=0),
             ])], work_package_id="WP-M", checks=chk_obj)
             t_opp = {o["id"]: o for o in rep_m["opportunities"]}["tests_pass_after_final_edit"]
-            self.assertEqual((t_opp["status"], t_opp["reason_code"]), ("M", "EXPECTED_COMMAND_MISSING"))
+            self.assertEqual((t_opp["status"], t_opp["reason_code"]), ("M", "EXPECTED_COMMAND_MISSING"), msg=cmd_m)
+        for cmd_u in (
+            "swift test $'list'",
+            "xcodebuild test $'-enumerate-tests'",
+            'swift test "list',
+        ):
+            rep_u = cli.analyze_work_package([_trace([
+                _ev(1, tool_name="write_file", target_path="/repo/a.py"),
+                _ev(2, tool_name="run_command", command=cmd_u, exit_code=0),
+            ])], work_package_id="WP-U", checks=chk_obj)
+            u_opp = {o["id"]: o for o in rep_u["opportunities"]}["tests_pass_after_final_edit"]
+            self.assertEqual((u_opp["status"], u_opp["reason_code"]), ("U", "CONDITIONAL_SHELL_EXIT_UNVERIFIED"), msg=cmd_u)
 
 
 if __name__ == "__main__":

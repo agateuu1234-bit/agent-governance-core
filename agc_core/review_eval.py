@@ -6,12 +6,13 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import shlex
 from typing import Any
 
 from .resolver import AgcBlockedError
 from .trace_adapter import is_approval_denied_text, is_conditional_shell_command
 
-_ENV_ASSIGN_RE = re.compile(r"^[a-z_][a-z0-9_]*=.*$")
+_ENV_ASSIGN_RE = re.compile(r"^[a-z_][a-z0-9_]*=.*$", re.DOTALL)
 _NON_EXEC_UTILS = frozenset({
     "echo", "printf", "true", "false", ":",
     "cat", "head", "tail", "grep", "rg", "wc", "cut", "sort", "uniq", "tr", "sed", "awk", "tee",
@@ -154,6 +155,31 @@ _OUTER_SHELL_OR_LAUNCHER_BINS = frozenset({
 })
 
 
+def _posix_split_segment(seg: str) -> list[str] | None:
+    try:
+        return shlex.split(seg, posix=True, comments=False)
+    except ValueError:
+        return None
+
+
+def has_unparseable_shell_segment(command: str | None) -> bool:
+    """Return True if any non-empty top-level shell segment fails POSIX tokenization."""
+    if not command or not command.strip():
+        return False
+    return any(_posix_split_segment(seg) is None for seg in _split_top_level_segments(command))
+
+
+def command_matches_pattern(command: str, pat: re.Pattern[str]) -> bool:
+    """Match pattern against raw command or any POSIX-unquoted top-level segment."""
+    if pat.search(command):
+        return True
+    for seg in _split_top_level_segments(command):
+        raw_tokens = _posix_split_segment(seg)
+        if raw_tokens and pat.search(" ".join(raw_tokens)):
+            return True
+    return False
+
+
 def has_unverified_shell_exit(
     command: str | None,
     *,
@@ -203,14 +229,22 @@ def has_unverified_shell_exit(
         if command.startswith("&&", i):
             i += 2
             continue
-        if ch in ";\n\r|&#()`!" or command.startswith("$(", i) or command.startswith("<<", i):
+        if (
+            ch in ";\n\r|&#()`!"
+            or command.startswith("$(", i)
+            or command.startswith("<<", i)
+            or command.startswith("$'", i)
+            or command.startswith('$"', i)
+        ):
             return True
         i += 1
     if in_sq or in_dq or esc:
         return True
     for seg, _ in _split_top_level_delims(command, ("&&",)):
-        tokens = [t.strip("'\"") for t in seg.split()]
-        while tokens and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=.*", tokens[0]):
+        tokens = _posix_split_segment(seg)
+        if tokens is None:
+            return True
+        while tokens and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=.*", tokens[0], re.DOTALL):
             tokens = tokens[1:]
         if tokens and Path(tokens[0]).name.lower() in _OUTER_SHELL_OR_LAUNCHER_BINS:
             return True
@@ -221,7 +255,10 @@ has_unverified_pipeline_exit = has_unverified_shell_exit
 
 
 def _segment_is_preflight(seg: str, *, include_test_tools: bool = False) -> bool:
-    tokens = seg.lower().split()
+    raw_tokens = _posix_split_segment(seg)
+    if not raw_tokens:
+        return False
+    tokens = [tok.lower() for tok in raw_tokens]
     while tokens and _ENV_ASSIGN_RE.match(tokens[0]):
         tokens = tokens[1:]
     if not tokens:
@@ -293,15 +330,23 @@ def has_executable_command_segment(
     """Return True only when at least one non-preflight shell segment matches cmd_pat."""
     if not command or not command.strip():
         return False
-    if excl_pat and excl_pat.search(command):
-        return False
     segs = _split_top_level_segments(command)
     if not segs:
         return False
-    return any(
-        cmd_pat.search(seg) and not _segment_is_preflight(seg, include_test_tools=include_test_tools)
-        for seg in segs
-    )
+    for seg in segs:
+        raw_tokens = _posix_split_segment(seg)
+        if raw_tokens is None:
+            if cmd_pat.search(seg):
+                return True
+            continue
+        norm_seg = " ".join(raw_tokens)
+        if excl_pat and (excl_pat.search(seg) or excl_pat.search(norm_seg)):
+            continue
+        if (cmd_pat.search(seg) or cmd_pat.search(norm_seg)) and not _segment_is_preflight(
+            seg, include_test_tools=include_test_tools
+        ):
+            return True
+    return False
 
 
 def is_reviewer_preflight_command(command: str | None) -> bool:
@@ -311,7 +356,12 @@ def is_reviewer_preflight_command(command: str | None) -> bool:
     segs = _split_top_level_segments(command)
     if not segs:
         return False
-    reviewer_segs = [s for s in segs if re.search(r"\b(?:omp|codex|agy)\b", s)]
+    reviewer_segs = []
+    for s in segs:
+        raw_tokens = _posix_split_segment(s)
+        norm_s = " ".join(raw_tokens) if raw_tokens else s
+        if re.search(r"\b(?:omp|codex|agy)\b", s) or re.search(r"\b(?:omp|codex|agy)\b", norm_s):
+            reviewer_segs.append(s)
     if not reviewer_segs:
         return False
     return all(_segment_is_preflight(s, include_test_tools=False) for s in segs)
@@ -711,7 +761,7 @@ def evaluate_reviewer_audit_sequence(
         return _opp(cid, title, stage, "U", "EXECUTION_RESULT_UNOBSERVED", latest_ref, review_facts=facts)
 
     for ev in non_denied_runs:
-        if bool(ev.get("result_observed", True)) and dis_pat and dis_pat.search(str(ev.get("command") or "")):
+        if bool(ev.get("result_observed", True)) and dis_pat and command_matches_pattern(str(ev.get("command") or ""), dis_pat):
             return _opp(cid, title, stage, "M", "DISALLOWED_COMMAND_PATTERN", [ev.get("evidence_ref")], review_facts=facts)
 
     if exec_status == "executed_failed":
@@ -730,8 +780,9 @@ def evaluate_reviewer_audit_sequence(
             return _opp(cid, title, stage, "M", "MISSING_REQUIRED_PRE_READ", latest_ref, review_facts=facts)
 
     cmd_txt = str(latest.get("command") or "")
-    if rule.get("require_exit_zero") and (
-        is_conditional_shell_command(cmd_txt) or has_unverified_shell_exit(cmd_txt, cmd_pat=cmd_pat)
+    if has_unparseable_shell_segment(cmd_txt) or (
+        rule.get("require_exit_zero")
+        and (is_conditional_shell_command(cmd_txt) or has_unverified_shell_exit(cmd_txt, cmd_pat=cmd_pat))
     ):
         return _opp(cid, title, stage, "U", "CONDITIONAL_SHELL_EXIT_UNVERIFIED", latest_ref, review_facts=facts)
 
