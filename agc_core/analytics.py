@@ -20,9 +20,10 @@ from .review_eval import (
     assess_work_package_review_records,
     compare_events_order,
     evaluate_reviewer_audit_sequence,
+    extract_review_verdict,
     find_clock_regressed_sessions,
     has_executable_command_segment,
-    has_unverified_pipeline_exit,
+    has_unverified_shell_exit,
     is_approval_denied_event,
     load_review_records,
     order_cross_session_events,
@@ -749,8 +750,19 @@ def _build_resolved(
     )
 
     ambig_res = bool(scan.get("ambiguous_cross_session_resolution"))
+    if ambig_res:
+        policy_docs_known = False
+        policy_docs = []
+        workflows = []
+        req_skills = []
+        sel_skills = []
+        opt_skills = []
+        asset_hash_status = {"status": "unknown", "reason_code": "WORKFLOW_RESOLUTION_AMBIGUOUS", "checked_count": 0, "mismatched": [], "missing": [], "unreadable": []}
+    else:
+        opt_skills = _first_non_empty_list(auth_sources, "optional_skills")
     return {
         **st_fields,
+        "ambiguous_cross_session_resolution": ambig_res,
         "task_id": None if ambig_res else _first_non_empty_value(auth_sources, "task_id"),
         "work_class": None if ambig_res else _first_non_empty_value(auth_sources, "work_class"),
         "catalog_schema": None if ambig_res else _first_non_empty_value(meta_sources, "catalog_schema"),
@@ -763,7 +775,7 @@ def _build_resolved(
         "workflows": workflows,
         "required_skills": req_skills,
         "selected_skills": sel_skills,
-        "optional_skills": _first_non_empty_list(auth_sources, "optional_skills"),
+        "optional_skills": opt_skills,
         "saved_snapshot_paths": [p for _, p, _ in _collect_saved_snapshot_paths(observed)],
         "saved_harness": saved_harness,
         "state_verified": state_verified,
@@ -1544,6 +1556,8 @@ def _check_layer_b_preconditions(
     if applies.get("requires_resolved_workflow"):
         if analytics_mode == "native_md":
             return _opp(cid, title, stage, "NA", "REQUIRES_LEGACY_AGC_RESOLVE")
+        if resolved.get("ambiguous_cross_session_resolution"):
+            return _opp(cid, title, stage, "AU", "WORKFLOW_RESOLUTION_AMBIGUOUS")
         if not resolved.get("workflows"):
             return _opp(cid, title, stage, "NA", "NO_RESOLVED_WORKFLOW")
     if applies.get("requires_file_writes") and not observed["files_written"]:
@@ -1650,14 +1664,27 @@ def _eval_single_command_event(
             return _opp(cid, title, stage, "U", "CROSS_SESSION_ORDERING_UNVERIFIABLE", [ref])
         if not has_pre:
             return _opp(cid, title, stage, "M", "MISSING_REQUIRED_PRE_READ", [ref])
-    out_prev = str(ev.get("command_output_preview") or "")
-    if verdict_pat and not verdict_pat.search(out_prev):
-        return _opp(cid, title, stage, "U" if ev.get("exit_code") == 0 else "M", "MISSING_VERDICT_OUTPUT", [ref])
-    if rule.get("require_exit_zero") and not verdict_pat and (
+    if rule.get("require_exit_zero") and (
         is_conditional_shell_command(cmd)
-        or has_unverified_pipeline_exit(cmd, cmd_pat=re.compile(str(rule["command_regex"])))
+        or has_unverified_shell_exit(cmd, cmd_pat=re.compile(str(rule["command_regex"])))
     ):
         return _opp(cid, title, stage, "U", "CONDITIONAL_SHELL_EXIT_UNVERIFIED", [ref])
+    out_prev = str(ev.get("command_output_preview") or "")
+    if verdict_pat is not None:
+        if ev.get("truncated"):
+            verdict_t, _ = extract_review_verdict(out_prev, custom_pass_pat=verdict_pat)
+            if verdict_t in {"CHANGES_REQUIRED", "BLOCKED"}:
+                return _opp(cid, title, stage, "M", "REVIEW_VERDICT_BLOCKING", [ref])
+            return _opp(cid, title, stage, "U", "TRUNCATED_OR_INCOMPLETE_TRACE", [ref])
+        verdict, _ = extract_review_verdict(out_prev, custom_pass_pat=verdict_pat)
+        if verdict in {"CHANGES_REQUIRED", "BLOCKED"}:
+            return _opp(cid, title, stage, "M", "REVIEW_VERDICT_BLOCKING", [ref])
+        if verdict == "INSUFFICIENT":
+            return _opp(cid, title, stage, "U", "REVIEW_VERDICT_INSUFFICIENT", [ref])
+        if verdict == "AMBIGUOUS":
+            return _opp(cid, title, stage, "U", "AMBIGUOUS_VERDICT_OUTPUT", [ref])
+        if verdict != "PASS":
+            return _opp(cid, title, stage, "U" if ev.get("exit_code") == 0 else "M", "MISSING_VERDICT_OUTPUT", [ref])
     return _opp(cid, title, stage, _apply_epistemic_cap("E", cap), "COMMAND_VERIFIED", [ref])
 
 
@@ -1759,8 +1786,11 @@ def _eval_layer_b_command_match(
             if st_res == "U" and rc_res == "CROSS_SESSION_ORDERING_UNVERIFIABLE":
                 unorderable_ref = unorderable_ref or (res.get("evidence_refs") or [ev["evidence_ref"]])[0]
                 continue
-            if rc_res == "MISSING_VERDICT_OUTPUT":
-                pending_missing_verdict = pending_missing_verdict or res
+            if rc_res in {"MISSING_VERDICT_OUTPUT", "REVIEW_VERDICT_INSUFFICIENT", "AMBIGUOUS_VERDICT_OUTPUT"}:
+                if pending_missing_verdict is None or (
+                    pending_missing_verdict.get("reason_code") == "MISSING_VERDICT_OUTPUT" and rc_res != "MISSING_VERDICT_OUTPUT"
+                ):
+                    pending_missing_verdict = res
                 continue
             if st_res == "M" and rc_res != "DISALLOWED_COMMAND_PATTERN":
                 pending_miss = pending_miss or res
@@ -2035,13 +2065,14 @@ def _qualify_wp_ref(ref: Any, eff_sid: str) -> Any:
 
 
 def _qualify_wp_item(item: Any, eff_sid: str, raw_sid: str, *, ensure_sid: bool = False) -> Any:
+    del raw_sid
     if not isinstance(item, dict):
         return item
     out = dict(item)
     if "evidence_ref" in out:
         out["evidence_ref"] = _qualify_wp_ref(out.get("evidence_ref"), eff_sid)
     if ensure_sid or "session_id" in out:
-        out["session_id"] = eff_sid if (not out.get("session_id") or out.get("session_id") == raw_sid) else out.get("session_id")
+        out["session_id"] = eff_sid
     return out
 
 
@@ -2110,7 +2141,7 @@ def _merge_wp_observed(primary_entries: list[tuple[str, dict[str, Any]]]) -> tup
         merged_events.extend(
             {
                 **ev,
-                "session_id": eff_sid if (not ev.get("session_id") or ev.get("session_id") == raw_sid) else ev.get("session_id"),
+                "session_id": eff_sid,
                 "evidence_ref": _qualify_wp_ref(ev.get("evidence_ref"), eff_sid),
             }
             for ev in (tr.get("events") or [])

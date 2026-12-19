@@ -1738,20 +1738,21 @@ def load_trace(
         sid_hash = hashlib.sha256(f"{sha256}:{str(input_path.resolve())}".encode("utf-8")).hexdigest()[:12]
         unique_sid = f"{source_label}#{sid_hash}"
         session = {**session, "session_id": unique_sid}
-        events = [
-            {
-                **ev,
-                "session_id": unique_sid,
-                "evidence_ref": (
-                    {**ev["evidence_ref"], "session_id": unique_sid}
-                    if isinstance(ev.get("evidence_ref"), dict)
-                    else ev.get("evidence_ref")
-                ),
-            }
-            if ev.get("session_id") == source_label
-            else ev
-            for ev in events
-        ]
+    eff_session_id = str(session.get("session_id") or source_label)
+    events = [
+        {
+            **ev,
+            "session_id": eff_session_id,
+            "evidence_ref": (
+                {**ev["evidence_ref"], "session_id": eff_session_id}
+                if isinstance(ev.get("evidence_ref"), dict)
+                else ev.get("evidence_ref")
+            ),
+        }
+        if ev.get("session_id") in (None, "", source_label)
+        else ev
+        for ev in events
+    ]
 
     payload: dict[str, Any] = {
         "schema": TRACE_SCHEMA,

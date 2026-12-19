@@ -228,7 +228,27 @@ class Phase2AObservabilityTests(unittest.TestCase):
         v_amb, _ = extract_review_verdict("CUSTOM_OK BLOCKED", custom_pass_pat=__import__("re").compile(r"\bCUSTOM_OK\b"))
         self.assertEqual(v_amb, "AMBIGUOUS")
         for neg_txt in ("Not a _PASS_", "not **PASS**"):
-            self.assertEqual(extract_review_verdict(neg_txt), ("UNKNOWN", "missing_verdict_output"))
+            self.assertEqual(extract_review_verdict(neg_txt), ("UNKNOWN", "unstructured_verdict_output"))
+        approved_pat = __import__("re").compile(r"\bAPPROVED\b")
+        passed_pat = __import__("re").compile(r"\bPASSED\b")
+        self.assertEqual(extract_review_verdict("Not **APPROVED**", custom_pass_pat=approved_pat), ("UNKNOWN", "unstructured_verdict_output"))
+        self.assertEqual(extract_review_verdict("Not **PASSED**", custom_pass_pat=passed_pat), ("UNKNOWN", "unstructured_verdict_output"))
+        self.assertEqual(extract_review_verdict("Verdict: Not APPROVED", custom_pass_pat=approved_pat), ("UNKNOWN", "unstructured_verdict_output"))
+        self.assertEqual(extract_review_verdict("APPROVED", custom_pass_pat=approved_pat), ("PASS", "standalone_verdict_token"))
+        self.assertEqual(extract_review_verdict("Verdict: APPROVED", custom_pass_pat=approved_pat), ("PASS", "explicit_verdict_label"))
+        for rev_cmd, rev_out in (
+            ("omp --model x --print || true", "silenced"),
+            ("omp --model x --print || true", "Verdict: PASS"),
+            ("omp --model x --print || true", "Verdict: CHANGES_REQUIRED"),
+        ):
+            r_wrap = _eval_layer_b_command_match(
+                check,
+                [{"seq": 4, "command": rev_cmd, "command_output_preview": rev_out, "exit_code": 0, "is_error": False, "result_observed": True, "tool_name": "run_command", "evidence_ref": "4"}],
+                obs,
+                False,
+            )
+            self.assertEqual(r_wrap["status"], "U")
+            self.assertEqual(r_wrap["reason_code"], "CONDITIONAL_SHELL_EXIT_UNVERIFIED")
         v_conf, v_conf_reason = extract_review_verdict("Verdict: CHANGES_REQUIRED\nVerdict: PASS")
         self.assertEqual(v_conf, "AMBIGUOUS")
         self.assertEqual(v_conf_reason, "conflicting_verdict_labels")
@@ -251,6 +271,40 @@ class Phase2AObservabilityTests(unittest.TestCase):
         )
         self.assertEqual(r_cond["status"], "U")
         self.assertEqual(r_cond["reason_code"], "CONDITIONAL_SHELL_EXIT_UNVERIFIED")
+
+        # Non-reviewer command_match with require_stdout_verdict_regex must validate shell wrappers AND route through extract_review_verdict
+        from agc_core.analytics import analyze_trace
+
+        cmd_verdict_chk = {
+            "schema": "agc-analytics-checks/v1",
+            "checks_id": "test-cmd-verdict",
+            "governance_mode": "native_md",
+            "checks": [{
+                "id": "cmd_v",
+                "stage": "verification",
+                "applies_when": {"requires_file_writes": True},
+                "evidence_rule": {"kind": "command_match", "command_regex": r"\bpytest\b", "require_exit_zero": True, "require_stdout_verdict_regex": r"\b(?:PASS|APPROVED)\b"},
+            }],
+        }
+        for bad_cmd, bad_out, exp_status, exp_rc in (
+            ("pytest -q || true", "Verdict: PASS", "U", "CONDITIONAL_SHELL_EXIT_UNVERIFIED"),
+            ("pytest -q", "Not a PASS", "U", "MISSING_VERDICT_OUTPUT"),
+            ("pytest -q", "Not **APPROVED**", "U", "MISSING_VERDICT_OUTPUT"),
+            ("pytest -q", "Verdict: Not APPROVED", "U", "MISSING_VERDICT_OUTPUT"),
+            ("pytest -q", "Some prose PASS and BLOCKED", "U", "AMBIGUOUS_VERDICT_OUTPUT"),
+            ("pytest -q", "Verdict: CHANGES_REQUIRED", "M", "REVIEW_VERDICT_BLOCKING"),
+        ):
+            r_cv = analyze_trace(_trace([
+                _ev(1, tool_name="write_file", target_path="/repo/a.py"),
+                _ev(2, tool_name="run_command", command=bad_cmd, exit_code=0, command_output_preview=bad_out),
+            ]), checks=cmd_verdict_chk)
+            cv_opp = {o["id"]: o for o in r_cv["opportunities"]}["cmd_v"]
+            self.assertEqual((cv_opp["status"], cv_opp["reason_code"]), (exp_status, exp_rc))
+        r_cv_ok = analyze_trace(_trace([
+            _ev(1, tool_name="write_file", target_path="/repo/a.py"),
+            _ev(2, tool_name="run_command", command="pytest -q", exit_code=0, command_output_preview="Verdict: APPROVED"),
+        ]), checks=cmd_verdict_chk)
+        self.assertEqual({o["id"]: o for o in r_cv_ok["opportunities"]}["cmd_v"]["status"], "E")
 
     def test_execution_breakdown_partition_invariant_and_command_match_separation(self) -> None:
         from agc_core.analytics import aggregate_reports, analyze_trace
@@ -328,28 +382,34 @@ class Phase2AObservabilityTests(unittest.TestCase):
             "governance_mode": "native_md",
             "checks": [{"id": "tests_req0", "stage": "verification", "applies_when": {"requires_file_writes": True}, "evidence_rule": {"kind": "command_match", "command_regex": r"\bpytest\b", "require_exit_zero": True}}],
         }
-        rep_pipe_unv = analyze_trace(_trace([
-            _ev(1, tool_name="write_file", target_path="/repo/a.py"),
-            _ev(2, tool_name="run_command", command="pytest -q | tee out.log", exit_code=0),
-        ]), checks=cmd_req0_chk)
-        self.assertEqual({o["id"]: o for o in rep_pipe_unv["opportunities"]}["tests_req0"]["reason_code"], "CONDITIONAL_SHELL_EXIT_UNVERIFIED")
-        rep_pipefail_ok = analyze_trace(_trace([
-            _ev(1, tool_name="write_file", target_path="/repo/a.py"),
-            _ev(2, tool_name="run_command", command="set -o pipefail && pytest -q | tee out.log", exit_code=0),
-        ]), checks=cmd_req0_chk)
-        self.assertEqual({o["id"]: o for o in rep_pipefail_ok["opportunities"]}["tests_req0"]["status"], "E")
-        for unv_cmd in ("echo 'set -o pipefail'; pytest -q | tee out.log", "pytest -q; true", "set positional -e; pytest -q; true"):
+        for unv_cmd in (
+            "pytest -q | tee out.log",
+            "set -o pipefail && pytest -q | tee out.log",
+            "echo 'set -o pipefail'; pytest -q | tee out.log",
+            "cd /repo; pytest -q",
+            "set -e; pytest -q; echo done",
+            "pytest -q; true",
+            "set positional -e; pytest -q; true",
+            "# note; set -e\npytest -q; true",
+            "(pytest -q); true",
+        ):
             rep_u = analyze_trace(_trace([
                 _ev(1, tool_name="write_file", target_path="/repo/a.py"),
                 _ev(2, tool_name="run_command", command=unv_cmd, exit_code=0),
             ]), checks=cmd_req0_chk)
+            self.assertEqual({o["id"]: o for o in rep_u["opportunities"]}["tests_req0"]["status"], "U")
             self.assertEqual({o["id"]: o for o in rep_u["opportunities"]}["tests_req0"]["reason_code"], "CONDITIONAL_SHELL_EXIT_UNVERIFIED")
-        for ok_cmd in ("cd /repo; pytest -q", "set -e; pytest -q; echo done"):
-            rep_ok = analyze_trace(_trace([
-                _ev(1, tool_name="write_file", target_path="/repo/a.py"),
-                _ev(2, tool_name="run_command", command=ok_cmd, exit_code=0),
-            ]), checks=cmd_req0_chk)
-            self.assertEqual({o["id"]: o for o in rep_ok["opportunities"]}["tests_req0"]["status"], "E")
+        rep_pure_and = analyze_trace(_trace([
+            _ev(1, tool_name="write_file", target_path="/repo/a.py"),
+            _ev(2, tool_name="run_command", command="cd /repo && pytest -q", exit_code=0),
+        ]), checks=cmd_req0_chk)
+        self.assertEqual({o["id"]: o for o in rep_pure_and["opportunities"]}["tests_req0"]["status"], "E")
+        rep_comment_only = analyze_trace(_trace([
+            _ev(1, tool_name="write_file", target_path="/repo/a.py"),
+            _ev(2, tool_name="run_command", command="# pytest -q", exit_code=0),
+        ]), checks=cmd_req0_chk)
+        self.assertEqual({o["id"]: o for o in rep_comment_only["opportunities"]}["tests_req0"]["status"], "M")
+        self.assertEqual({o["id"]: o for o in rep_comment_only["opportunities"]}["tests_req0"]["reason_code"], "EXPECTED_COMMAND_MISSING")
 
         # Multi-candidate command_match: MISSING_REQUIRED_PRE_READ first, followed by proven same-session pre-read candidate -> E COMMAND_VERIFIED
         rep_missing_then_ok = analyze_trace(_trace([
@@ -611,6 +671,25 @@ class Phase2AObservabilityTests(unittest.TestCase):
             self.assertEqual(wc_opp["status"], "AU")
             self.assertEqual(wc_opp["reason_code"], "WORK_CLASS_UNKNOWN")
 
+        # Ambiguous untimestamped LOADED payloads disagreeing on workflows -> requires_resolved_workflow returns AU WORKFLOW_RESOLUTION_AMBIGUOUS in both session ID orders
+        wfa1 = _ev(1, ts=None, session_id="s_z", event_type="governance_cli", command="agc load --state s.json")
+        wfa1["agc_payload"] = {"status": "LOADED", "task_id": "T1", "state": {"task_id": "T1", "profile_id": "prof-A", "workflows": []}}
+        wfa2 = _ev(1, ts=None, session_id="s_a", event_type="governance_cli", command="agc load --state s.json")
+        wfa2["agc_payload"] = {"status": "LOADED", "task_id": "T1", "state": {"task_id": "T1", "profile_id": "prof-A", "workflows": [{"name": "wf", "path": "/repo/wf.md"}]}}
+        wf_req_checks = {
+            "schema": "agc-analytics-checks/v1",
+            "checks_id": "wf-req-ambig",
+            "checks": [{"id": "wf_gate", "stage": "independent_review", "applies_when": {"requires_resolved_workflow": True, "requires_file_writes": True}, "evidence_rule": {"kind": "command_match", "command_regex": r"\bomp\b", "require_exit_zero": True}}],
+        }
+        tr_wfa1 = _trace([wfa1, _ev(2, ts=None, session_id="s_z", tool_name="write_file", target_path="/repo/a.py")], session_id="s_z")
+        tr_wfa2 = _trace([wfa2], session_id="s_a")
+        for wf_pair in ([tr_wfa1, tr_wfa2], [tr_wfa2, tr_wfa1]):
+            wp_wfa = analyze_work_package(wf_pair, work_package_id="WP-WF-AMBIG", declared={"status": "provided", "source": "lib", "profile_id": "prof-A"}, checks=wf_req_checks)
+            self.assertEqual(wp_wfa["resolved"]["workflows"], [])
+            wf_opp = {o["id"]: o for o in wp_wfa["opportunities"]}["wf_gate"]
+            self.assertEqual(wf_opp["status"], "AU")
+            self.assertEqual(wf_opp["reason_code"], "WORKFLOW_RESOLUTION_AMBIGUOUS")
+
         # Global clock regression in unrelated session A event blocks canonical read & snapshot persistence cross-session inference
         r_can = _ev(2, ts="2026-12-18T10:02:00Z", session_id="ca", event_type="governance_cli", command="agc resolve --save /repo/snap.json --task-json '{}'", result_observed=False, exit_code=None)
         r_can["agc_payload"] = {"status": "RESOLVED", "task_id": "T1", "workflows": [{"name": "wf", "path": "/repo/wf.md"}]}
@@ -746,6 +825,38 @@ class Phase2AObservabilityTests(unittest.TestCase):
             for item in wp_col["observed"][bucket]:
                 self.assertEqual(item["session_id"], item["evidence_ref"]["session_id"])
 
+        # Same-basename Codex rollout files where events precede session_meta must backfill event session_id & stay isolated under work-package qualification
+        cd_dir_a = self.tmp / "codex_a"
+        cd_dir_b = self.tmp / "codex_b"
+        cd_dir_a.mkdir()
+        cd_dir_b.mkdir()
+        cd_a_p = cd_dir_a / "rollout.jsonl"
+        cd_b_p = cd_dir_b / "rollout.jsonl"
+        _write_jsonl(cd_a_p, [
+            {"type": "event_msg", "payload": {"type": "item_completed", "item": {"id": "c1", "type": "CommandExecution", "command": "omp --print", "aggregated_output": "Verdict: PASS", "exit_code": 0, "status": "Completed"}}},
+            {"type": "session_meta", "payload": {"id": "codex-dup", "cwd": "/repo"}},
+            {"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t1"}},
+        ])
+        _write_jsonl(cd_b_p, [
+            {"type": "event_msg", "payload": {"type": "item_completed", "item": {"id": "c2", "type": "CommandExecution", "command": "omp --print", "aggregated_output": "Verdict: CHANGES_REQUIRED", "exit_code": 0, "status": "Completed"}}},
+            {"type": "session_meta", "payload": {"id": "codex-dup", "cwd": "/repo"}},
+            {"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t1"}},
+        ])
+        tr_cd_a = load_trace(cd_a_p)
+        tr_cd_b = load_trace(cd_b_p)
+        self.assertEqual(tr_cd_a["events"][0]["session_id"], "codex-dup")
+        self.assertEqual(tr_cd_b["events"][0]["session_id"], "codex-dup")
+        wp_cd = analyze_work_package([tr_cd_a, tr_cd_b], work_package_id="WP-CD-PREMETA", checks={
+            "schema": "agc-analytics-checks/v1",
+            "checks_id": "cd-chk",
+            "governance_mode": "native_md",
+            "checks": [{"id": "pre_pr", "stage": "review", "applies_when": {"always": True}, "evidence_rule": {"kind": "reviewer_audit_match", "command_regex": r"\bomp\b", "require_exit_zero": True, "require_stdout_verdict_regex": r"\bPASS\b"}}],
+        })
+        self.assertEqual({o["id"]: o for o in wp_cd["opportunities"]}["pre_pr"]["reason_code"], "CROSS_SESSION_ORDERING_UNVERIFIABLE")
+        self.assertEqual(len({item["session_id"] for item in wp_cd["observed"]["reviewer_invocations"]}), 2)
+        for item in wp_cd["observed"]["reviewer_invocations"]:
+            self.assertEqual(item["session_id"], item["evidence_ref"]["session_id"])
+
         # Multi-harness cross_harness_reverification: invariant to order AND unverified agy load without --harness cannot satisfy Codex edits
         rl_agy = _ev(1, ts="2026-12-18T10:00:00Z", session_id="ha", event_type="governance_cli", command="agc resolve --task-json '{}'")
         rl_agy["agc_payload"] = {"status": "RESOLVED", "task_id": "T1", "harness": "agy"}
@@ -879,9 +990,9 @@ class Phase2AObservabilityTests(unittest.TestCase):
         self.assertEqual({o["id"]: o for o in wp_ublk["opportunities"]}["manifest_read_before_reviewer"]["reason_code"], "REVIEW_RECORD_CONFLICT")
         self.assertTrue(wp_ublk["review_record_assessments"][0]["conflict_detected"])
 
-        # Deterministic full tie-break on tier_or_type & unresolved_blockers regardless of input order
-        tb_a = base_r | {"source_label": "tie.json", "line_ref": 1, "record_timestamp": None, "tier_or_type": "L1", "unresolved_blockers": "z"}
-        tb_b = base_r | {"source_label": "tie.json", "line_ref": 1, "record_timestamp": None, "tier_or_type": "L2", "unresolved_blockers": "a"}
+        # Deterministic full tie-break on tier_or_type, unresolved_blockers, & raw_stage_label regardless of input order
+        tb_a = base_r | {"source_label": "tie.json", "line_ref": 1, "record_timestamp": None, "tier_or_type": "L1", "unresolved_blockers": "z", "raw_stage_label": "Pre-PR"}
+        tb_b = base_r | {"source_label": "tie.json", "line_ref": 1, "record_timestamp": None, "tier_or_type": "L1", "unresolved_blockers": "z", "raw_stage_label": "Pre PR"}
         self.assertEqual(select_stage_review_record([tb_a, tb_b]), select_stage_review_record([tb_b, tb_a]))
 
         # Rule B: token matching prevents "inspect_reviewer" from stealing "spec", and untimestamped denied run never scrambles non-denied rounds[] for final PASS timestamp
@@ -955,6 +1066,10 @@ class Phase2AObservabilityTests(unittest.TestCase):
             ("mid_missing_pipe.md", b"| Gate | Outcome |\n| --- | --- |\n| Pre-PR | PASS |\nSpec\n| Pre-PR | BLOCKED |\n"),
             ("mid_malformed_dash.md", b"| Gate | Outcome |\n| --- | --- |\n| Pre-PR | PASS |\n--- malformed\n| Pre-PR | BLOCKED |\n"),
             ("mid_bare_review_kv.md", b"| Gate | Outcome |\n| --- | --- |\n| Pre-PR | PASS |\nReview: Pre-PR\n| Pre-PR | BLOCKED |\n"),
+            ("mid_bare_review_span.md", b"| Gate | Outcome |\n| --- | --- |\n| Pre-PR | PASS |\nReview: Pre-PR\n| Pre-PR | BLOCKED |\n\nOutcome: PASS\n"),
+            ("bare_review_missing_outcome.md", b"Review: Pre-PR\n| Pre-PR | BLOCKED |\n\nOutcome: PASS\n"),
+            ("kv_incomplete.md", b"Review: Pre-PR / abc1234\nTier/type: L2\n"),
+            ("empty_tbl.md", b"| Gate | Outcome |\n| --- | --- |\n"),
             ("bad_md_row_nopipe.md", b"Review: Pre-PR / abc1234\nOutcome: PASS\n\nGate | Outcome\n--- | ---\nPre-PR | PASS\nSpec | \n"),
             ("kv_plus_bad_tbl.md", b"Review: Pre-PR / abc1234\nOutcome: PASS\n\n| Gate | Outcome |\n| --- | --- |\n| Spec | |\n"),
             ("bad_utf8.md", b"\xff\xfe"),
@@ -977,6 +1092,15 @@ class Phase2AObservabilityTests(unittest.TestCase):
         self.assertEqual(tbl_recs[0]["reviewed_revision"], "deadbeef1234")
         self.assertEqual(tbl_recs[0]["reviewer_requested"], "kimi-code/k3.1-pro")
         self.assertEqual(tbl_recs[0]["outcome"], "UNKNOWN")
+
+        # Clean Markdown table separated by blank line from a complete review-routing §5 KV block parses both cleanly
+        clean_combo = self.tmp / "clean_combo.md"
+        clean_combo.write_text(
+            "| Gate | Outcome |\n| --- | --- |\n| Spec | PASS |\n\nReview: Pre-PR\nStage: Pre-PR\nOutcome: PASS\n",
+            encoding="utf-8",
+        )
+        combo_recs = load_review_records(clean_combo)
+        self.assertEqual(len(combo_recs), 2)
 
     def test_cli_work_package_and_orphaned_flags(self) -> None:
         from agc_core import cli
