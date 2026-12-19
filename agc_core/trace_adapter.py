@@ -6,6 +6,7 @@ are stripped at ingest and never emitted into `agc-trace/v1`.
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import errno
 import hashlib
 import json
@@ -278,6 +279,76 @@ def _actor_provenance(tool_name: str, call_id: str | None) -> dict[str, Any]:
     if tool_name == "subagent":
         return {"actor_kind": "subagent", "parent_call_id": call_id}
     return {"actor_kind": "primary", "parent_call_id": None}
+
+
+def parse_iso_utc_strict(ts: str | None) -> datetime | None:
+    """Parse an ISO-8601 timestamp requiring timezone offset/Z and normalize to UTC."""
+    if not ts or not isinstance(ts, str):
+        return None
+    s = ts.strip()
+    if not s:
+        return None
+    if s.endswith(("Z", "z")):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return None
+    return dt.astimezone(timezone.utc)
+
+
+def _resolve_window_bounds(
+    window_start: str | None,
+    window_end: str | None,
+) -> tuple[datetime | None, datetime | None, dict[str, Any] | None]:
+    start_dt: datetime | None = None
+    end_dt: datetime | None = None
+    if window_start is not None:
+        start_dt = parse_iso_utc_strict(window_start)
+        if start_dt is None:
+            raise AgcBlockedError(
+                "INVALID_TIME_WINDOW",
+                detail=f"Invalid --window-start UTC ISO-8601 timestamp '{window_start}'.",
+            )
+    if window_end is not None:
+        end_dt = parse_iso_utc_strict(window_end)
+        if end_dt is None:
+            raise AgcBlockedError(
+                "INVALID_TIME_WINDOW",
+                detail=f"Invalid --window-end UTC ISO-8601 timestamp '{window_end}'.",
+            )
+    if start_dt is not None and end_dt is not None and start_dt >= end_dt:
+        raise AgcBlockedError(
+            "INVALID_TIME_WINDOW",
+            detail=f"Invalid empty/inverted time window: start '{window_start}' >= end '{window_end}'.",
+        )
+    if start_dt is None and end_dt is None:
+        return None, None, None
+    return start_dt, end_dt, {
+        "start_utc": start_dt.isoformat().replace("+00:00", "Z") if start_dt else None,
+        "end_utc": end_dt.isoformat().replace("+00:00", "Z") if end_dt else None,
+        "boundary_semantics": "half_open_left_closed_right_open",
+        "applies_to": ["workflow_events", "token_usage"],
+    }
+
+
+def _in_half_open_window(
+    ts_dt: datetime | None,
+    win_start_dt: datetime | None,
+    win_end_dt: datetime | None,
+) -> bool | None:
+    """Return True if in [start, end), False if outside, None if timestamp unavailable."""
+    if win_start_dt is None and win_end_dt is None:
+        return True
+    if ts_dt is None:
+        return None
+    if win_start_dt is not None and ts_dt < win_start_dt:
+        return False
+    if win_end_dt is not None and ts_dt >= win_end_dt:
+        return False
+    return True
 
 
 def _init_token_usage_acc() -> dict[str, Any]:
@@ -588,6 +659,9 @@ def _infer_transcript_terminal_status(
 def _parse_agy_transcript(
     records: list[tuple[int, dict[str, Any]]],
     source_label: str,
+    *,
+    win_start_dt: datetime | None = None,
+    win_end_dt: datetime | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], int]:
     events: list[dict[str, Any]] = []
     seq = 0
@@ -597,14 +671,18 @@ def _parse_agy_transcript(
     saw_end_message = False
     usage_acc = _init_token_usage_acc()
     last_planner_unpaired = False
+    windowed = win_start_dt is not None or win_end_dt is not None
+    untimestamped_usage = False
 
     for idx, (line_no, rec) in enumerate(records):
         rtype = str(rec.get("type", ""))
         step_index = rec.get("step_index")
         ts = rec.get("created_at") if isinstance(rec.get("created_at"), str) else None
+        ts_dt = parse_iso_utc_strict(ts)
+        in_win = _in_half_open_window(ts_dt, win_start_dt, win_end_dt) if windowed else True
         trunc_fields = rec.get("truncated_fields")
         rec_truncated = isinstance(trunc_fields, list) and len(trunc_fields) > 0
-        if rec_truncated:
+        if rec_truncated and (in_win is True):
             truncated_records += 1
 
         if rtype == "USER_INPUT":
@@ -636,13 +714,20 @@ def _parse_agy_transcript(
                 truncated=rec_truncated,
                 text_preview="CHECKPOINT",
             ))
-            _accumulate_token_usage(usage_acc, rec, is_checkpoint=True, count_turn=False)
+            if in_win is True:
+                _accumulate_token_usage(usage_acc, rec, is_checkpoint=True, count_turn=False)
             continue
 
         if rtype != "PLANNER_RESPONSE":
             continue
 
-        _accumulate_token_usage(usage_acc, rec, is_checkpoint=False, count_turn=True)
+        if windowed:
+            if in_win is None:
+                untimestamped_usage = True
+            elif in_win is True:
+                _accumulate_token_usage(usage_acc, rec, is_checkpoint=False, count_turn=True)
+        else:
+            _accumulate_token_usage(usage_acc, rec, is_checkpoint=False, count_turn=True)
         if isinstance(rec.get("model"), str) and rec["model"].strip():
             model_name = rec["model"].strip()
         tool_calls = rec.get("tool_calls") if isinstance(rec.get("tool_calls"), list) else []
@@ -686,6 +771,17 @@ def _parse_agy_transcript(
                 gov_version = found_ver
             events.append(ev)
 
+    tok_usage = _finalize_token_usage(
+        usage_acc,
+        accounting="windowed_sum_of_per_turn_usage" if windowed else "sum_of_per_turn_usage",
+    )
+    if windowed:
+        tok_usage["source_record_type"] = "agy_planner_response"
+        tok_usage["input_includes_cache"] = False
+        if untimestamped_usage:
+            tok_usage["status"] = "partial"
+            tok_usage["reason"] = "UNTIMESTAMPED_USAGE_RECORDS"
+            tok_usage["warnings"] = ["One or more PLANNER_RESPONSE records lacked valid UTC timestamps under time window filtering."]
     session = {
         "session_id": source_label,
         "harness": "antigravity",
@@ -694,7 +790,7 @@ def _parse_agy_transcript(
         "model": model_name,
         "governance_version": gov_version,
         "has_truncated_output": truncated_records > 0 or any(e["truncated"] for e in events),
-        "token_usage": _finalize_token_usage(usage_acc, accounting="sum_of_per_turn_usage"),
+        "token_usage": tok_usage,
     }
     return session, events, truncated_records
 
@@ -741,6 +837,9 @@ def _append_stream_result_events(
 def _parse_agy_stream_json(
     records: list[tuple[int, dict[str, Any]]],
     source_label: str,
+    *,
+    win_start_dt: datetime | None = None,
+    win_end_dt: datetime | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], int]:
     events: list[dict[str, Any]] = []
     seq = 0
@@ -750,14 +849,22 @@ def _parse_agy_stream_json(
     gov_version = "unknown"
     terminal_status = "unknown"
     usage_acc = _init_token_usage_acc()
+    windowed = win_start_dt is not None or win_end_dt is not None
+    untimestamped_usage = False
+    saw_out_of_window = False
+    window_unattributed_usage = False
 
     for line_no, rec in records:
         rtype = str(rec.get("type", ""))
         step_index = rec.get("step_index")
         ts = rec.get("timestamp") if isinstance(rec.get("timestamp"), str) else None
+        ts_dt = parse_iso_utc_strict(ts)
+        in_win = _in_half_open_window(ts_dt, win_start_dt, win_end_dt) if windowed else True
+        if windowed and in_win is False:
+            saw_out_of_window = True
         trunc_fields = rec.get("truncated_fields")
         ev_truncated = isinstance(trunc_fields, list) and len(trunc_fields) > 0
-        if ev_truncated:
+        if ev_truncated and (in_win is True):
             truncated_records += 1
 
         if rtype == "init":
@@ -768,7 +875,16 @@ def _parse_agy_stream_json(
             continue
 
         if rtype == "result":
-            _accumulate_token_usage(usage_acc, rec.get("usage"), is_checkpoint=False, count_turn=True)
+            if windowed:
+                if in_win is None and isinstance(rec.get("usage"), dict):
+                    untimestamped_usage = True
+                elif in_win is True and isinstance(rec.get("usage"), dict):
+                    if win_start_dt is not None or saw_out_of_window:
+                        window_unattributed_usage = True
+                    else:
+                        _accumulate_token_usage(usage_acc, rec.get("usage"), is_checkpoint=False, count_turn=True)
+            else:
+                _accumulate_token_usage(usage_acc, rec.get("usage"), is_checkpoint=False, count_turn=True)
             seq, terminal_status = _append_stream_result_events(
                 events, seq, source_label=source_label, line_no=line_no, step_index=step_index, ts=ts, rec=rec
             )
@@ -798,6 +914,19 @@ def _parse_agy_stream_json(
             gov_version = found_ver
         events.append(ev)
 
+    tok_usage = _finalize_token_usage(usage_acc, accounting="terminal_result_summary")
+    if windowed and window_unattributed_usage:
+        tok_usage["status"] = "partial"
+        tok_usage["reason"] = "WINDOW_USAGE_UNATTRIBUTED"
+        tok_usage["accounting"] = "session_summary_unattributed_under_window"
+        tok_usage["input_tokens"] = None
+        tok_usage["output_tokens"] = None
+        tok_usage["cache_read_tokens"] = None
+        tok_usage["warnings"] = ["Stream terminal_result_summary covers whole session and cannot be attributed to a partial window."]
+    elif windowed and untimestamped_usage:
+        tok_usage["status"] = "partial"
+        tok_usage["reason"] = "WINDOW_TIMESTAMPS_UNAVAILABLE"
+        tok_usage["warnings"] = ["Stream result usage lacked timestamps under window filtering."]
     session = {
         "session_id": source_label,
         "harness": "antigravity",
@@ -806,7 +935,7 @@ def _parse_agy_stream_json(
         "model": model_name,
         "governance_version": gov_version,
         "has_truncated_output": truncated_records > 0 or any(e["truncated"] for e in events),
-        "token_usage": _finalize_token_usage(usage_acc, accounting="terminal_result_summary"),
+        "token_usage": tok_usage,
     }
     return session, events, truncated_records
 
@@ -955,6 +1084,7 @@ def _extract_codex_usage_dict(raw: Any) -> dict[str, int] | None:
         ("output_tokens", "output_tokens"),
         ("cached_input_tokens", "cache_read_tokens"),
         ("cache_read_tokens", "cache_read_tokens"),
+        ("reasoning_output_tokens", "reasoning_output_tokens"),
     ):
         val = raw.get(src_key)
         if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
@@ -963,56 +1093,332 @@ def _extract_codex_usage_dict(raw: Any) -> dict[str, int] | None:
 
 
 def _finalize_codex_rollout_token_usage(
-    usage_records: list[dict[str, Any]],
-    token_counts: list[dict[str, Any]],
+    usage_records: list[tuple[str | None, dict[str, Any]]],
+    token_counts: list[tuple[str | None, dict[str, Any]]],
     turns_total: int,
-) -> dict[str, Any]:
+    *,
+    win_start_dt: datetime | None = None,
+    win_end_dt: datetime | None = None,
+    forked_from_id: str | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]], list[str] | None, list[str]]:
+    windowed = win_start_dt is not None or win_end_dt is not None
     acc = _init_token_usage_acc()
+    acc["reasoning_output_tokens"] = 0
     acc["turns_total"] = turns_total
+
     if usage_records:
-        deduped: list[dict[str, Any]] = []
-        seen_ids: set[str] = set()
-        for pl in usage_records:
-            rid = pl.get("response_id")
-            if isinstance(rid, str) and rid:
-                if rid in seen_ids:
+        untimestamped_ur = 0
+        in_win_records: list[tuple[str | None, dict[str, Any]]] = []
+        for ts_str, pl in usage_records:
+            if windowed:
+                ts_dt = parse_iso_utc_strict(ts_str)
+                chk = _in_half_open_window(ts_dt, win_start_dt, win_end_dt)
+                if chk is None:
+                    untimestamped_ur += 1
                     continue
-                seen_ids.add(rid)
-            deduped.append(pl)
-        last_thread = _extract_codex_usage_dict(deduped[-1].get("thread_token_usage"))
-        if last_thread:
-            acc["turns_with_usage"] = len(deduped)
-            for key, val in last_thread.items():
-                acc[key] = val
-                acc["seen_fields"].add(key)
-        else:
-            for pl in deduped:
-                _accumulate_token_usage(acc, _extract_codex_usage_dict(pl.get("usage")), count_turn=False)
-        acc["turns_total"] = max(turns_total, acc["turns_with_usage"])
-        return _finalize_token_usage(acc, accounting="cumulative_session_total")
+                if chk is False:
+                    continue
+            in_win_records.append((ts_str, pl))
+
+        seen_by_rid: dict[str, dict[str, int] | None] = {}
+        intra_conflicted_rids: set[str] = set()
+        deduped_items: list[tuple[str | None, str | None, dict[str, int] | None]] = []
+        dups_deduped = 0
+        conflicts = 0
+        missing_usage_fields = 0
+        missing_rids = 0
+        all_pls: list[dict[str, Any]] = []
+        for ts_str, pl in in_win_records:
+            all_pls.append(pl)
+            u = _extract_codex_usage_dict(pl.get("usage"))
+            if u is None:
+                missing_usage_fields += 1
+            rid_raw = pl.get("response_id")
+            rid = rid_raw.strip() if isinstance(rid_raw, str) and rid_raw.strip() else None
+            if rid is not None:
+                if rid in seen_by_rid:
+                    if seen_by_rid[rid] != u:
+                        conflicts += 1
+                        intra_conflicted_rids.add(rid)
+                    else:
+                        dups_deduped += 1
+                    continue
+                seen_by_rid[rid] = u
+                deduped_items.append((rid, ts_str, u))
+            else:
+                missing_rids += 1
+                deduped_items.append((None, ts_str, u))
+
+        valid_items = [(rid, ts_str, u) for rid, ts_str, u in deduped_items if u is not None]
+        if not valid_items and missing_usage_fields == 0 and conflicts == 0:
+            res = _finalize_token_usage(acc, accounting="")
+            res["source_record_type"] = "token_usage_record"
+            if untimestamped_ur > 0:
+                res["status"] = "partial"
+                res["reason"] = "UNTIMESTAMPED_USAGE_RECORDS"
+                res["warnings"] = [f"{untimestamped_ur} token_usage_record(s) lacked valid UTC timestamps under window filtering."]
+            return res, [], None, []
+
+        for _, _, u in valid_items:
+            for k in ("input_tokens", "output_tokens", "cache_read_tokens", "reasoning_output_tokens"):
+                if k in u:
+                    acc[k] += u[k]
+                    acc["seen_fields"].add(k)
+        acc["turns_with_usage"] = len(valid_items)
+        acc["turns_total"] = max(turns_total, len(deduped_items))
+
+        last_thread = _extract_codex_usage_dict(all_pls[-1].get("thread_token_usage")) if all_pls else None
+        base_keys = ("input_tokens", "output_tokens", "cache_read_tokens")
+        matches_cum = (
+            not windowed
+            and not forked_from_id
+            and last_thread is not None
+            and missing_usage_fields == 0
+            and conflicts == 0
+            and untimestamped_ur == 0
+            and bool(valid_items)
+            and all(
+                acc[k] == last_thread.get(k)
+                for k in base_keys
+                if (k in acc["seen_fields"] or k in last_thread)
+            )
+        )
+        acct_label = (
+            "cumulative_session_total"
+            if matches_cum
+            else ("windowed_per_call_usage_sum" if windowed else "per_call_usage_sum")
+        )
+        res = _finalize_token_usage(acc, accounting=acct_label)
+        res["source_record_type"] = "token_usage_record"
+        res["input_includes_cache"] = True
+        res["output_includes_reasoning"] = True
+        if "reasoning_output_tokens" in acc["seen_fields"]:
+            res["reasoning_output_tokens"] = acc["reasoning_output_tokens"]
+        if dups_deduped:
+            res["duplicate_responses_deduped"] = dups_deduped
+        warnings: list[str] = []
+        if conflicts > 0:
+            res["status"] = "partial"
+            res["reason"] = "CONFLICTING_RESPONSE_ID_PAYLOAD"
+            res["accounting"] = "conflicting_response_id_unattributed"
+            res["input_tokens"] = None
+            res["output_tokens"] = None
+            res["cache_read_tokens"] = None
+            if "reasoning_output_tokens" in res:
+                res["reasoning_output_tokens"] = None
+            warnings.append(f"{conflicts} conflicting payload(s) encountered for duplicate response_id.")
+        elif missing_usage_fields > 0:
+            res["status"] = "partial"
+            res["reason"] = "MISSING_PER_CALL_USAGE_FIELD"
+            warnings.append(f"{missing_usage_fields} token_usage_record(s) missing per-call usage dict; thread_token_usage not substituted.")
+        elif untimestamped_ur > 0:
+            res["status"] = "partial"
+            res["reason"] = "UNTIMESTAMPED_USAGE_RECORDS"
+            warnings.append(f"{untimestamped_ur} token_usage_record(s) lacked valid UTC timestamps under window filtering.")
+        if missing_rids > 0:
+            warnings.append(f"{missing_rids} token_usage_record(s) lacked response_id; cross-trace exact dedup limited.")
+        if warnings:
+            res["warnings"] = warnings
+        resp_index = [
+            {"rid": rid, "ts": ts_str, "usage": u}
+            for rid, ts_str, u in deduped_items
+        ]
+        return res, resp_index, None, sorted(intra_conflicted_rids)
 
     if token_counts:
-        prev_snap: tuple[int | None, int | None, int | None] | None = None
-        last_total: dict[str, int] | None = None
-        unique_steps = 0
-        for pl in token_counts:
+        parsed_tc: list[tuple[datetime | None, str | None, dict[str, int], dict[str, int] | None]] = []
+        untimestamped_tc = 0
+        for ts_str, pl in token_counts:
             info = pl.get("info") if isinstance(pl.get("info"), dict) else {}
             tot = _extract_codex_usage_dict(info.get("total_token_usage"))
             if not tot:
                 continue
-            snap = (tot.get("input_tokens"), tot.get("output_tokens"), tot.get("cache_read_tokens"))
-            if snap != prev_snap:
+            last_u = _extract_codex_usage_dict(info.get("last_token_usage"))
+            ts_dt = parse_iso_utc_strict(ts_str)
+            if windowed and ts_dt is None:
+                untimestamped_tc += 1
+                continue
+            parsed_tc.append((ts_dt, ts_str, tot, last_u))
+
+        pre_win: list[tuple[datetime | None, str | None, dict[str, int], dict[str, int] | None]] = []
+        in_win: list[tuple[datetime | None, str | None, dict[str, int], dict[str, int] | None]] = []
+        for item in parsed_tc:
+            if not windowed:
+                in_win.append(item)
+            else:
+                ts_dt = item[0]
+                if win_start_dt is not None and ts_dt is not None and ts_dt < win_start_dt:
+                    pre_win.append(item)
+                elif _in_half_open_window(ts_dt, win_start_dt, win_end_dt) is True:
+                    in_win.append(item)
+
+        if not in_win:
+            res = _finalize_token_usage(acc, accounting="")
+            res["source_record_type"] = "token_count"
+            if untimestamped_tc > 0:
+                res["status"] = "partial"
+                res["reason"] = "UNTIMESTAMPED_USAGE_RECORDS"
+                res["warnings"] = [f"{untimestamped_tc} token_count record(s) lacked valid UTC timestamps under window filtering."]
+            return res, [], None, []
+
+        tc_span: list[str] | None = None
+        valid_ts = [it[1] for it in in_win if it[1]]
+        if valid_ts:
+            tc_span = [valid_ts[0], valid_ts[0], valid_ts[-1]]
+
+        baseline: dict[str, int] | None = None
+        baseline_source: str | None = None
+        if pre_win:
+            baseline = dict(pre_win[-1][2])
+            baseline_source = "pre_window_record"
+            if tc_span is not None and pre_win[-1][1]:
+                tc_span[0] = pre_win[-1][1]
+        else:
+            first_tot, first_last = in_win[0][2], in_win[0][3]
+            if (
+                first_last is not None
+                and set(first_tot) <= set(first_last)
+                and all(first_tot[k] >= first_last[k] for k in first_tot)
+            ):
+                baseline = {k: first_tot[k] - first_last[k] for k in first_tot}
+                baseline_source = "first_turn_delta" if any(v > 0 for v in baseline.values()) else "zero_start"
+            elif windowed or forked_from_id:
+                res = _finalize_token_usage(acc, accounting="baseline_missing_unattributed")
+                res["status"] = "partial"
+                res["source_record_type"] = "token_count"
+                res["accounting"] = "baseline_missing_unattributed"
+                res["reason"] = "MISSING_WINDOW_OR_FORK_BASELINE"
+                res["warnings"] = ["Windowed/forked token_count slice lacks pre-window snapshot or initial last_token_usage baseline."]
+                return res, [], tc_span, []
+
+        if baseline is None:
+            # Standalone non-windowed, non-forked trace without last_token_usage -> check monotonic cumulative
+            prev_snap: dict[str, int] | None = None
+            last_total: dict[str, int] | None = None
+            unique_steps = 0
+            for _, _, tot, last_u in in_win:
+                if prev_snap is not None:
+                    if tot == prev_snap:
+                        continue
+                    if any(tot.get(k, 0) < prev_snap.get(k, 0) for k in (set(tot) | set(prev_snap))):
+                        res = _finalize_token_usage(acc, accounting="partial_before_unverified_reset")
+                        res["status"] = "partial"
+                        res["source_record_type"] = "token_count"
+                        res["accounting"] = "partial_before_unverified_reset"
+                        res["reason"] = "UNVERIFIED_COUNTER_REGRESSION"
+                        res["warnings"] = ["Counter decreased in token_count stream without provable baseline reset."]
+                        return res, [], tc_span, []
                 unique_steps += 1
-                prev_snap = snap
-            last_total = tot
-        if last_total and unique_steps > 0:
-            acc["turns_with_usage"] = unique_steps
-            acc["turns_total"] = max(turns_total, unique_steps)
-            for key, val in last_total.items():
-                acc[key] = val
-                acc["seen_fields"].add(key)
-            return _finalize_token_usage(acc, accounting="cumulative_session_total")
-    return _finalize_token_usage(acc, accounting="cumulative_session_total")
+                prev_snap = tot
+                last_total = tot
+            if last_total and unique_steps > 0:
+                acc["turns_with_usage"] = unique_steps
+                acc["turns_total"] = max(turns_total, unique_steps)
+                for key, val in last_total.items():
+                    if key in acc or key in {"input_tokens", "output_tokens", "cache_read_tokens"}:
+                        acc[key] = val
+                        acc["seen_fields"].add(key)
+                res = _finalize_token_usage(acc, accounting="cumulative_session_total")
+                res["source_record_type"] = "token_count"
+                res["input_includes_cache"] = True
+                res["output_includes_reasoning"] = True
+                if "reasoning_output_tokens" in acc["seen_fields"]:
+                    res["reasoning_output_tokens"] = acc["reasoning_output_tokens"]
+                if untimestamped_tc > 0:
+                    res["status"] = "partial"
+                    res["reason"] = "UNTIMESTAMPED_USAGE_RECORDS"
+                return res, [], tc_span, []
+
+        assert baseline is not None
+        prev = dict(baseline)
+        unique_steps = 0
+        resets_detected = 0
+        unverified_reset = False
+        incomplete_baseline = False
+        first_seen_in_win = False
+        for _, _, tot, last_u in in_win:
+            if (first_seen_in_win or baseline_source == "pre_window_record") and tot == prev:
+                continue
+            first_seen_in_win = True
+            if all(tot.get(k, 0) >= prev.get(k, 0) for k in (set(tot) | set(prev))):
+                missing_base_keys = [
+                    k for k in tot
+                    if k not in prev
+                    and (baseline_source == "pre_window_record" or any(val > 0 for val in prev.values()))
+                    and not (last_u is not None and k in last_u and tot[k] == last_u[k])
+                ]
+                if missing_base_keys:
+                    incomplete_baseline = True
+                    break
+                for k, v in tot.items():
+                    dv = v - prev.get(k, 0)
+                    if k in acc:
+                        acc[k] += dv
+                        acc["seen_fields"].add(k)
+                unique_steps += 1
+                prev = dict(tot)
+            else:
+                if (
+                    last_u is not None
+                    and set(prev) <= set(tot)
+                    and set(tot) == set(last_u)
+                    and all(tot[k] == last_u[k] for k in tot)
+                ):
+                    for k, v in last_u.items():
+                        if k in acc:
+                            acc[k] += v
+                            acc["seen_fields"].add(k)
+                    unique_steps += 1
+                    resets_detected += 1
+                    prev = dict(tot)
+                else:
+                    unverified_reset = True
+                    break
+
+        acc["turns_with_usage"] = unique_steps
+        acc["turns_total"] = max(turns_total, unique_steps)
+        is_pure_cum = (
+            not windowed
+            and not forked_from_id
+            and baseline_source == "zero_start"
+            and resets_detected == 0
+            and not unverified_reset
+            and not incomplete_baseline
+            and untimestamped_tc == 0
+        )
+        acct_label = (
+            "partial_incomplete_baseline"
+            if incomplete_baseline
+            else (
+                "partial_before_unverified_reset"
+                if unverified_reset
+                else ("cumulative_session_total" if is_pure_cum else ("windowed_token_count_delta" if windowed else "token_count_delta"))
+            )
+        )
+        res = _finalize_token_usage(acc, accounting=acct_label)
+        res["source_record_type"] = "token_count"
+        res["input_includes_cache"] = True
+        res["output_includes_reasoning"] = True
+        if "reasoning_output_tokens" in acc["seen_fields"]:
+            res["reasoning_output_tokens"] = acc["reasoning_output_tokens"]
+        if resets_detected:
+            res["counter_resets_detected"] = resets_detected
+        if incomplete_baseline:
+            res["status"] = "partial"
+            res["reason"] = "INCOMPLETE_WINDOW_BASELINE"
+            res["warnings"] = ["Pre-window/prior cumulative snapshot lacked newly appearing counter fields; partial delta reported without guessing missing baselines."]
+        elif unverified_reset:
+            res["status"] = "partial"
+            res["reason"] = "UNVERIFIED_COUNTER_REGRESSION"
+            res["warnings"] = ["token_count decreased without verifiable zero-reset last_token_usage; partial pre-reset delta reported."]
+        elif untimestamped_tc > 0:
+            res["status"] = "partial"
+            res["reason"] = "UNTIMESTAMPED_USAGE_RECORDS"
+            res["warnings"] = [f"{untimestamped_tc} token_count record(s) lacked valid UTC timestamps under window filtering."]
+        return res, [], tc_span, []
+
+    res = _finalize_token_usage(acc, accounting="cumulative_session_total")
+    return res, [], None, []
 
 
 def _collect_codex_command_reads(parsed_cmd: Any, cmd_str: str, cmd_cwd: str | None) -> list[tuple[str, str]]:
@@ -1067,7 +1473,7 @@ def _emit_codex_command_events(
             agc_payload=agc_payload,
         )
     seq += 1
-    events.append(_make_event(
+    cmd_ev: dict[str, Any] = _make_event(
         seq,
         source_label=source_label,
         session_id=session_id,
@@ -1088,7 +1494,10 @@ def _emit_codex_command_events(
         agc_payload_truncated=agc_trunc,
         result_observed=result_observed,
         command_output_preview=_truncate_preview(output_text),
-    ))
+    )
+    if cmd_cwd:
+        cmd_ev["cwd"] = cmd_cwd
+    events.append(cmd_ev)
 
     read_targets = _collect_codex_command_reads(parsed_cmd, cmd_str, cmd_cwd)
 
@@ -1448,11 +1857,11 @@ def _handle_rollout_event_msg(
     session_id: str,
     cwd: str | None,
     seen_subagents: set[str],
-    token_counts: list[dict[str, Any]],
+    token_counts: list[tuple[str | None, dict[str, Any]]],
 ) -> tuple[int, str | None, int, str | None]:
     sub = str(pl.get("type", ""))
     if sub == "token_count":
-        token_counts.append(pl)
+        token_counts.append((ts, pl))
     elif sub == "item_completed" and isinstance(pl.get("item"), dict):
         seq, found_ver = _handle_rollout_item_completed(
             events, seq, item=pl["item"], source_label=source_label, session_id=session_id,
@@ -1488,15 +1897,19 @@ def _extract_codex_role_hint(payload: dict[str, Any]) -> str | None:
 def _parse_codex_rollout(
     records: list[tuple[int, dict[str, Any]]],
     source_label: str,
+    *,
+    win_start_dt: datetime | None = None,
+    win_end_dt: datetime | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], int]:
     events: list[dict[str, Any]] = []
     seq = 0
     session_id = source_label
+    forked_from_id: str | None = None
     cwd: str | None = None
     model_name: str | None = None
     gov_version = "unknown"
-    usage_records: list[dict[str, Any]] = []
-    token_counts: list[dict[str, Any]] = []
+    usage_records: list[tuple[str | None, dict[str, Any]]] = []
+    token_counts: list[tuple[str | None, dict[str, Any]]] = []
     seen_subagents: set[str] = set()
     pending_calls: dict[str, dict[str, Any]] = {}
     turns_started = 0
@@ -1513,6 +1926,7 @@ def _parse_codex_rollout(
             continue
         if rtype == "session_meta":
             session_id = _nonempty_str(pl, "id") or session_id
+            forked_from_id = _nonempty_str(pl, "forked_from_id") or forked_from_id
             cwd = _nonempty_str(pl, "cwd") or cwd
             session_role_hint = _extract_codex_role_hint(pl) or session_role_hint
         elif rtype == "compacted":
@@ -1522,7 +1936,7 @@ def _parse_codex_rollout(
             model_name = _nonempty_str(pl, "model") or model_name
             cwd = cwd or _nonempty_str(pl, "cwd")
         elif rtype == "token_usage_record":
-            usage_records.append(pl)
+            usage_records.append((ts, pl))
         elif rtype == "event_msg":
             seq, found_ver, dt, turn_state = _handle_rollout_event_msg(
                 events, seq, pl=pl, line_no=line_no, ts=ts, source_label=source_label,
@@ -1553,6 +1967,14 @@ def _parse_codex_rollout(
         last_turn_state=last_turn_state,
         turns_started=turns_started,
     )
+    tok_usage, resp_index, tc_span, intra_conflicted_rids = _finalize_codex_rollout_token_usage(
+        usage_records,
+        token_counts,
+        turns_started,
+        win_start_dt=win_start_dt,
+        win_end_dt=win_end_dt,
+        forked_from_id=forked_from_id,
+    )
     session: dict[str, Any] = {
         "session_id": session_id,
         "harness": "codex",
@@ -1562,8 +1984,16 @@ def _parse_codex_rollout(
         "model": model_name,
         "governance_version": gov_version,
         "has_truncated_output": any(e["truncated"] for e in events),
-        "token_usage": _finalize_codex_rollout_token_usage(usage_records, token_counts, turns_started),
+        "token_usage": tok_usage,
     }
+    if forked_from_id is not None:
+        session["forked_from_id"] = forked_from_id
+    if resp_index:
+        session["_codex_response_records"] = resp_index
+    if intra_conflicted_rids:
+        session["_codex_conflicted_rids"] = intra_conflicted_rids
+    if tc_span is not None:
+        session["_codex_token_count_span"] = list(tc_span)
     if session_role_hint is not None:
         session["session_role_hint"] = session_role_hint
     return session, events, 0
@@ -1623,6 +2053,9 @@ def _exec_terminal_status(last_turn_state: str | None, saw_failed: bool, turns_s
 def _parse_codex_exec_json(
     records: list[tuple[int, dict[str, Any]]],
     source_label: str,
+    *,
+    win_start_dt: datetime | None = None,
+    win_end_dt: datetime | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], int]:
     events: list[dict[str, Any]] = []
     seq = 0
@@ -1632,10 +2065,14 @@ def _parse_codex_exec_json(
     turns_started = 0
     last_turn_state: str | None = None
     saw_failed = False
+    windowed = win_start_dt is not None or win_end_dt is not None
+    untimestamped_usage = False
 
     for line_no, rec in records:
         rtype = str(rec.get("type", ""))
         ts = rec.get("timestamp") if isinstance(rec.get("timestamp"), str) else None
+        ts_dt = parse_iso_utc_strict(ts)
+        in_win = _in_half_open_window(ts_dt, win_start_dt, win_end_dt) if windowed else True
         if rtype == "thread.started":
             session_id = rec["thread_id"].strip() if isinstance(rec.get("thread_id"), str) and rec["thread_id"].strip() else session_id
             seq += 1
@@ -1645,7 +2082,13 @@ def _parse_codex_exec_json(
             last_turn_state = "started"
         elif rtype == "turn.completed":
             last_turn_state = "completed"
-            _accumulate_token_usage(usage_acc, _extract_codex_usage_dict(rec.get("usage")), is_checkpoint=False, count_turn=True)
+            if windowed:
+                if in_win is None:
+                    untimestamped_usage = True
+                elif in_win is True:
+                    _accumulate_token_usage(usage_acc, _extract_codex_usage_dict(rec.get("usage")), is_checkpoint=False, count_turn=True)
+            else:
+                _accumulate_token_usage(usage_acc, _extract_codex_usage_dict(rec.get("usage")), is_checkpoint=False, count_turn=True)
         elif rtype in {"turn.failed", "error"}:
             saw_failed = True
             last_turn_state = "failed"
@@ -1662,6 +2105,11 @@ def _parse_codex_exec_json(
 
     usage_acc["turns_total"] = max(int(usage_acc["turns_total"]), turns_started)
     terminal_status = _exec_terminal_status(last_turn_state, saw_failed, turns_started)
+    tok_usage = _finalize_token_usage(usage_acc, accounting="sum_of_per_turn_usage")
+    if windowed and untimestamped_usage:
+        tok_usage["status"] = "partial"
+        tok_usage["reason"] = "WINDOW_TIMESTAMPS_UNAVAILABLE"
+        tok_usage["warnings"] = ["codex_exec_json turns lacked UTC timestamps under window filtering."]
     session = {
         "session_id": session_id,
         "harness": "codex",
@@ -1670,15 +2118,12 @@ def _parse_codex_exec_json(
         "model": None,
         "governance_version": gov_version,
         "has_truncated_output": any(e["truncated"] for e in events),
-        "token_usage": _finalize_token_usage(usage_acc, accounting="sum_of_per_turn_usage"),
+        "token_usage": tok_usage,
     }
     return session, events, 0
 
 
-_FORMAT_PARSERS: dict[
-    str,
-    Callable[[list[tuple[int, dict[str, Any]]], str], tuple[dict[str, Any], list[dict[str, Any]], int]],
-] = {
+_FORMAT_PARSERS: dict[str, Callable[..., tuple[dict[str, Any], list[dict[str, Any]], int]]] = {
     "agy_transcript": _parse_agy_transcript,
     "agy_stream_json": _parse_agy_stream_json,
     "codex_rollout": _parse_codex_rollout,
@@ -1692,8 +2137,11 @@ def load_trace(
     harness: str | None = None,
     fmt: str = "auto",
     redact_paths: bool = False,
+    window_start: str | None = None,
+    window_end: str | None = None,
 ) -> dict[str, Any]:
     """Load an explicitly provided local trace file into normalized agc-trace/v1."""
+    win_start_dt, win_end_dt, window_meta = _resolve_window_bounds(window_start, window_end)
     expected_harness: str | None = None
     if harness is not None:
         norm_h = harness.strip().lower()
@@ -1733,24 +2181,65 @@ def load_trace(
     active_home = os.environ.get("HOME") or str(Path.home())
     raw_source = str(input_path)
     source_label = _redact_string(raw_source, active_home) if redact_paths else input_path.name
-    session, events, truncated_records = _FORMAT_PARSERS[detected_fmt](records, source_label)
+    session, events, truncated_records = _FORMAT_PARSERS[detected_fmt](
+        records,
+        source_label,
+        win_start_dt=win_start_dt,
+        win_end_dt=win_end_dt,
+    )
+    if window_meta is not None:
+        filtered_events: list[dict[str, Any]] = []
+        untimestamped_excluded = 0
+        untimestamped_writes_excluded = 0
+        for ev in events:
+            chk = _in_half_open_window(parse_iso_utc_strict(ev.get("timestamp_utc")), win_start_dt, win_end_dt)
+            if chk is True:
+                filtered_events.append(ev)
+            elif chk is None:
+                untimestamped_excluded += 1
+                if ev.get("tool_name") in {"write_file", "edit_file", "create_file", "apply_patch", "run_command"}:
+                    untimestamped_writes_excluded += 1
+        events = filtered_events
+        window_applied = {
+            **window_meta,
+            "untimestamped_events_excluded": untimestamped_excluded,
+            "untimestamped_writes_excluded": untimestamped_writes_excluded,
+        }
+        session = {
+            **session,
+            "has_truncated_output": truncated_records > 0 or any(bool(e.get("truncated")) for e in events) or untimestamped_excluded > 0,
+            "window_applied": window_applied,
+        }
+        tok_u = dict(session.get("token_usage") or {})
+        if tok_u:
+            tok_u["window_applied"] = window_applied
+            session["token_usage"] = tok_u
+
+    raw_session_id = str(session.get("session_id") or source_label)
+    session = {**session, "raw_session_id": raw_session_id}
     if session.get("session_id") == source_label:
         sid_hash = hashlib.sha256(f"{sha256}:{str(input_path.resolve())}".encode("utf-8")).hexdigest()[:12]
         unique_sid = f"{source_label}#{sid_hash}"
         session = {**session, "session_id": unique_sid}
     eff_session_id = str(session.get("session_id") or source_label)
+    sess_cwd = session.get("cwd") if isinstance(session.get("cwd"), str) and str(session.get("cwd")).strip() else None
     events = [
         {
             **ev,
-            "session_id": eff_session_id,
-            "evidence_ref": (
-                {**ev["evidence_ref"], "session_id": eff_session_id}
-                if isinstance(ev.get("evidence_ref"), dict)
-                else ev.get("evidence_ref")
+            **({"cwd": sess_cwd} if (not ev.get("cwd") and sess_cwd) else {}),
+            **(
+                {
+                    "session_id": eff_session_id,
+                    "evidence_ref": (
+                        {**ev["evidence_ref"], "session_id": eff_session_id}
+                        if isinstance(ev.get("evidence_ref"), dict)
+                        else ev.get("evidence_ref")
+                    ),
+                }
+                if ev.get("session_id") in (None, "", source_label)
+                else {}
             ),
         }
-        if ev.get("session_id") in (None, "", source_label)
-        else ev
         for ev in events
     ]
 
@@ -1772,11 +2261,23 @@ def load_trace(
     return payload
 
 
+def strip_internal_trace_fields(trace: dict[str, Any]) -> dict[str, Any]:
+    """Return a shallow copy of trace with private `_`-prefixed session metadata removed."""
+    sess = trace.get("session")
+    if not isinstance(sess, dict) or not any(str(k).startswith("_") for k in sess):
+        return trace
+    return {
+        **trace,
+        "session": {k: v for k, v in sess.items() if not str(k).startswith("_")},
+    }
+
+
 def write_trace(trace_payload: dict[str, Any], output_path: Path) -> None:
     """Persist an agc-trace/v1 payload cleanly to a local file."""
+    clean_payload = strip_internal_trace_fields(trace_payload)
     try:
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        output_path.write_text(json.dumps(trace_payload, indent=2) + "\n", encoding="utf-8")
+        output_path.write_text(json.dumps(clean_payload, indent=2) + "\n", encoding="utf-8")
     except OSError as exc:
         if _is_permission_error(exc):
             raise AgcBlockedError(

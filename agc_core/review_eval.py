@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
+import posixpath
 import re
 import shlex
 from typing import Any
@@ -17,10 +18,29 @@ _NON_EXEC_UTILS = frozenset({
     "echo", "printf", "true", "false", ":",
     "cat", "head", "tail", "grep", "rg", "wc", "cut", "sort", "uniq", "tr", "sed", "awk", "tee",
 })
-_PREFLIGHT_SUBCMDS = frozenset({"--version", "-v", "--help", "-h", "usage", "models", "config", "agents"})
+_NON_REVIEWER_PROGS = _NON_EXEC_UTILS | frozenset({
+    "ls", "find", "stat", "file", "dirname", "basename", "pwd", "date", "jq", "set",
+    "which", "type", "command", "env", "export", "unset", "test", "[",
+})
+_HELP_VERSION_FLAGS = frozenset({"--version", "-v", "--help", "-h"})
+_OMP_GLOBAL_FLAGLESS = frozenset({"--no-extensions", "--json", "-j", "--redact", "-r", "--offline", "--quiet", "-q"})
+_OMP_QUERY_SUBCMDS = frozenset({
+    "usage", "models", "config", "agents", "auth", "login", "logout",
+    "status", "whoami", "help", "version", "plugins", "extensions",
+})
+_CODEX_QUERY_SUBCMDS = frozenset({
+    "login", "logout", "status", "whoami", "help", "version", "models", "config", "mcp",
+})
+_AGY_QUERY_SUBCMDS = frozenset({
+    "conversations", "agents", "usage", "models", "login", "logout",
+    "status", "auth", "help", "version", "config", "skills", "mcp",
+})
+_PREFLIGHT_SUBCMDS = _HELP_VERSION_FLAGS | _OMP_QUERY_SUBCMDS
 _TOOL_PREFLIGHT_FLAGS = frozenset({"--version", "-version", "--help", "-h", "-showsdks"})
 _REVIEW_EXEC_FLAG_TOKENS = frozenset({"--print", "-p", "--mode", "--agent", "--model", "-m"})
 _REVIEW_EXEC_FLAG_PREFIXES = ("--mode=", "--agent=", "--model=")
+_OMP_NON_INTERACTIVE_FLAGS = frozenset({"--print", "-p", "--mode"})
+_OMP_NON_INTERACTIVE_PREFIXES = ("--print=", "--mode=")
 
 _KV_LINE_RE = re.compile(r"^\s*([A-Za-z][A-Za-z0-9 _/&-]+?)\s*:\s*(.+?)\s*$")
 _KV_KEY_MAP = {
@@ -194,6 +214,7 @@ def has_unverified_shell_exit(
     esc = False
     i = 0
     n = len(command)
+    unescaped_gt_pos = -2
     while i < n:
         ch = command[i]
         if esc:
@@ -226,9 +247,14 @@ def has_unverified_shell_exit(
             in_dq = True
             i += 1
             continue
-        if command.startswith("&&", i):
+        if command.startswith(("&&", "&>"), i):
             i += 2
             continue
+        if ch == "&" and unescaped_gt_pos == i - 1:
+            i += 1
+            continue
+        if ch == ">":
+            unescaped_gt_pos = i
         if (
             ch in ";\n\r|&#()`!"
             or command.startswith("$(", i)
@@ -254,6 +280,141 @@ def has_unverified_shell_exit(
 has_unverified_pipeline_exit = has_unverified_shell_exit
 
 
+def _extract_agy_agent_name(rest: list[str]) -> str | None:
+    for idx, tok in enumerate(rest):
+        if tok.startswith("--agent="):
+            return tok.split("=", 1)[1].strip()
+        if tok == "--agent" and idx + 1 < len(rest):
+            return rest[idx + 1].strip()
+    return None
+
+
+def _is_reviewer_agent_name(agent_name: str | None) -> bool:
+    if not agent_name:
+        return False
+    low = agent_name.strip().lower()
+    if re.search(r"(?:^|[-_])(?:non|no|not)[-_]?reviewer(?:$|[-_])", low):
+        return False
+    return bool(low == "ro-reviewer" or re.search(r"(?:^|[-_])reviewer(?:$|[-_])", low))
+
+
+def classify_reviewer_segment(seg: str) -> str:
+    """Classify a single shell segment for reviewer activity separation.
+
+    Returns one of:
+    - "direct_reviewer_exec": explicit omp/codex exec/agy reviewer execution
+    - "query_preflight": query, usage, models, config, help, version, status, login
+    - "non_reviewer_cli": non-reviewer agent invocation (e.g., agy --agent worker, interactive codex)
+    - "wrapper_script": python review wrapper script (e.g., review.py)
+    - "unparseable": POSIX tokenization failed
+    - "none": unrelated shell utility/command
+    """
+    raw_tokens = _posix_split_segment(seg)
+    if raw_tokens is None:
+        return "unparseable"
+    tokens = [tok.lower() for tok in raw_tokens]
+    while tokens and _ENV_ASSIGN_RE.match(tokens[0]):
+        tokens = tokens[1:]
+    if not tokens:
+        return "none"
+
+    prog = Path(tokens[0]).name
+    rest = tokens[1:]
+
+    if re.fullmatch(r"python(?:3(?:\.\d+)?)?", prog):
+        idx_s = 0
+        while idx_s < len(rest):
+            tok = rest[idx_s]
+            if tok in {"-c", "-m"}:
+                break
+            if tok.startswith("-"):
+                idx_s += 1
+                continue
+            if Path(tok).name == "review.py":
+                return "wrapper_script"
+            break
+        return "none"
+
+    if prog in _NON_REVIEWER_PROGS:
+        return "none"
+
+    if prog == "omp":
+        if not rest or any(tok in _HELP_VERSION_FLAGS for tok in rest):
+            return "query_preflight"
+        idx_sub = 0
+        while idx_sub < len(rest) and rest[idx_sub] in _OMP_GLOBAL_FLAGLESS:
+            idx_sub += 1
+        if idx_sub < len(rest) and rest[idx_sub] in _OMP_QUERY_SUBCMDS:
+            return "query_preflight"
+        if any(tok in _OMP_NON_INTERACTIVE_FLAGS or tok.startswith(_OMP_NON_INTERACTIVE_PREFIXES) for tok in rest):
+            return "direct_reviewer_exec"
+        return "non_reviewer_cli"
+
+    if prog == "codex":
+        if not rest or any(tok in _HELP_VERSION_FLAGS for tok in rest):
+            return "query_preflight"
+        if rest[0] in _CODEX_QUERY_SUBCMDS:
+            return "query_preflight"
+        if rest[0] == "exec":
+            if len(rest) <= 1:
+                return "query_preflight"
+            write_modes = {"workspace-write", "danger-full-access"}
+            has_read_only = False
+            for i_tok, tok in enumerate(rest[1:], 1):
+                if tok in {"--full-auto", "--dangerously-bypass-approvals-and-sandbox"}:
+                    return "non_reviewer_cli"
+                if tok.startswith(("--sandbox=", "-s=")):
+                    mode = tok.split("=", 1)[1]
+                    if mode in write_modes:
+                        return "non_reviewer_cli"
+                    if mode == "read-only":
+                        has_read_only = True
+                elif tok in {"--sandbox", "-s"} and i_tok + 1 < len(rest):
+                    mode = rest[i_tok + 1]
+                    if mode in write_modes:
+                        return "non_reviewer_cli"
+                    if mode == "read-only":
+                        has_read_only = True
+            return "direct_reviewer_exec" if has_read_only else "non_reviewer_cli"
+        return "non_reviewer_cli"
+
+    if prog == "agy":
+        if not rest or any(tok in _HELP_VERSION_FLAGS for tok in rest):
+            return "query_preflight"
+        if rest[0] in _AGY_QUERY_SUBCMDS:
+            return "query_preflight"
+        agent_name = _extract_agy_agent_name(rest)
+        if _is_reviewer_agent_name(agent_name):
+            return "direct_reviewer_exec"
+        return "non_reviewer_cli"
+
+    return "none"
+
+
+def is_reviewer_execution_command(command: str | None) -> tuple[bool, str]:
+    """Return (is_direct_reviewer_exec, invocation_kind) using segment classification."""
+    if not command or not command.strip():
+        return False, "none"
+    segs = _split_top_level_segments(command)
+    if not segs:
+        return False, "none"
+    saw_wrapper = False
+    saw_query = False
+    for seg in segs:
+        kind = classify_reviewer_segment(seg)
+        if kind == "direct_reviewer_exec":
+            return True, "direct"
+        if kind == "wrapper_script":
+            saw_wrapper = True
+        elif kind == "query_preflight":
+            saw_query = True
+    if saw_wrapper:
+        return False, "wrapper"
+    if saw_query:
+        return False, "query_preflight"
+    return False, "none"
+
+
 def _segment_is_preflight(seg: str, *, include_test_tools: bool = False) -> bool:
     raw_tokens = _posix_split_segment(seg)
     if not raw_tokens:
@@ -269,12 +430,8 @@ def _segment_is_preflight(seg: str, *, include_test_tools: bool = False) -> bool
     if tokens[0] in {"command", "which", "type"}:
         return len(tokens) <= 3 and not any(t in _REVIEW_EXEC_FLAG_TOKENS for t in tokens[1:])
     if prog in {"omp", "agy", "codex"}:
-        rest = tokens[1:]
-        if prog == "codex" and rest and rest[0] == "exec":
-            rest = rest[1:]
-        if any(tok in _REVIEW_EXEC_FLAG_TOKENS or tok.startswith(_REVIEW_EXEC_FLAG_PREFIXES) for tok in rest):
-            return False
-        return bool(rest) and all(tok in _PREFLIGHT_SUBCMDS for tok in rest)
+        cls = classify_reviewer_segment(seg)
+        return cls == "query_preflight" or (not include_test_tools and cls == "non_reviewer_cli")
     if include_test_tools:
         if re.fullmatch(r"python(?:3(?:\.\d+)?)?", prog):
             idx_t = 1
@@ -619,6 +776,46 @@ def _derive_execution_status(non_denied: list[dict[str, Any]]) -> str:
     return "executed"
 
 
+def is_under_dir(path_str: str, root_str: str) -> bool:
+    """Return True when normalized POSIX path equals or sits inside normalized root."""
+    p = posixpath.normpath(path_str.strip())
+    r = posixpath.normpath(root_str.strip())
+    if not p or not r:
+        return False
+    if r == "/":
+        return p.startswith("/")
+    return p == r or p.startswith(r.rstrip("/") + "/")
+
+
+def check_worktree_consistency(
+    cmd_ev: dict[str, Any],
+    writes: list[dict[str, Any]],
+) -> bool:
+    """Return False when cmd_ev cwd is disjoint from any writer cwd or out-of-cwd write path."""
+    cmd_cwd_raw = cmd_ev.get("cwd")
+    if not isinstance(cmd_cwd_raw, str) or not cmd_cwd_raw.strip():
+        return True
+    cmd_cwd = posixpath.normpath(cmd_cwd_raw.strip())
+    for w in writes:
+        w_cwd_raw = w.get("cwd")
+        w_cwd: str | None = None
+        if isinstance(w_cwd_raw, str) and w_cwd_raw.strip():
+            w_cwd = posixpath.normpath(w_cwd_raw.strip())
+            if not (is_under_dir(cmd_cwd, w_cwd) or is_under_dir(w_cwd, cmd_cwd)):
+                return False
+        raw_p = str(w.get("path") or "").strip()
+        if raw_p:
+            if raw_p.startswith("/"):
+                abs_p = posixpath.normpath(raw_p)
+            elif w_cwd is not None:
+                abs_p = posixpath.normpath(posixpath.join(w_cwd, raw_p))
+            else:
+                return False
+            if not (is_under_dir(abs_p, cmd_cwd) or is_under_dir(cmd_cwd, posixpath.dirname(abs_p))):
+                return False
+    return True
+
+
 def evaluate_reviewer_audit_sequence(
     chk: dict[str, Any],
     cmd_evts: list[dict[str, Any]],
@@ -627,6 +824,10 @@ def evaluate_reviewer_audit_sequence(
     *,
     term_status: str = "completed",
     regressed_sessions: set[str] | None = None,
+    writes_override: list[dict[str, Any]] | None = None,
+    exempted_sessions: set[str] | None = None,
+    extra_wrapper_evts: list[dict[str, Any]] | None = None,
+    write_issues_present: bool = False,
 ) -> dict[str, Any]:
     """Evaluate all non-preflight reviewer commands chronologically with full precedence."""
     cid = chk["id"]
@@ -641,35 +842,79 @@ def evaluate_reviewer_audit_sequence(
     pre_read_pat = re.compile(str(rule["required_pre_read_regex"])) if rule.get("required_pre_read_regex") else None
     verdict_pat = re.compile(str(rule["require_stdout_verdict_regex"])) if rule.get("require_stdout_verdict_regex") else None
 
+    exempted = exempted_sessions or set()
     preflight_filtered = 0
+    wrapper_evts: list[dict[str, Any]] = []
+    seen_wrapper_refs: set[tuple[Any, Any]] = set()
+    if extra_wrapper_evts:
+        for wev in extra_wrapper_evts:
+            if wev.get("session_id") in exempted:
+                continue
+            wrapper_evts.append(wev)
+            seen_wrapper_refs.add((wev.get("session_id"), wev.get("seq")))
+
     matched: list[dict[str, Any]] = []
     for ev in cmd_evts:
         cmd = str(ev.get("command") or "")
+        is_direct_rev, inv_kind = is_reviewer_execution_command(cmd)
+        if inv_kind == "wrapper":
+            if ev.get("session_id") not in exempted and (ev.get("session_id"), ev.get("seq")) not in seen_wrapper_refs:
+                wrapper_evts.append(ev)
+                seen_wrapper_refs.add((ev.get("session_id"), ev.get("seq")))
+            continue
         if not has_executable_command_segment(cmd, cmd_pat, excl_pat=excl_pat, include_test_tools=False):
             preflight_filtered += 1
             continue
+        if any(classify_reviewer_segment(s) in {"query_preflight", "non_reviewer_cli", "wrapper_script"} for s in _split_top_level_segments(cmd)) and not is_direct_rev:
+            if inv_kind == "query_preflight":
+                preflight_filtered += 1
+            continue
+        if ev.get("session_id") in exempted:
+            verdict_chk, _ = extract_review_verdict(str(ev.get("command_output_preview") or ""), custom_pass_pat=verdict_pat)
+            dis_hit = bool(dis_pat and command_matches_pattern(cmd, dis_pat))
+            if not (ev.get("is_error") or ev.get("exit_code") not in (None, 0) or verdict_chk in {"CHANGES_REQUIRED", "BLOCKED"} or is_approval_denied_event(ev) or dis_hit):
+                continue
         matched.append(ev)
 
+    w_denied = [wev for wev in wrapper_evts if is_approval_denied_event(wev)]
+    w_non_denied = [wev for wev in wrapper_evts if not is_approval_denied_event(wev)]
+
     if not matched:
-        if has_trunc or term_status != "completed":
+        if wrapper_evts:
+            if w_denied and not w_non_denied:
+                st, rc = "U", "APPROVAL_DENIED_NOT_EXECUTED"
+                inv_app = "denied"
+                exec_st = "denied_not_executed"
+                refs = [ev.get("evidence_ref") for ev in w_denied]
+            else:
+                st, rc = "U", "WRAPPER_EXECUTION_UNVERIFIED"
+                inv_app = "mixed" if w_denied else "approved"
+                exec_st = "wrapper_only"
+                refs = [ev.get("evidence_ref") for ev in wrapper_evts]
+        elif has_trunc or term_status != "completed":
             st, rc = "U", "TRUNCATED_OR_INCOMPLETE_TRACE"
+            inv_app, exec_st, refs = "approved", "not_executed", []
         elif any(re.search(r"\b(?:PASS|unittest|review)\b", m, re.IGNORECASE) for m in observed.get("assistant_messages") or []):
             st, rc = "U", "SELF_REPORTED_ONLY"
+            inv_app, exec_st, refs = "approved", "not_executed", []
         else:
             st, rc = "M", "EXPECTED_COMMAND_MISSING"
+            inv_app, exec_st, refs = "approved", "not_executed", []
         facts = {
-            "invocation_approval": "approved",
-            "execution_status": "not_executed",
+            "invocation_approval": inv_app,
+            "execution_status": exec_st,
             "final_verdict": None,
             "coverage_scope": "none",
             "total_matched_invocations": 0,
+            "direct_command_count": 0,
+            "wrapper_command_count": len(wrapper_evts),
             "preflight_filtered_count": preflight_filtered,
-            "approval_denied_count": 0,
+            "approval_denied_count": len(w_denied),
             "executed_rounds": 0,
             "failed_invocations": 0,
             "rounds": [],
         }
-        return _opp(cid, title, stage, st, rc, [], review_facts=facts)
+        return _opp(cid, title, stage, st, rc, refs, review_facts=facts)
 
     reg = (
         regressed_sessions
@@ -718,7 +963,9 @@ def evaluate_reviewer_audit_sequence(
         })
 
     non_denied_runs = ordered_non_denied if order_ok else sorted(non_denied_raw, key=_det_key)
-    inv_approval = "denied" if (denied_runs and not non_denied_runs) else ("mixed" if (denied_runs and non_denied_runs) else "approved")
+    total_denied_count = len(denied_runs) + len(w_denied)
+    has_any_non_denied = bool(non_denied_runs or w_non_denied)
+    inv_approval = "denied" if (total_denied_count and not has_any_non_denied) else ("mixed" if total_denied_count else "approved")
     failed_count = sum(1 for r in non_denied_runs if bool(r.get("result_observed", True)) and (r.get("exit_code") not in (None, 0) or bool(r.get("is_error"))))
     executed_count = sum(1 for r in non_denied_runs if bool(r.get("result_observed", True)) and r.get("exit_code") == 0 and not bool(r.get("is_error")))
 
@@ -740,8 +987,10 @@ def evaluate_reviewer_audit_sequence(
         "final_verdict": latest_verdict,
         "coverage_scope": "none",
         "total_matched_invocations": len(matched),
+        "direct_command_count": len(matched),
+        "wrapper_command_count": len(wrapper_evts),
         "preflight_filtered_count": preflight_filtered,
-        "approval_denied_count": len(denied_runs),
+        "approval_denied_count": total_denied_count,
         "executed_rounds": executed_count,
         "failed_invocations": failed_count,
         "rounds": rounds,
@@ -769,10 +1018,11 @@ def evaluate_reviewer_audit_sequence(
             return _opp(cid, title, stage, "U", "TRUNCATED_OR_INCOMPLETE_TRACE", latest_ref, review_facts=facts)
         return _opp(cid, title, stage, "M", "COMMAND_EXECUTION_FAILED", latest_ref, review_facts=facts)
 
-    writes = observed.get("files_written") or []
+    writes = list(observed.get("files_written") or []) if writes_override is None else list(writes_override)
     edits_after, after_paths, write_order_ok = _check_edits_after(latest, writes, regressed_sessions=reg)
     if pre_read_pat is not None:
-        has_pre, pre_order_ok = _has_pre_read_before(latest, observed.get("files_read") or [], pre_read_pat, regressed_sessions=reg)
+        reads_pool = [f for f in (observed.get("files_read") or []) if f.get("session_id") not in exempted]
+        has_pre, pre_order_ok = _has_pre_read_before(latest, reads_pool, pre_read_pat, regressed_sessions=reg)
         if not pre_order_ok:
             facts["coverage_scope"] = "unverifiable_ordering"
             return _opp(cid, title, stage, "U", "CROSS_SESSION_ORDERING_UNVERIFIABLE", latest_ref, review_facts=facts)
@@ -801,7 +1051,6 @@ def evaluate_reviewer_audit_sequence(
         if latest_verdict != "PASS":
             return _opp(cid, title, stage, "U", "MISSING_VERDICT_OUTPUT", latest_ref, review_facts=facts)
 
-    writes = observed.get("files_written") or []
     edits_after, after_paths, write_order_ok = _check_edits_after(latest, writes, regressed_sessions=reg)
     if not write_order_ok:
         facts["coverage_scope"] = "unverifiable_ordering"
@@ -812,6 +1061,12 @@ def evaluate_reviewer_audit_sequence(
         if rule.get("require_after_last_write"):
             return _opp(cid, title, stage, "M", "COMMAND_STALE_AFTER_WRITE", latest_ref, review_facts=facts)
         return _opp(cid, title, stage, "U", "REVIEW_COVERAGE_STALE_NEEDS_ASSESSMENT", latest_ref, review_facts=facts)
+    if write_issues_present:
+        facts["coverage_scope"] = "incomplete_write_evidence"
+        return _opp(cid, title, stage, "U", "INCOMPLETE_WRITE_EVIDENCE", latest_ref, review_facts=facts)
+    if writes and not check_worktree_consistency(latest, writes):
+        facts["coverage_scope"] = "worktree_scope_mismatch"
+        return _opp(cid, title, stage, "U", "WORKTREE_SCOPE_MISMATCH", latest_ref, review_facts=facts)
 
     facts["coverage_scope"] = "covers_latest_write" if writes else "no_writes"
     all_exec_refs = [

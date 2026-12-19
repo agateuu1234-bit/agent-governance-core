@@ -11,6 +11,7 @@ import errno
 import hashlib
 import json
 from pathlib import Path
+import posixpath
 import re
 import shlex
 from typing import Any
@@ -18,6 +19,7 @@ from typing import Any
 from .resolver import STATE_SCHEMA, AgcBlockedError, load_state, normalize_harness
 from .review_eval import (
     assess_work_package_review_records,
+    check_worktree_consistency,
     command_matches_pattern,
     compare_events_order,
     evaluate_reviewer_audit_sequence,
@@ -27,10 +29,12 @@ from .review_eval import (
     has_unparseable_shell_segment,
     has_unverified_shell_exit,
     is_approval_denied_event,
+    is_reviewer_execution_command,
+    is_under_dir,
     load_review_records,
     order_cross_session_events,
 )
-from .trace_adapter import is_conditional_shell_command
+from .trace_adapter import is_conditional_shell_command, parse_iso_utc_strict
 
 CHECKS_SCHEMA = "agc-analytics-checks/v1"
 REPORT_SCHEMA = "agc-analytics-report/v1"
@@ -208,16 +212,35 @@ def _default_token_usage() -> dict[str, Any]:
     }
 
 
+_OPTIONAL_TOKEN_FIELDS = (
+    "source_record_type",
+    "reason",
+    "warnings",
+    "overlap_detected",
+    "counter_resets_detected",
+    "duplicate_responses_deduped",
+    "reasoning_output_tokens",
+    "window_applied",
+    "input_includes_cache",
+    "output_includes_reasoning",
+)
+
+
 def _normalize_token_usage(raw_usage: Any) -> dict[str, Any]:
-    if not isinstance(raw_usage, dict) or raw_usage.get("status") != "observed":
+    if not isinstance(raw_usage, dict):
+        return _default_token_usage()
+    st = str(raw_usage.get("status") or "unknown")
+    if st not in {"observed", "partial"}:
         base = _default_token_usage()
-        if isinstance(raw_usage, dict):
-            base["turns_total"] = int(raw_usage.get("turns_total") or 0)
-            base["checkpoint_turns_excluded"] = int(raw_usage.get("checkpoint_turns_excluded") or 0)
+        base["turns_total"] = int(raw_usage.get("turns_total") or 0)
+        base["checkpoint_turns_excluded"] = int(raw_usage.get("checkpoint_turns_excluded") or 0)
+        for opt_key in _OPTIONAL_TOKEN_FIELDS:
+            if opt_key in raw_usage and raw_usage.get(opt_key) is not None:
+                base[opt_key] = raw_usage[opt_key]
         return base
-    return {
-        "status": "observed",
-        "source": raw_usage.get("source") or "native_log_metadata",
+    out: dict[str, Any] = {
+        "status": st,
+        "source": raw_usage.get("source") or ("native_log_metadata" if st == "observed" else None),
         "accounting": raw_usage.get("accounting"),
         "scope": raw_usage.get("scope") or "session_api_total_not_agc_overhead",
         "input_tokens": raw_usage.get("input_tokens"),
@@ -228,6 +251,10 @@ def _normalize_token_usage(raw_usage: Any) -> dict[str, Any]:
         "coverage_ratio": raw_usage.get("coverage_ratio"),
         "checkpoint_turns_excluded": int(raw_usage.get("checkpoint_turns_excluded") or 0),
     }
+    for opt_key in _OPTIONAL_TOKEN_FIELDS:
+        if opt_key in raw_usage and raw_usage.get(opt_key) is not None:
+            out[opt_key] = raw_usage[opt_key]
+    return out
 
 
 def _record_error_bucket(
@@ -273,17 +300,177 @@ def _record_error_bucket(
         })
 
 
+def _normalize_shell_target(target: str, cmd_cwd: str | None) -> tuple[str, bool]:
+    raw = target.strip()
+    if raw.startswith(("/", "<HOME>")):
+        return posixpath.normpath(raw), False
+    if isinstance(cmd_cwd, str) and cmd_cwd.strip():
+        return posixpath.normpath(posixpath.join(cmd_cwd.strip(), raw)), False
+    return posixpath.normpath(raw), True
+
+
+def _extract_shell_redirection_writes(
+    command: str,
+    cmd_cwd: str | None,
+) -> tuple[list[tuple[str, bool]], bool]:
+    """Conservatively detect top-level shell output redirection targets (>, >>, 1>, 1>>)."""
+    if not command or ">" not in command:
+        return [], False
+    targets: list[tuple[str, bool]] = []
+    uncertain = False
+    n = len(command)
+    i = 0
+    in_sq = False
+    in_dq = False
+    esc = False
+    while i < n:
+        ch = command[i]
+        if esc:
+            esc = False
+            i += 1
+            continue
+        if in_sq:
+            if ch == "'":
+                in_sq = False
+            i += 1
+            continue
+        if in_dq:
+            if ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_dq = False
+            i += 1
+            continue
+        if ch == "\\":
+            esc = True
+            i += 1
+            continue
+        if ch == "'":
+            in_sq = True
+            i += 1
+            continue
+        if ch == '"':
+            in_dq = True
+            i += 1
+            continue
+        if ch == "<" and command.startswith("<HOME>", i):
+            i += 6
+            continue
+        if ch != ">":
+            i += 1
+            continue
+
+        op_end = i + 2 if i + 1 < n and command[i + 1] == ">" else i + 1
+        j = op_end
+        while j < n and command[j] in {" ", "\t"}:
+            j += 1
+        if j < n and command[j] == "&":
+            k = j + 1
+            while k < n and command[k] in {" ", "\t"}:
+                k += 1
+            k_end = k
+            while k_end < n and command[k_end] not in {" ", "\t", "\n", "\r", ";", "|", "&", ")", "<", ">"}:
+                k_end += 1
+            fd_tok = command[k:k_end]
+            if fd_tok and (fd_tok.isdigit() or fd_tok == "-"):
+                i = k_end
+                continue
+            j = k
+        if j >= n or command[j] in {";", "|", "&", "\n", "\r", ")"}:
+            uncertain = True
+            i = op_end
+            continue
+
+        # Extract token up to delimiter outside quotes
+        tok_chars: list[str] = []
+        t_sq = False
+        t_dq = False
+        t_esc = False
+        had_unquoted_var = False
+        while j < n:
+            c = command[j]
+            if t_esc:
+                tok_chars.append(c)
+                t_esc = False
+                j += 1
+                continue
+            if t_sq:
+                if c == "'":
+                    t_sq = False
+                else:
+                    tok_chars.append(c)
+                j += 1
+                continue
+            if t_dq:
+                if c == "\\":
+                    t_esc = True
+                elif c == '"':
+                    t_dq = False
+                else:
+                    if c in {"$", "`"}:
+                        had_unquoted_var = True
+                    tok_chars.append(c)
+                j += 1
+                continue
+            if c in {" ", "\t", "\n", "\r", ";", "|", "&", ")", "<", ">"}:
+                break
+            if c == "\\":
+                t_esc = True
+                j += 1
+                continue
+            if c == "'":
+                t_sq = True
+                j += 1
+                continue
+            if c == '"':
+                t_dq = True
+                j += 1
+                continue
+            if c in {"$", "`", "*", "?", "(", "{"} and not command.startswith("<HOME>", j):
+                had_unquoted_var = True
+            tok_chars.append(c)
+            j += 1
+
+        if t_sq or t_dq or t_esc:
+            uncertain = True
+            i = j
+            continue
+        tok = "".join(tok_chars).strip()
+        if tok == "/dev/null":
+            i = j
+            continue
+        if not tok or tok.startswith("-") or had_unquoted_var:
+            uncertain = True
+        else:
+            targets.append(_normalize_shell_target(tok, cmd_cwd))
+        i = j
+
+    if (targets or uncertain) and (
+        has_unparseable_shell_segment(command)
+        or is_conditional_shell_command(command)
+        or has_unverified_shell_exit(command)
+    ):
+        uncertain = True
+    return targets, uncertain
+
+
 def _record_command_artifact(
     ev: dict[str, Any],
     *,
     session_harness: str | None = None,
+    session_cwd: str | None = None,
     agc_invocations: list[dict[str, Any]],
     test_commands: list[dict[str, Any]],
     reviewer_invocations: list[dict[str, Any]],
+    reviewer_wrapper_invocations: list[dict[str, Any]] | None = None,
+    reviewer_queries_filtered: list[int] | None = None,
+    shell_write_events: list[dict[str, Any]] | None = None,
+    write_evidence_issues: list[dict[str, Any]] | None = None,
 ) -> None:
     ref = ev.get("evidence_ref")
     err_cls = str(ev.get("error_class") or "none")
     ev_harness = ev.get("harness") or session_harness
+    cmd_cwd = ev.get("cwd") or session_cwd
     if ev.get("event_type") == "governance_cli":
         cmd = ev.get("command") or ""
         agc_invocations.append({
@@ -307,29 +494,90 @@ def _record_command_artifact(
         entry = {
             "seq": ev.get("seq"),
             "session_id": ev.get("session_id"),
+            "cwd": cmd_cwd,
             "timestamp_utc": ev.get("timestamp_utc"),
             "command": cmd_str,
             "exit_code": ev.get("exit_code"),
             "is_error": bool(ev.get("is_error")),
+            "error_class": err_cls,
+            "result_observed": bool(ev.get("result_observed", True)),
             "output_preview": ev.get("command_output_preview") or "",
+            "command_output_preview": ev.get("command_output_preview") or "",
             "evidence_ref": ref,
         }
-        if re.search(r"\b(?:unittest|pytest)\b", cmd_str):
+        if re.search(r"\b(?:unittest|pytest|swift\s+test|xcodebuild)\b", cmd_str):
             test_commands.append(entry)
-        if re.search(r"\b(?:omp|codex\s+exec|agy\s+--agent\s+ro-reviewer)\b", cmd_str):
-            reviewer_invocations.append(entry)
+        is_direct_rev, inv_kind = is_reviewer_execution_command(cmd_str)
+        if is_direct_rev:
+            reviewer_invocations.append({**entry, "invocation_kind": "direct"})
+        elif inv_kind == "wrapper" and reviewer_wrapper_invocations is not None:
+            reviewer_wrapper_invocations.append({**entry, "invocation_kind": "wrapper"})
+        elif inv_kind == "query_preflight" or re.search(r"\b(?:omp|codex\s+exec|agy)\b", cmd_str):
+            if reviewer_queries_filtered is not None:
+                reviewer_queries_filtered[0] += 1
+
+        redir_targets, redir_uncertain = _extract_shell_redirection_writes(cmd_str, cmd_cwd)
+        if redir_targets or redir_uncertain:
+            res_obs = bool(ev.get("result_observed", True))
+            ec = ev.get("exit_code")
+            is_err = bool(ev.get("is_error"))
+            if (not redir_uncertain) and res_obs and ec == 0 and not is_err and redir_targets:
+                if shell_write_events is not None:
+                    for norm_p, rel_no_cwd in redir_targets:
+                        shell_write_events.append({
+                            "seq": ev.get("seq"),
+                            "session_id": ev.get("session_id"),
+                            "harness": ev_harness,
+                            "cwd": cmd_cwd,
+                            "timestamp_utc": ev.get("timestamp_utc"),
+                            "path": norm_p,
+                            "raw_relative_without_cwd": rel_no_cwd,
+                            "tool_name": "shell_redirect",
+                            "evidence_ref": ref,
+                        })
+            elif write_evidence_issues is not None:
+                for norm_p, rel_no_cwd in redir_targets:
+                    write_evidence_issues.append({
+                        "kind": "uncertain_shell_write",
+                        "seq": ev.get("seq"),
+                        "session_id": ev.get("session_id"),
+                        "cwd": cmd_cwd,
+                        "timestamp_utc": ev.get("timestamp_utc"),
+                        "path": norm_p,
+                        "raw_relative_without_cwd": rel_no_cwd,
+                        "evidence_ref": ref,
+                    })
+                if redir_uncertain or not redir_targets:
+                    write_evidence_issues.append({
+                        "kind": "uncertain_shell_write",
+                        "seq": ev.get("seq"),
+                        "session_id": ev.get("session_id"),
+                        "cwd": cmd_cwd,
+                        "timestamp_utc": ev.get("timestamp_utc"),
+                        "path": None,
+                        "raw_relative_without_cwd": True,
+                        "evidence_ref": ref,
+                    })
 
 
 def _extract_observed(trace: dict[str, Any]) -> dict[str, Any]:
+    session = trace.get("session") or {}
+    source = trace.get("source") or {}
+    trace_cwd = session.get("cwd") if isinstance(session.get("cwd"), str) and str(session.get("cwd")).strip() else None
+
     tool_counts: dict[str, int] = {}
     files_read: list[dict[str, Any]] = []
     files_written: list[dict[str, Any]] = []
+    shell_write_events: list[dict[str, Any]] = []
+    write_evidence_issues: list[dict[str, Any]] = []
     agc_invocations: list[dict[str, Any]] = []
     native_events: list[dict[str, Any]] = []
     agc_core_events: list[dict[str, Any]] = []
     quota_events: list[dict[str, Any]] = []
     approval_denied_events: list[dict[str, Any]] = []
     reviewer_invocations: list[dict[str, Any]] = []
+    reviewer_wrapper_invocations: list[dict[str, Any]] = []
+    reviewer_queries_filtered = [0]
     subagent_invocations: list[dict[str, Any]] = []
     test_commands: list[dict[str, Any]] = []
     assistant_messages: list[str] = []
@@ -350,6 +598,7 @@ def _extract_observed(trace: dict[str, Any]) -> dict[str, Any]:
             assistant_messages.append(str(ev["text_preview"]))
         ref = ev.get("evidence_ref")
         err_cls = str(ev.get("error_class") or "none")
+        ev_cwd = ev.get("cwd") or trace_cwd
         if tname == "read_file" and ev.get("target_path") and bool(ev.get("result_observed", True)):
             files_read.append({
                 "seq": ev.get("seq"),
@@ -364,9 +613,23 @@ def _extract_observed(trace: dict[str, Any]) -> dict[str, Any]:
             files_written.append({
                 "seq": ev.get("seq"),
                 "session_id": ev.get("session_id"),
-                "harness": ev.get("harness") or (trace.get("session") or {}).get("harness"),
+                "harness": ev.get("harness") or session.get("harness"),
+                "cwd": ev_cwd,
                 "timestamp_utc": ev.get("timestamp_utc"),
                 "path": str(ev["target_path"]),
+                "tool_name": tname,
+                "evidence_ref": ref,
+            })
+        elif tname in {"write_file", "edit_file"} and (
+            not bool(ev.get("result_observed", True)) or (bool(ev.get("truncated")) and not bool(ev.get("is_error")))
+        ):
+            write_evidence_issues.append({
+                "kind": "unobserved_write_tool",
+                "seq": ev.get("seq"),
+                "session_id": ev.get("session_id"),
+                "cwd": ev_cwd,
+                "timestamp_utc": ev.get("timestamp_utc"),
+                "path": str(ev["target_path"]) if ev.get("target_path") else None,
                 "tool_name": tname,
                 "evidence_ref": ref,
             })
@@ -375,24 +638,31 @@ def _extract_observed(trace: dict[str, Any]) -> dict[str, Any]:
 
         _record_command_artifact(
             ev,
-            session_harness=(trace.get("session") or {}).get("harness"),
+            session_harness=session.get("harness"),
+            session_cwd=trace_cwd,
             agc_invocations=agc_invocations,
             test_commands=test_commands,
             reviewer_invocations=reviewer_invocations,
+            reviewer_wrapper_invocations=reviewer_wrapper_invocations,
+            reviewer_queries_filtered=reviewer_queries_filtered,
+            shell_write_events=shell_write_events,
+            write_evidence_issues=write_evidence_issues,
         )
 
-    session = trace.get("session") or {}
-    source = trace.get("source") or {}
     return {
         "tool_counts": tool_counts,
         "files_read": files_read,
         "files_written": files_written,
+        "shell_write_events": shell_write_events,
+        "write_evidence_issues": write_evidence_issues,
         "agc_invocations": agc_invocations,
         "native_permission_or_sandbox_events": native_events,
         "agc_core_events": agc_core_events,
         "runtime_or_quota_events": quota_events,
         "approval_denied_events": approval_denied_events,
         "reviewer_invocations": reviewer_invocations,
+        "reviewer_wrapper_invocations": reviewer_wrapper_invocations,
+        "reviewer_query_commands_filtered": reviewer_queries_filtered[0],
         "subagent_invocations": subagent_invocations,
         "test_commands": test_commands,
         "assistant_messages": assistant_messages,
@@ -402,6 +672,8 @@ def _extract_observed(trace: dict[str, Any]) -> dict[str, Any]:
             "has_truncated_output": bool(session.get("has_truncated_output")),
             "truncated_records": int(source.get("truncated_records", 0)),
             "malformed_lines": int(source.get("malformed_lines", 0)),
+            "untimestamped_events_excluded": int((session.get("window_applied") or {}).get("untimestamped_events_excluded") or 0),
+            "untimestamped_writes_excluded": int((session.get("window_applied") or {}).get("untimestamped_writes_excluded") or 0),
         },
     }
 
@@ -1529,6 +1801,213 @@ def _evaluate_layer_a(
     return opps
 
 
+_TRIVIAL_SCOPE_DIRS = frozenset({
+    "/",
+    "/tmp",
+    "/private",
+    "/private/tmp",
+    "/var",
+    "/var/tmp",
+    "/Users",
+    "/home",
+    "/Volumes",
+})
+
+
+def _is_non_trivial_scope_dir(dir_path: str | None) -> bool:
+    if not isinstance(dir_path, str) or not dir_path.strip():
+        return False
+    norm = posixpath.normpath(dir_path.strip())
+    if not norm.startswith("/") or norm in _TRIVIAL_SCOPE_DIRS:
+        return False
+    parts = [p for p in norm.split("/") if p]
+    if len(parts) == 2 and parts[0] == "Users":
+        return False
+    return True
+
+
+def _dirs_overlap(dir_a: str, dir_b: str) -> bool:
+    return is_under_dir(dir_a, dir_b) or is_under_dir(dir_b, dir_a)
+
+
+def _scope_check_context(
+    chk: dict[str, Any],
+    observed: dict[str, Any],
+    *,
+    term_status: str,
+    has_trunc: bool,
+    project_roots: list[Path] | None = None,
+    is_work_package: bool = False,
+) -> dict[str, Any]:
+    """Resolve check-level project/regex write scope and provable incomplete-session exemptions."""
+    applies = chk.get("applies_when") or {}
+    rule = chk.get("evidence_rule") or {}
+    incl_raw = applies.get("write_path_regex") or rule.get("write_path_regex")
+    excl_raw = applies.get("exclude_write_path_regex") or rule.get("exclude_write_path_regex")
+    incl_pat = re.compile(str(incl_raw)) if incl_raw else None
+    excl_pat = re.compile(str(excl_raw)) if excl_raw else None
+    norm_roots = [
+        posixpath.normpath(str(Path(r).resolve() if not Path(r).is_absolute() else r))
+        for r in (project_roots or [])
+    ]
+
+    def _classify_write(w: dict[str, Any]) -> tuple[bool, str, bool]:
+        raw_p = str(w.get("path") or "").strip()
+        w_cwd = str(w.get("cwd") or "").strip() or None
+        uncertain_rel = bool(w.get("raw_relative_without_cwd")) or (
+            not raw_p.startswith("/") and not (w_cwd and w_cwd.startswith("/"))
+        )
+        abs_p = raw_p if uncertain_rel else posixpath.normpath(
+            raw_p if raw_p.startswith("/") else posixpath.join(w_cwd or "", raw_p)
+        )
+        if excl_pat and (excl_pat.search(raw_p) or excl_pat.search(abs_p)):
+            return False, abs_p, uncertain_rel
+        if incl_pat and not (incl_pat.search(raw_p) or incl_pat.search(abs_p)):
+            return False, abs_p, uncertain_rel
+        if norm_roots:
+            if uncertain_rel:
+                return True, abs_p, True
+            return any(is_under_dir(abs_p, r) for r in norm_roots), abs_p, False
+        return True, abs_p, uncertain_rel
+
+    confirmed_all = list(observed.get("files_written") or []) + list(observed.get("shell_write_events") or [])
+    in_scope_confirmed_writes: list[dict[str, Any]] = []
+    in_scope_write_issues: list[dict[str, Any]] = []
+    writes_by_sid: dict[str, list[tuple[bool, str, bool, str | None]]] = {}
+    for w in confirmed_all:
+        in_sc, abs_p, u_rel = _classify_write(w)
+        sid = str(w.get("session_id") or "")
+        w_cwd = str(w.get("cwd") or "").strip() or None
+        writes_by_sid.setdefault(sid, []).append((in_sc, abs_p, u_rel, w_cwd))
+        if norm_roots and u_rel and in_sc:
+            in_scope_write_issues.append({
+                "kind": "unscoped_relative_write",
+                "seq": w.get("seq"),
+                "session_id": w.get("session_id"),
+                "cwd": w.get("cwd"),
+                "timestamp_utc": w.get("timestamp_utc"),
+                "path": w.get("path"),
+                "raw_relative_without_cwd": True,
+                "evidence_ref": w.get("evidence_ref"),
+            })
+        elif in_sc:
+            in_scope_confirmed_writes.append(w)
+
+    for iss in list(observed.get("write_evidence_issues") or []):
+        iss_p = iss.get("path")
+        if isinstance(iss_p, str) and iss_p.strip():
+            in_sc, _, u_rel = _classify_write(iss)
+            if not in_sc and not (norm_roots and u_rel):
+                continue
+        in_scope_write_issues.append(iss)
+
+    sessions_meta = (observed.get("truncation_and_completeness") or {}).get("sessions") or {}
+    exempted: set[str] = set()
+    blocking: set[str] = set()
+    has_incomplete_writer = False
+    eff_term = term_status
+    eff_trunc = has_trunc
+
+    active_untimestamped_events = int(
+        (observed.get("truncation_and_completeness") or {}).get("untimestamped_events_excluded") or 0
+    )
+    active_untimestamped_writes = int(
+        (observed.get("truncation_and_completeness") or {}).get("untimestamped_writes_excluded") or 0
+    )
+
+    if is_work_package and sessions_meta:
+        completed_sids = {sid for sid, m in sessions_meta.items() if m.get("terminal_status") == "completed"}
+        incomplete_sids = {sid for sid, m in sessions_meta.items() if m.get("terminal_status") != "completed"}
+        if incomplete_sids and not completed_sids:
+            blocking = set(incomplete_sids)
+        elif incomplete_sids and completed_sids:
+            scope_roots: list[str] = []
+            if norm_roots:
+                scope_roots.extend(norm_roots)
+            else:
+                writer_sids = {
+                    str(w.get("session_id") or "")
+                    for w in in_scope_confirmed_writes
+                    if w.get("session_id") in completed_sids
+                }
+                if not writer_sids:
+                    writer_sids = set(completed_sids)
+                for csid in writer_sids:
+                    sc = (sessions_meta.get(csid) or {}).get("cwd")
+                    if _is_non_trivial_scope_dir(sc):
+                        scope_roots.append(posixpath.normpath(str(sc).strip()))
+                for w in in_scope_confirmed_writes:
+                    if w.get("session_id") in completed_sids:
+                        _, abs_p, u_rel = _classify_write(w)
+                        if not u_rel:
+                            wd = posixpath.dirname(abs_p)
+                            if _is_non_trivial_scope_dir(wd):
+                                scope_roots.append(wd)
+                        wc = w.get("cwd")
+                        if _is_non_trivial_scope_dir(wc):
+                            scope_roots.append(posixpath.normpath(str(wc).strip()))
+            scope_roots = sorted(set(scope_roots))
+
+            for sid in sorted(incomplete_sids):
+                meta = sessions_meta[sid]
+                sid_writes = writes_by_sid.get(sid, [])
+                sid_in_explicit_roots = bool(norm_roots) and any(t[0] for t in sid_writes)
+                sid_u_rel = any(t[2] for t in sid_writes)
+                s_cwd = meta.get("cwd")
+                cwd_ok = False
+                if isinstance(s_cwd, str) and s_cwd.strip():
+                    cwd_ok = _is_non_trivial_scope_dir(s_cwd) and bool(scope_roots) and not any(
+                        _dirs_overlap(s_cwd, r) for r in scope_roots
+                    )
+                elif sid_writes and scope_roots:
+                    cwd_ok = True
+                writes_outside = bool(scope_roots) and all(
+                    (not u_rel)
+                    and (not any(is_under_dir(abs_p, r) for r in scope_roots))
+                    and (True if not w_cwd else (_is_non_trivial_scope_dir(w_cwd) and not any(_dirs_overlap(w_cwd, r) for r in scope_roots)))
+                    for _, abs_p, u_rel, w_cwd in sid_writes
+                )
+                can_exempt = (
+                    int(meta.get("malformed_lines") or 0) == 0
+                    and int(meta.get("write_issue_count") or 0) == 0
+                    and int(meta.get("untimestamped_events_excluded") or 0) == 0
+                    and int(meta.get("untimestamped_writes_excluded") or 0) == 0
+                    and not sid_in_explicit_roots
+                    and not sid_u_rel
+                    and cwd_ok
+                    and writes_outside
+                )
+                if can_exempt:
+                    exempted.add(sid)
+                else:
+                    blocking.add(sid)
+        has_incomplete_writer = any(
+            any(t[0] for t in writes_by_sid.get(bsid, []))
+            for bsid in blocking
+        )
+        active_sids = [sid for sid in sessions_meta if sid not in exempted]
+        if active_sids:
+            eff_term = "completed" if all(sessions_meta[s].get("terminal_status") == "completed" for s in active_sids) else "incomplete"
+            eff_trunc = any(bool(sessions_meta[s].get("has_truncated_output")) for s in active_sids)
+            active_untimestamped_events = sum(int(sessions_meta[s].get("untimestamped_events_excluded") or 0) for s in active_sids)
+            active_untimestamped_writes = sum(int(sessions_meta[s].get("untimestamped_writes_excluded") or 0) for s in active_sids)
+
+    active_confirmed_writes = [
+        w for w in in_scope_confirmed_writes if w.get("session_id") not in exempted
+    ]
+    return {
+        "in_scope_confirmed_writes": active_confirmed_writes,
+        "in_scope_write_issues": in_scope_write_issues,
+        "exempted_incomplete_sessions": exempted,
+        "blocking_incomplete_sessions": blocking,
+        "has_incomplete_writer": has_incomplete_writer,
+        "effective_terminal_status": eff_term,
+        "effective_has_truncated_output": eff_trunc,
+        "untimestamped_events_excluded": active_untimestamped_events,
+        "untimestamped_writes_excluded": active_untimestamped_writes,
+    }
+
+
 def _apply_epistemic_cap(status: str, cap: str | None) -> str:
     if cap == "U" and status == "E":
         return "U"
@@ -1542,6 +2021,7 @@ def _check_layer_b_preconditions(
     term_status: str,
     *,
     analytics_mode: str = "agc",
+    scope_ctx: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     cid = chk["id"]
     title = str(chk.get("title") or cid)
@@ -1549,6 +2029,10 @@ def _check_layer_b_preconditions(
     applies = chk.get("applies_when") or {}
     gate = chk.get("stage_order_gate") or {}
     rule = chk["evidence_rule"]
+    ctx = scope_ctx or {}
+    confirmed_writes = ctx.get("in_scope_confirmed_writes", observed["files_written"])
+    write_issues = ctx.get("in_scope_write_issues", observed.get("write_evidence_issues") or [])
+    eff_term = str(ctx.get("effective_terminal_status", term_status))
 
     if applies.get("work_classes"):
         if not resolved.get("work_class"):
@@ -1562,11 +2046,19 @@ def _check_layer_b_preconditions(
             return _opp(cid, title, stage, "AU", "WORKFLOW_RESOLUTION_AMBIGUOUS")
         if not resolved.get("workflows"):
             return _opp(cid, title, stage, "NA", "NO_RESOLVED_WORKFLOW")
-    if applies.get("requires_file_writes") and not observed["files_written"]:
-        rc = "STAGE_NOT_REACHED" if gate.get("stop_if_terminal_before_stage") or term_status == "completed" else "NO_FILE_WRITES"
+    if applies.get("requires_file_writes") and not confirmed_writes:
+        if write_issues:
+            refs = [i["evidence_ref"] for i in write_issues[:3] if i.get("evidence_ref")]
+            return _opp(cid, title, stage, "U", "INCOMPLETE_WRITE_EVIDENCE", refs)
+        if int(ctx.get("untimestamped_writes_excluded") or 0) > 0:
+            return _opp(cid, title, stage, "U", "INCOMPLETE_WRITE_EVIDENCE")
+        if int(ctx.get("untimestamped_events_excluded") or 0) > 0:
+            return _opp(cid, title, stage, "U", "TRUNCATED_OR_INCOMPLETE_TRACE")
+        rc = "STAGE_NOT_REACHED" if gate.get("stop_if_terminal_before_stage") or eff_term == "completed" else "NO_FILE_WRITES"
         return _opp(cid, title, stage, "NA", rc)
-    if applies.get("requires_session_complete") and term_status != "completed":
-        return _opp(cid, title, stage, "U", "INCOMPLETE_SESSION")
+    if applies.get("requires_session_complete") and eff_term != "completed":
+        rc = "INCOMPLETE_WRITER_SESSION" if ctx.get("has_incomplete_writer") else "INCOMPLETE_SESSION"
+        return _opp(cid, title, stage, "U", rc)
     if rule.get("targets_subtask") and observed["subagent_invocations"]:
         return _opp(cid, title, stage, "U", "SUBTASK_LOG_NOT_OBSERVED", [observed["subagent_invocations"][0]["evidence_ref"]])
     return None
@@ -1576,6 +2068,8 @@ def _eval_layer_b_file_match(
     chk: dict[str, Any],
     observed: dict[str, Any],
     has_trunc: bool,
+    *,
+    scope_ctx: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     cid = chk["id"]
     title = str(chk.get("title") or cid)
@@ -1583,18 +2077,35 @@ def _eval_layer_b_file_match(
     rule = chk["evidence_rule"]
     cap = chk.get("epistemic_cap")
     pat = re.compile(str(rule["path_regex"]))
+    ctx = scope_ctx or {}
+    exempted = set(ctx.get("exempted_incomplete_sessions") or ())
 
     if rule["kind"] == "file_read_match":
-        match = next((f for f in observed["files_read"] if not f["is_error"] and pat.search(f["path"])), None)
+        match = next(
+            (f for f in observed["files_read"] if f.get("session_id") not in exempted and not f["is_error"] and pat.search(f["path"])),
+            None,
+        )
         if match:
             st = _apply_epistemic_cap("E", cap)
             rc = "SKILL_READ_NOT_PROOF_OF_EXECUTION" if st == "U" else "MATCHING_FILE_READ"
             return _opp(cid, title, stage, st, rc, [match["evidence_ref"]], evidence_tier="tool_exposure")
         return _opp(cid, title, stage, "U" if has_trunc else "M", "TRUNCATED_OR_INCOMPLETE_TRACE" if has_trunc else "EXPECTED_READ_MISSING")
 
-    match = next((w for w in observed["files_written"] if pat.search(w["path"])), None)
+    confirmed_writes = ctx.get("in_scope_confirmed_writes", observed["files_written"])
+    write_issues = ctx.get("in_scope_write_issues", observed.get("write_evidence_issues") or [])
+    match = next(
+        (w for w in confirmed_writes if w.get("session_id") not in exempted and pat.search(w["path"])),
+        None,
+    )
     if match:
         return _opp(cid, title, stage, _apply_epistemic_cap("E", cap), "MATCHING_FILE_WRITE", [match["evidence_ref"]])
+    relevant_issues = [
+        iss for iss in write_issues
+        if (iss.get("path") is None) or pat.search(str(iss.get("path") or ""))
+    ]
+    if relevant_issues:
+        refs = [i["evidence_ref"] for i in relevant_issues[:3] if i.get("evidence_ref")]
+        return _opp(cid, title, stage, "U", "INCOMPLETE_WRITE_EVIDENCE", refs)
     return _opp(cid, title, stage, "U" if has_trunc else "M", "TRUNCATED_OR_INCOMPLETE_TRACE" if has_trunc else "EXPECTED_WRITE_MISSING")
 
 
@@ -1629,6 +2140,8 @@ def _eval_single_command_event(
     pre_read_pat: re.Pattern[str] | None,
     verdict_pat: re.Pattern[str] | None,
     regressed_sessions: set[str] | None = None,
+    writes_pool: list[dict[str, Any]] | None = None,
+    exempted_sessions: set[str] | None = None,
 ) -> dict[str, Any] | None:
     cid = chk["id"]
     title = str(chk.get("title") or cid)
@@ -1637,14 +2150,16 @@ def _eval_single_command_event(
     cap = chk.get("epistemic_cap")
     cmd = str(ev["command"])
     ref = ev["evidence_ref"]
+    active_writes = list(observed.get("files_written") or []) if writes_pool is None else list(writes_pool)
+    exempted = exempted_sessions or set()
     reg = regressed_sessions if regressed_sessions is not None else find_clock_regressed_sessions(
-        list(observed.get("files_read") or []) + list(observed.get("files_written") or []) + [ev]
+        list(observed.get("files_read") or []) + active_writes + [ev]
     )
 
     if dis_pat and command_matches_pattern(cmd, dis_pat):
         return _opp(cid, title, stage, "M", "DISALLOWED_COMMAND_PATTERN", [ref])
     if rule.get("require_after_last_write"):
-        after_ok, order_ok = _is_after_all_writes(ev, observed["files_written"], regressed_sessions=reg)
+        after_ok, order_ok = _is_after_all_writes(ev, active_writes, regressed_sessions=reg)
         if not order_ok:
             return _opp(cid, title, stage, "U", "CROSS_SESSION_ORDERING_UNVERIFIABLE", [ref])
         if not after_ok:
@@ -1655,7 +2170,7 @@ def _eval_single_command_event(
         has_pre = False
         saw_pre_unknown = False
         for f in observed["files_read"]:
-            if not f["is_error"] and pre_read_pat.search(f["path"]):
+            if f.get("session_id") not in exempted and not f["is_error"] and pre_read_pat.search(f["path"]):
                 cmp_res = compare_events_order(f, ev, regressed_sessions=reg)
                 if cmp_res is None:
                     saw_pre_unknown = True
@@ -1690,6 +2205,8 @@ def _eval_single_command_event(
             return _opp(cid, title, stage, "U", "AMBIGUOUS_VERDICT_OUTPUT", [ref])
         if verdict != "PASS":
             return _opp(cid, title, stage, "U" if ev.get("exit_code") == 0 else "M", "MISSING_VERDICT_OUTPUT", [ref])
+    if ev.get("session_id") in exempted:
+        return None
     return _opp(cid, title, stage, _apply_epistemic_cap("E", cap), "COMMAND_VERIFIED", [ref])
 
 
@@ -1709,6 +2226,24 @@ def _is_unobserved_execution(ev: dict[str, Any]) -> bool:
     return ev.get("exit_code") is None and not bool(ev.get("is_error"))
 
 
+def _enrich_cmd_cwd_for_worktree(
+    ev: dict[str, Any],
+    observed: dict[str, Any],
+    *,
+    fallback_cwd: str | None = None,
+) -> dict[str, Any]:
+    """Attach session cwd to cmd_ev for worktree consistency checks when missing."""
+    raw_cwd = ev.get("cwd")
+    if isinstance(raw_cwd, str) and raw_cwd.strip():
+        return ev
+    sid = str(ev.get("session_id") or "")
+    sessions_meta = (observed.get("truncation_and_completeness") or {}).get("sessions") or {}
+    sess_cwd = (sessions_meta.get(sid) or {}).get("cwd") or fallback_cwd
+    if not isinstance(sess_cwd, str) or not sess_cwd.strip():
+        return ev
+    return {**ev, "cwd": sess_cwd.strip()}
+
+
 def _eval_layer_b_command_match(
     chk: dict[str, Any],
     events: list[dict[str, Any]],
@@ -1717,19 +2252,40 @@ def _eval_layer_b_command_match(
     *,
     term_status: str = "completed",
     regressed_sessions: set[str] | None = None,
+    scope_ctx: dict[str, Any] | None = None,
+    fallback_session_cwd: str | None = None,
 ) -> dict[str, Any]:
     rule = chk["evidence_rule"]
+    applies = chk.get("applies_when") or {}
+    ctx = scope_ctx or {}
+    active_writes = list(ctx.get("in_scope_confirmed_writes", observed.get("files_written") or []))
+    write_issues = list(ctx.get("in_scope_write_issues", observed.get("write_evidence_issues") or []))
+    exempted = set(ctx.get("exempted_incomplete_sessions") or ())
     reg = (
         regressed_sessions
         if regressed_sessions is not None
         else find_clock_regressed_sessions(
-            list(events) + list(observed.get("files_read") or []) + list(observed.get("files_written") or [])
+            list(events) + list(observed.get("files_read") or []) + active_writes
         )
     )
     cmd_evts = _matching_run_commands(events, str(rule["command_regex"]))
+    has_excluded_writes = int(ctx.get("untimestamped_writes_excluded") or 0) > 0
     if rule.get("kind") == "reviewer_audit_match":
+        enriched_cmd_evts = [
+            _enrich_cmd_cwd_for_worktree(e, observed, fallback_cwd=fallback_session_cwd)
+            for e in cmd_evts
+        ]
         return evaluate_reviewer_audit_sequence(
-            chk, cmd_evts, observed, has_trunc, term_status=term_status, regressed_sessions=reg
+            chk,
+            enriched_cmd_evts,
+            observed,
+            has_trunc,
+            term_status=term_status,
+            regressed_sessions=reg,
+            writes_override=active_writes,
+            exempted_sessions=exempted,
+            extra_wrapper_evts=list(observed.get("reviewer_wrapper_invocations") or []),
+            write_issues_present=bool(write_issues) or has_excluded_writes,
         )
 
     cid = chk["id"]
@@ -1737,10 +2293,29 @@ def _eval_layer_b_command_match(
     stage = str(chk.get("stage") or "custom")
     cmd_pat = re.compile(str(rule["command_regex"]))
     excl_pat = re.compile(str(rule["exclude_command_regex"])) if rule.get("exclude_command_regex") else None
-    cmd_evts = [
+    all_cmd_evts = [
         ev for ev in cmd_evts
         if has_executable_command_segment(str(ev.get("command") or ""), cmd_pat, excl_pat=excl_pat, include_test_tools=True)
     ]
+
+    dis_pat = re.compile(str(rule["disallow_command_regex"])) if rule.get("disallow_command_regex") else None
+    pre_read_pat = re.compile(str(rule["required_pre_read_regex"])) if rule.get("required_pre_read_regex") else None
+    verdict_pat = re.compile(str(rule["require_stdout_verdict_regex"])) if rule.get("require_stdout_verdict_regex") else None
+    filtered_cmd_evts: list[dict[str, Any]] = []
+    for ev in all_cmd_evts:
+        if ev.get("session_id") in exempted:
+            v_chk, _ = extract_review_verdict(str(ev.get("command_output_preview") or ""), custom_pass_pat=verdict_pat)
+            dis_hit = bool(dis_pat and command_matches_pattern(str(ev.get("command") or ""), dis_pat))
+            if not (
+                ev.get("is_error")
+                or ev.get("exit_code") not in (None, 0)
+                or v_chk in {"CHANGES_REQUIRED", "BLOCKED"}
+                or is_approval_denied_event(ev)
+                or dis_hit
+            ):
+                continue
+        filtered_cmd_evts.append(ev)
+    cmd_evts = filtered_cmd_evts
 
     if not cmd_evts:
         if has_trunc:
@@ -1754,12 +2329,14 @@ def _eval_layer_b_command_match(
     if not non_denied and denied:
         return _opp(cid, title, stage, "U", "APPROVAL_DENIED_NOT_EXECUTED", [ev["evidence_ref"] for ev in denied])
 
-    dis_pat = re.compile(str(rule["disallow_command_regex"])) if rule.get("disallow_command_regex") else None
-    pre_read_pat = re.compile(str(rule["required_pre_read_regex"])) if rule.get("required_pre_read_regex") else None
-    verdict_pat = re.compile(str(rule["require_stdout_verdict_regex"])) if rule.get("require_stdout_verdict_regex") else None
+    for ev in non_denied:
+        if bool(ev.get("result_observed", True)) and dis_pat and command_matches_pattern(str(ev.get("command") or ""), dis_pat):
+            return _opp(cid, title, stage, "M", "DISALLOWED_COMMAND_PATTERN", [ev["evidence_ref"]])
 
     pending_unverified: dict[str, Any] | None = None
     pending_missing_verdict: dict[str, Any] | None = None
+    pending_worktree_mismatch: dict[str, Any] | None = None
+    pending_write_issue: dict[str, Any] | None = None
     pending_miss: dict[str, Any] | None = None
     unorderable_ref: Any = None
     saw_post_write = False
@@ -1767,7 +2344,7 @@ def _eval_layer_b_command_match(
         if _is_unobserved_execution(ev):
             continue
         if rule.get("require_after_last_write"):
-            after_ok, order_ok = _is_after_all_writes(ev, observed["files_written"], regressed_sessions=reg)
+            after_ok, order_ok = _is_after_all_writes(ev, active_writes, regressed_sessions=reg)
             if not order_ok:
                 unorderable_ref = unorderable_ref or ev["evidence_ref"]
                 continue
@@ -1781,6 +2358,8 @@ def _eval_layer_b_command_match(
             pre_read_pat=pre_read_pat,
             verdict_pat=verdict_pat,
             regressed_sessions=reg,
+            writes_pool=active_writes,
+            exempted_sessions=exempted,
         )
         if res is not None:
             rc_res = res.get("reason_code")
@@ -1800,6 +2379,21 @@ def _eval_layer_b_command_match(
             if st_res == "M" and rc_res != "DISALLOWED_COMMAND_PATTERN":
                 pending_miss = pending_miss or res
                 continue
+            if st_res == "E":
+                eff_ev = _enrich_cmd_cwd_for_worktree(
+                    ev, observed, fallback_cwd=fallback_session_cwd
+                )
+                if active_writes and not check_worktree_consistency(eff_ev, active_writes):
+                    pending_worktree_mismatch = pending_worktree_mismatch or _opp(
+                        cid, title, stage, "U", "WORKTREE_SCOPE_MISMATCH", [ev["evidence_ref"]]
+                    )
+                    continue
+                if (rule.get("require_after_last_write") or applies.get("requires_file_writes")) and (write_issues or has_excluded_writes):
+                    refs = [i["evidence_ref"] for i in write_issues[:3] if i.get("evidence_ref")] or [ev["evidence_ref"]]
+                    pending_write_issue = pending_write_issue or _opp(
+                        cid, title, stage, "U", "INCOMPLETE_WRITE_EVIDENCE", refs
+                    )
+                    continue
             return res
 
     if pending_unverified is not None:
@@ -1808,6 +2402,10 @@ def _eval_layer_b_command_match(
         return _opp(cid, title, stage, "U", "CROSS_SESSION_ORDERING_UNVERIFIABLE", [unorderable_ref])
     if pending_missing_verdict is not None:
         return pending_missing_verdict
+    if pending_worktree_mismatch is not None:
+        return pending_worktree_mismatch
+    if pending_write_issue is not None:
+        return pending_write_issue
 
     if any(_is_unobserved_execution(ev) for ev in non_denied):
         return _opp(cid, title, stage, "U", "EXECUTION_RESULT_UNOBSERVED", [non_denied[-1]["evidence_ref"]])
@@ -1817,7 +2415,7 @@ def _eval_layer_b_command_match(
 
     if has_trunc:
         return _opp(cid, title, stage, "U", "TRUNCATED_OR_INCOMPLETE_TRACE", [non_denied[-1]["evidence_ref"]])
-    if rule.get("require_after_last_write") and observed["files_written"] and not saw_post_write:
+    if rule.get("require_after_last_write") and active_writes and not saw_post_write:
         return _opp(cid, title, stage, "M", "COMMAND_STALE_AFTER_WRITE", [non_denied[-1]["evidence_ref"]])
     return _opp(cid, title, stage, "M", "COMMAND_EXECUTION_FAILED", [non_denied[-1]["evidence_ref"]])
 
@@ -1830,18 +2428,49 @@ def _evaluate_layer_b_check(
     *,
     analytics_mode: str = "agc",
     regressed_sessions: set[str] | None = None,
+    project_roots: list[Path] | None = None,
+    is_work_package: bool = False,
 ) -> dict[str, Any]:
     term_status = (trace.get("session") or {}).get("terminal_status", "unknown")
-    pre = _check_layer_b_preconditions(chk, observed, resolved, term_status, analytics_mode=analytics_mode)
+    has_trunc = bool(observed["truncation_and_completeness"]["has_truncated_output"])
+    scope_ctx = _scope_check_context(
+        chk,
+        observed,
+        term_status=term_status,
+        has_trunc=has_trunc,
+        project_roots=project_roots,
+        is_work_package=is_work_package,
+    )
+    eff_term = str(scope_ctx["effective_terminal_status"])
+    eff_trunc = bool(scope_ctx["effective_has_truncated_output"])
+
+    pre = _check_layer_b_preconditions(
+        chk,
+        observed,
+        resolved,
+        eff_term,
+        analytics_mode=analytics_mode,
+        scope_ctx=scope_ctx,
+    )
     if pre is not None:
-        return pre
-    unreliable = bool(observed["truncation_and_completeness"]["has_truncated_output"]) or term_status != "completed"
-    if chk["evidence_rule"]["kind"] in {"file_read_match", "file_write_match"}:
-        out = _eval_layer_b_file_match(chk, observed, unreliable)
+        out = pre
     else:
-        out = _eval_layer_b_command_match(
-            chk, list(trace.get("events") or []), observed, unreliable, term_status=term_status, regressed_sessions=regressed_sessions
-        )
+        unreliable = eff_trunc or eff_term != "completed"
+        if chk["evidence_rule"]["kind"] in {"file_read_match", "file_write_match"}:
+            out = _eval_layer_b_file_match(chk, observed, unreliable, scope_ctx=scope_ctx)
+        else:
+            out = _eval_layer_b_command_match(
+                chk,
+                list(trace.get("events") or []),
+                observed,
+                unreliable,
+                term_status=eff_term,
+                regressed_sessions=regressed_sessions,
+                scope_ctx=scope_ctx,
+                fallback_session_cwd=(trace.get("session") or {}).get("cwd"),
+            )
+    if scope_ctx["exempted_incomplete_sessions"]:
+        out["exempted_incomplete_sessions"] = sorted(scope_ctx["exempted_incomplete_sessions"])
     if chk.get("stage_aliases"):
         out["stage_aliases"] = list(chk["stage_aliases"])
     return out
@@ -1967,6 +2596,7 @@ def analyze_trace(
     roots: dict[str, Path] | None = None,
     profile_path: Path | None = None,
     governance_mode: str = "auto",
+    project_roots: list[Path] | None = None,
 ) -> dict[str, Any]:
     """Correlate Declared/Resolved/Observed truth and emit an agc-analytics-report/v1 report."""
     eff_mode = _resolve_analytics_governance_mode(governance_mode, checks)
@@ -1980,11 +2610,15 @@ def analyze_trace(
         declared_obj.setdefault("checks_id", None)
         declared_obj.setdefault("rule_ids", [])
 
+    if session.get("window_applied") is not None:
+        declared_obj["window_applied"] = session["window_applied"]
+
     observed = _extract_observed(trace)
     reg = find_clock_regressed_sessions(
         list(trace.get("events") or [])
         + list(observed.get("files_read") or [])
         + list(observed.get("files_written") or [])
+        + list(observed.get("shell_write_events") or [])
         + list(observed.get("agc_invocations") or [])
     )
     resolved = _build_resolved(
@@ -2002,7 +2636,18 @@ def analyze_trace(
     suppress_b = corr_status == "task_mismatch" or (eff_mode != "native_md" and corr_status == "version_mismatch")
     if checks and not suppress_b:
         for chk in checks.get("checks", []):
-            opportunities.append(_evaluate_layer_b_check(chk, trace, observed, resolved, analytics_mode=eff_mode, regressed_sessions=reg))
+            opportunities.append(
+                _evaluate_layer_b_check(
+                    chk,
+                    trace,
+                    observed,
+                    resolved,
+                    analytics_mode=eff_mode,
+                    regressed_sessions=reg,
+                    project_roots=project_roots,
+                    is_work_package=False,
+                )
+            )
 
     counts, metrics = _compute_counts_and_metrics(opportunities)
     breakdown = _compute_execution_breakdown(opportunities)
@@ -2086,12 +2731,16 @@ def _merge_wp_observed(primary_entries: list[tuple[str, dict[str, Any]]]) -> tup
         "tool_counts": {},
         "files_read": [],
         "files_written": [],
+        "shell_write_events": [],
+        "write_evidence_issues": [],
         "agc_invocations": [],
         "native_permission_or_sandbox_events": [],
         "agc_core_events": [],
         "runtime_or_quota_events": [],
         "approval_denied_events": [],
         "reviewer_invocations": [],
+        "reviewer_wrapper_invocations": [],
+        "reviewer_query_commands_filtered": 0,
         "subagent_invocations": [],
         "test_commands": [],
         "assistant_messages": [],
@@ -2101,6 +2750,9 @@ def _merge_wp_observed(primary_entries: list[tuple[str, dict[str, Any]]]) -> tup
             "has_truncated_output": False,
             "truncated_records": 0,
             "malformed_lines": 0,
+            "untimestamped_events_excluded": 0,
+            "untimestamped_writes_excluded": 0,
+            "sessions": {},
         },
     }
     merged_events: list[dict[str, Any]] = []
@@ -2115,17 +2767,29 @@ def _merge_wp_observed(primary_entries: list[tuple[str, dict[str, Any]]]) -> tup
         for list_key in (
             "files_read",
             "files_written",
+            "shell_write_events",
+            "write_evidence_issues",
             "agc_invocations",
             "native_permission_or_sandbox_events",
             "agc_core_events",
             "runtime_or_quota_events",
             "approval_denied_events",
             "reviewer_invocations",
+            "reviewer_wrapper_invocations",
             "subagent_invocations",
             "test_commands",
             "assistant_messages",
         ):
-            if list_key in {"files_read", "files_written", "agc_invocations", "reviewer_invocations", "test_commands"}:
+            if list_key in {
+                "files_read",
+                "files_written",
+                "shell_write_events",
+                "write_evidence_issues",
+                "agc_invocations",
+                "reviewer_invocations",
+                "reviewer_wrapper_invocations",
+                "test_commands",
+            }:
                 merged[list_key].extend(
                     _qualify_wp_item(item, eff_sid, raw_sid, ensure_sid=True)
                     for item in obs[list_key]
@@ -2137,9 +2801,25 @@ def _merge_wp_observed(primary_entries: list[tuple[str, dict[str, Any]]]) -> tup
                     _qualify_wp_item(item, eff_sid, raw_sid, ensure_sid=False)
                     for item in obs[list_key]
                 )
+        merged["reviewer_query_commands_filtered"] += int(obs.get("reviewer_query_commands_filtered") or 0)
         tc = obs["truncation_and_completeness"]
         merged["truncation_and_completeness"]["truncated_records"] += tc["truncated_records"]
         merged["truncation_and_completeness"]["malformed_lines"] += tc["malformed_lines"]
+        merged["truncation_and_completeness"]["untimestamped_events_excluded"] += int(tc.get("untimestamped_events_excluded") or 0)
+        merged["truncation_and_completeness"]["untimestamped_writes_excluded"] += int(tc.get("untimestamped_writes_excluded") or 0)
+        sess_cwd = str((tr.get("session") or {}).get("cwd") or "").strip() or None
+        merged["truncation_and_completeness"]["sessions"][eff_sid] = {
+            "raw_session_id": raw_sid or eff_sid,
+            "cwd": sess_cwd,
+            "terminal_status": str(tc.get("terminal_status") or "unknown"),
+            "has_truncated_output": bool(tc.get("has_truncated_output")),
+            "truncated_records": int(tc.get("truncated_records") or 0),
+            "malformed_lines": int(tc.get("malformed_lines") or 0),
+            "untimestamped_events_excluded": int(tc.get("untimestamped_events_excluded") or 0),
+            "untimestamped_writes_excluded": int(tc.get("untimestamped_writes_excluded") or 0),
+            "confirmed_write_count": len(obs.get("files_written") or []) + len(obs.get("shell_write_events") or []),
+            "write_issue_count": len(obs.get("write_evidence_issues") or []),
+        }
         if tc["has_truncated_output"]:
             any_trunc = True
         term_statuses.append(str(tc.get("terminal_status") or "unknown"))
@@ -2163,6 +2843,174 @@ def _merge_wp_observed(primary_entries: list[tuple[str, dict[str, Any]]]) -> tup
     return merged, merged_events, wp_term, any_trunc
 
 
+def _dedup_wp_token_usage(
+    disambiguated: list[tuple[str, dict[str, Any]]],
+    token_usage_by_session: list[dict[str, Any]],
+) -> None:
+    """Apply cross-trace response_id dedup and same-session overlap detection inside one WP analysis."""
+    global_seen_rids: dict[str, dict[str, int]] = {}
+    rid_participants: dict[str, set[int]] = {}
+    conflicted_rids: set[str] = set()
+    tc_spans_by_raw_sid: dict[str, list[tuple[int, Any, Any, Any, Any, Any, bool]]] = {}
+
+    for idx, (eff_sid, tr) in enumerate(disambiguated):
+        del eff_sid
+        sess = tr.get("session") or {}
+        entry = token_usage_by_session[idx]
+        u = entry["token_usage"]
+        raw_sid = str(sess.get("raw_session_id") or sess.get("session_id") or "").strip()
+        for crid in sess.get("_codex_conflicted_rids") or []:
+            if isinstance(crid, str) and crid:
+                conflicted_rids.add(crid)
+                rid_participants.setdefault(crid, set()).add(idx)
+
+        resp_records = sess.get("_codex_response_records")
+        missing_rids = 0
+        if isinstance(resp_records, list) and resp_records:
+            kept: list[dict[str, int]] = []
+            dups_removed = 0
+            conflicts = 0
+            for item in resp_records:
+                if not isinstance(item, dict):
+                    continue
+                rid = item.get("rid")
+                usage_d = item.get("usage")
+                if isinstance(rid, str) and rid:
+                    rid_participants.setdefault(rid, set()).add(idx)
+                if not isinstance(usage_d, dict):
+                    continue
+                if isinstance(rid, str) and rid:
+                    if rid in global_seen_rids:
+                        if global_seen_rids[rid] != usage_d:
+                            conflicts += 1
+                            conflicted_rids.add(rid)
+                        else:
+                            dups_removed += 1
+                        continue
+                    global_seen_rids[rid] = usage_d
+                    kept.append(usage_d)
+                else:
+                    missing_rids += 1
+                    kept.append(usage_d)
+            if dups_removed or conflicts:
+                if dups_removed:
+                    u["duplicate_responses_deduped"] = int(u.get("duplicate_responses_deduped") or 0) + dups_removed
+                    warns = list(u.get("warnings") or [])
+                    warns.append(f"Deduplicated {dups_removed} duplicate/replayed response_id(s) across traces.")
+                    u["warnings"] = warns
+                for k in ("input_tokens", "output_tokens", "cache_read_tokens", "reasoning_output_tokens"):
+                    vals = [r[k] for r in kept if k in r]
+                    if vals:
+                        u[k] = sum(vals)
+                    elif k in u and u[k] is not None:
+                        u[k] = 0
+                u["turns_with_usage"] = len(kept)
+                t_tot = int(u.get("turns_total") or 0)
+                if t_tot > 0:
+                    u["coverage_ratio"] = round(len(kept) / t_tot, 4)
+                if u.get("accounting") == "cumulative_session_total":
+                    u["accounting"] = "per_call_usage_sum"
+
+        win_meta = sess.get("window_applied") if isinstance(sess.get("window_applied"), dict) else None
+        ws_dt = parse_iso_utc_strict(win_meta.get("start_utc")) if win_meta else None
+        we_dt = parse_iso_utc_strict(win_meta.get("end_utc")) if win_meta else None
+
+        tc_span = sess.get("_codex_token_count_span")
+        if isinstance(tc_span, list) and len(tc_span) in {2, 3} and raw_sid and raw_sid != "unknown":
+            if len(tc_span) == 3:
+                b_dt = parse_iso_utc_strict(tc_span[0])
+                f_dt = parse_iso_utc_strict(tc_span[1])
+                e_dt = parse_iso_utc_strict(tc_span[2])
+            else:
+                b_dt = parse_iso_utc_strict(tc_span[0])
+                f_dt = b_dt
+                e_dt = parse_iso_utc_strict(tc_span[1])
+            if b_dt is not None and f_dt is not None and e_dt is not None:
+                tc_spans_by_raw_sid.setdefault(raw_sid, []).append((idx, b_dt, f_dt, e_dt, ws_dt, we_dt, True))
+        elif (
+            u.get("source_record_type") == "token_usage_record"
+            and (resp_records or int(u.get("turns_with_usage") or 0) > 0 or u.get("status") == "partial")
+            and raw_sid
+            and raw_sid != "unknown"
+        ):
+            needs_guard = (not resp_records) or (missing_rids > 0) or (u.get("status") == "partial" and u.get("reason") != "CONFLICTING_RESPONSE_ID_PAYLOAD")
+            if needs_guard or resp_records:
+                resp_dts = [
+                    parse_iso_utc_strict(r.get("ts"))
+                    for r in (resp_records or [])
+                    if isinstance(r, dict)
+                ]
+                ev_dts = [parse_iso_utc_strict(ev.get("timestamp_utc")) for ev in (tr.get("events") or [])]
+                dts = [d for d in (resp_dts + ev_dts) if d is not None]
+                if dts:
+                    mn, mx = min(dts), max(dts)
+                    tc_spans_by_raw_sid.setdefault(raw_sid, []).append((idx, mn, mn, mx, ws_dt, we_dt, needs_guard))
+                elif win_meta is not None:
+                    tc_spans_by_raw_sid.setdefault(raw_sid, []).append((idx, None, None, None, ws_dt, we_dt, needs_guard))
+
+    conflict_indices: set[int] = set()
+    for rid in conflicted_rids:
+        conflict_indices.update(rid_participants.get(rid, ()))
+    for c_idx in sorted(conflict_indices):
+        cu = token_usage_by_session[c_idx]["token_usage"]
+        cu["status"] = "partial"
+        cu["reason"] = "CONFLICTING_RESPONSE_ID_PAYLOAD"
+        cu["accounting"] = "conflicting_response_id_unattributed"
+        cu["input_tokens"] = None
+        cu["output_tokens"] = None
+        cu["cache_read_tokens"] = None
+        if "reasoning_output_tokens" in cu:
+            cu["reasoning_output_tokens"] = None
+        warns = list(cu.get("warnings") or [])
+        msg = "Cross-trace response_id payload conflict detected."
+        if msg not in warns:
+            warns.append(msg)
+        cu["warnings"] = warns
+
+    for raw_sid, intervals in tc_spans_by_raw_sid.items():
+        if len(intervals) < 2:
+            continue
+        for i in range(len(intervals)):
+            idx_a, b_a, f_a, e_a, ws_a, we_a, guard_a = intervals[i]
+            for j in range(i + 1, len(intervals)):
+                idx_b, b_b, f_b, e_b, ws_b, we_b, guard_b = intervals[j]
+                if not (guard_a or guard_b):
+                    continue
+                win_overlap = False
+                if (ws_a is not None or we_a is not None) and (ws_b is not None or we_b is not None):
+                    win_overlap = (
+                        (we_a is None or ws_b is None or ws_b < we_a)
+                        and (we_b is None or ws_a is None or ws_a < we_b)
+                    )
+                span_overlap = (
+                    b_a is not None
+                    and b_b is not None
+                    and e_a is not None
+                    and e_b is not None
+                    and (
+                        max(b_a, b_b) < min(e_a, e_b)
+                        or (f_a is not None and f_b is not None and max(f_a, f_b) <= min(e_a, e_b))
+                    )
+                )
+                if span_overlap or win_overlap:
+                    for target_idx in (idx_a, idx_b):
+                        tu = token_usage_by_session[target_idx]["token_usage"]
+                        tu["overlap_detected"] = True
+                        tu["status"] = "partial"
+                        tu["reason"] = "OVERLAPPING_WINDOWS_WITHOUT_RESPONSE_ID"
+                        tu["accounting"] = "overlap_unattributed"
+                        tu["input_tokens"] = None
+                        tu["output_tokens"] = None
+                        tu["cache_read_tokens"] = None
+                        if "reasoning_output_tokens" in tu:
+                            tu["reasoning_output_tokens"] = None
+                        warns = list(tu.get("warnings") or [])
+                        msg = f"Overlapping trace windows detected for raw_session_id '{raw_sid}' without unique response_id dedup."
+                        if msg not in warns:
+                            warns.append(msg)
+                        tu["warnings"] = warns
+
+
 def analyze_work_package(
     traces: list[dict[str, Any]],
     *,
@@ -2176,6 +3024,7 @@ def analyze_work_package(
     governance_mode: str = "auto",
     review_records: list[dict[str, Any]] | None = None,
     target_revision: str | None = None,
+    project_roots: list[Path] | None = None,
 ) -> dict[str, Any]:
     """Analyze a multi-session work package cohesively with sidecar isolation and review records."""
     wp_id = (work_package_id or "").strip()
@@ -2189,33 +3038,59 @@ def analyze_work_package(
     harnesses: list[str] = []
     token_usage_by_session: list[dict[str, Any]] = []
 
-    for eff_sid, tr in _disambiguate_wp_traces(traces):
+    disambiguated = _disambiguate_wp_traces(traces)
+    win_applied_list: list[dict[str, Any]] = []
+    for eff_sid, tr in disambiguated:
         sess = tr.get("session") or {}
         har = str(sess.get("harness") or "unknown")
         role_hint = sess.get("session_role_hint")
+        raw_sid = str(sess.get("raw_session_id") or sess.get("session_id") or "").strip() or eff_sid
+        w_meta = sess.get("window_applied")
+        if isinstance(w_meta, dict) and w_meta not in win_applied_list:
+            win_applied_list.append(w_meta)
         _append_unique(session_ids, eff_sid)
-        token_usage_by_session.append({
+        sess_tok_entry: dict[str, Any] = {
             "session_id": eff_sid,
+            "raw_session_id": raw_sid,
             "harness": har,
             "session_role_hint": role_hint,
             "token_usage": _normalize_token_usage(sess.get("token_usage")),
-        })
+        }
+        if sess.get("forked_from_id"):
+            sess_tok_entry["forked_from_id"] = sess.get("forked_from_id")
+        token_usage_by_session.append(sess_tok_entry)
         if role_hint == "auto_review_sidecar":
             excluded_sidecars.append(eff_sid)
         else:
             _append_unique(harnesses, har)
             primary_entries.append((eff_sid, tr))
 
+    _dedup_wp_token_usage(disambiguated, token_usage_by_session)
+
+    has_unwindowed = any(
+        not isinstance((tr.get("session") or {}).get("window_applied"), dict)
+        for _, tr in disambiguated
+    )
     declared_obj: dict[str, Any] = dict(declared) if declared else {"status": "unknown", "source": None, "catalog_schema": None, "profile_id": None}
     declared_obj["analytics_governance_mode"] = eff_mode
     declared_obj["checks_id"] = checks.get("checks_id") if checks is not None else None
     declared_obj["rule_ids"] = [c["id"] for c in checks.get("checks", [])] if checks is not None else []
+    if win_applied_list:
+        if len(win_applied_list) == 1 and not has_unwindowed:
+            declared_obj["window_applied"] = win_applied_list[0]
+        else:
+            declared_obj["window_applied"] = {
+                "boundary_semantics": "mixed_session_windows",
+                "session_windows": win_applied_list,
+                "includes_unwindowed_sessions": has_unwindowed,
+            }
 
     observed, merged_events, wp_term, any_trunc = _merge_wp_observed(primary_entries)
     reg = find_clock_regressed_sessions(
         list(merged_events)
         + list(observed.get("files_read") or [])
         + list(observed.get("files_written") or [])
+        + list(observed.get("shell_write_events") or [])
         + list(observed.get("agc_invocations") or [])
     )
     resolved = _build_resolved(
@@ -2245,7 +3120,18 @@ def analyze_work_package(
     suppress_b = corr_status == "task_mismatch" or (eff_mode != "native_md" and corr_status == "version_mismatch")
     if checks and not suppress_b:
         for chk in checks.get("checks", []):
-            opportunities.append(_evaluate_layer_b_check(chk, synth_trace, observed, resolved, analytics_mode=eff_mode, regressed_sessions=reg))
+            opportunities.append(
+                _evaluate_layer_b_check(
+                    chk,
+                    synth_trace,
+                    observed,
+                    resolved,
+                    analytics_mode=eff_mode,
+                    regressed_sessions=reg,
+                    project_roots=project_roots,
+                    is_work_package=True,
+                )
+            )
 
     assessments, opportunities, rr_conflicts = assess_work_package_review_records(
         list(review_records or []),
@@ -2353,6 +3239,25 @@ def _tok_val(val: Any) -> str:
     return str(val) if isinstance(val, int) and not isinstance(val, bool) else "unknown"
 
 
+def _format_token_usage_details(u: dict[str, Any]) -> str:
+    parts: list[str] = []
+    if u.get("accounting"):
+        parts.append(f"accounting={u['accounting']}")
+    if u.get("source_record_type"):
+        parts.append(f"source_record_type={u['source_record_type']}")
+    if u.get("reason"):
+        parts.append(f"reason={u['reason']}")
+    if u.get("overlap_detected"):
+        parts.append("overlap_detected=true")
+    if u.get("counter_resets_detected"):
+        parts.append(f"resets={u['counter_resets_detected']}")
+    if u.get("duplicate_responses_deduped"):
+        parts.append(f"deduped={u['duplicate_responses_deduped']}")
+    if u.get("checkpoint_turns_excluded"):
+        parts.append(f"excludes {u['checkpoint_turns_excluded']} checkpoint turns")
+    return ", ".join(parts) if parts else "native_log_metadata"
+
+
 def _format_token_usage_line(report: dict[str, Any]) -> str:
     by_sess = report.get("token_usage_by_session")
     if isinstance(by_sess, list) and by_sess:
@@ -2361,30 +3266,40 @@ def _format_token_usage_line(report: dict[str, Any]) -> str:
             sid = item.get("session_id") or "unknown"
             har = item.get("harness") or "unknown"
             u = item.get("token_usage") or {}
-            if u.get("status") == "observed":
+            st = u.get("status")
+            details = _format_token_usage_details(u)
+            if st == "observed":
                 lines.append(
                     f"  - `{sid}` (`{har}`): `input={_tok_val(u.get('input_tokens'))}`, "
                     f"`output={_tok_val(u.get('output_tokens'))}`, "
-                    f"`cache_read={_tok_val(u.get('cache_read_tokens'))}` (`accounting={u.get('accounting') or 'native_log_metadata'}`)"
+                    f"`cache_read={_tok_val(u.get('cache_read_tokens'))}` (`{details}`)"
+                )
+            elif st == "partial":
+                lines.append(
+                    f"  - `{sid}` (`{har}`): **`PARTIAL`** "
+                    f"`input={_tok_val(u.get('input_tokens'))}`, "
+                    f"`output={_tok_val(u.get('output_tokens'))}`, "
+                    f"`cache_read={_tok_val(u.get('cache_read_tokens'))}` (`{details}`)"
                 )
             else:
-                lines.append(f"  - `{sid}` (`{har}`): `UNKNOWN` (not present in trace)")
+                extra = f" (`{details}`)" if (u.get("reason") or u.get("overlap_detected")) else " (not present in trace)"
+                lines.append(f"  - `{sid}` (`{har}`): `UNKNOWN`{extra}")
         return "\n".join(lines)
     usage = (report.get("observed") or {}).get("token_usage") or {}
-    if usage.get("status") == "observed":
+    st = usage.get("status")
+    if st in {"observed", "partial"}:
         turns_w = usage.get("turns_with_usage") or 0
         turns_t = usage.get("turns_total") or 0
         cov = usage.get("coverage_ratio")
         cov_str = f"{turns_w}/{turns_t} ({cov})" if turns_t else f"{turns_w} turns"
-        cp_excl = usage.get("checkpoint_turns_excluded") or 0
-        cp_note = f", excludes {cp_excl} checkpoint turns" if cp_excl else ""
-        acct = usage.get("accounting") or "native_log_metadata"
+        details = _format_token_usage_details(usage)
+        prefix = "**PARTIAL** " if st == "partial" else ""
         return (
-            f"- **Token Usage (Session API Total, NOT AGC Overhead):** "
+            f"- **Token Usage (Session API Total, NOT AGC Overhead):** {prefix}"
             f"`input={_tok_val(usage.get('input_tokens'))}`, "
             f"`output={_tok_val(usage.get('output_tokens'))}`, "
             f"`cache_read={_tok_val(usage.get('cache_read_tokens'))}`, "
-            f"`coverage={cov_str}` (`accounting={acct}`, `source={usage.get('source')}`{cp_note})"
+            f"`coverage={cov_str}` (`{details}`, `source={usage.get('source')}`)"
         )
     return "- **Token Usage (Session API Total, NOT AGC Overhead):** `UNKNOWN` (not present in trace)"
 
@@ -2434,9 +3349,31 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         f"- **Task ID:** `{task_label}`",
         f"- **Harnesses:** `{harness_label}` | **Analytics Governance Mode:** `{declared.get('analytics_governance_mode', 'agc')}`",
         f"- **Declared Correlation:** `{declared.get('correlation_status', 'unknown')}` | **State Verified:** `{resolved.get('state_verified', False)}` | **Authorization/PASS:** `{resolved.get('is_authorization_or_pass', False)}`",
+    ]
+    if declared.get("window_applied"):
+        wa = declared["window_applied"]
+        if wa.get("boundary_semantics") == "mixed_session_windows" and isinstance(wa.get("session_windows"), list):
+            parts = [
+                f"{sw.get('start_utc') or '-inf'} .. {sw.get('end_utc') or '+inf'}"
+                for sw in wa["session_windows"]
+                if isinstance(sw, dict)
+            ]
+            unwin_suffix = "; unwindowed" if wa.get("includes_unwindowed_sessions") else ""
+            lines.append(
+                f"- **Time Window Applied (`mixed_session_windows`):** "
+                f"`{'; '.join(parts)}{unwin_suffix}` "
+                f"(applies to `workflow_events, token_usage`)"
+            )
+        else:
+            lines.append(
+                f"- **Time Window Applied (`{wa.get('boundary_semantics')}`):** "
+                f"`{wa.get('start_utc') or '-inf'} .. {wa.get('end_utc') or '+inf'}` "
+                f"(applies to `{', '.join(wa.get('applies_to') or [])}`)"
+            )
+    lines.extend([
         f"- **Counts:** `Total={counts.get('total', 0)}`, `A={counts.get('A', 0)}` (`E={counts.get('E', 0)}`, `M={counts.get('M', 0)}`, `U={counts.get('U', 0)}`), `NA={counts.get('NA', 0)}`, `AU={counts.get('AU', 0)}`",
         f"- **Rates:** `Execution={metrics.get('confirmed_execution_rate')}`, `Miss={metrics.get('confirmed_miss_rate')}`, `Unknown={metrics.get('unknown_rate')}`, `Coverage={metrics.get('evidence_coverage_rate')}`",
-    ]
+    ])
     if breakdown:
         lines.append(
             f"- **Execution Breakdown (Partition of A={counts.get('A', 0)}):** "

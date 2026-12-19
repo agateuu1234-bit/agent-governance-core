@@ -29,7 +29,7 @@ from .config_adapter import (
     verify_adapter,
 )
 from .resolver import AgcBlockedError, discover_skills, load_catalog, load_state, normalize_harness, parse_source_roots, resolve_task
-from .trace_adapter import load_trace, write_trace
+from .trace_adapter import load_trace, strip_internal_trace_fields, write_trace
 from .skills_manager import (
     adopt_skill,
     inspect_skill,
@@ -202,6 +202,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--harness", default=None, help="Optional harness hint (antigravity|codex).")
     p_tr.add_argument("--format", choices=_trace_fmts, default="auto", help="Explicit log format or auto.")
     p_tr.add_argument("--redact-paths", action="store_true", help="Replace local home directory prefixes with <HOME>.")
+    p_tr.add_argument("--window-start", default=None, help="Inclusive UTC ISO-8601 window start timestamp.")
+    p_tr.add_argument("--window-end", default=None, help="Exclusive UTC ISO-8601 window end timestamp.")
     p_tr.add_argument("--output", type=Path, default=None, help="Optional JSON output file path.")
 
     p_an = sub.add_parser("analyze", help="Run offline governance adherence analytics on local agent trace(s).")
@@ -227,6 +229,9 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_an.add_argument("--target-revision", default=None, help="Expected target revision SHA for work-package review alignment.")
     p_an.add_argument("--redact-paths", action="store_true", help="Replace local home directory prefixes with <HOME>.")
+    p_an.add_argument("--project-root", action="append", type=Path, default=[], help="Project/worktree root path for scoped write/completion checks (repeatable).")
+    p_an.add_argument("--window-start", default=None, help="Inclusive UTC ISO-8601 window start timestamp.")
+    p_an.add_argument("--window-end", default=None, help="Exclusive UTC ISO-8601 window end timestamp.")
     p_an.add_argument("--output", type=Path, default=None, help="Optional output file path.")
     return p
 
@@ -385,10 +390,13 @@ def _run_trace_cmd(args: argparse.Namespace) -> int:
         harness=args.harness,
         fmt=args.format,
         redact_paths=bool(args.redact_paths),
+        window_start=args.window_start,
+        window_end=args.window_end,
     )
+    clean_payload = strip_internal_trace_fields(payload)
     if args.output is not None:
-        write_trace(payload, args.output)
-    return _emit(payload, 0)
+        write_trace(clean_payload, args.output)
+    return _emit(clean_payload, 0)
 
 
 def _run_analyze_cmd(
@@ -400,9 +408,17 @@ def _run_analyze_cmd(
     checks = load_checkpack(args.checks) if args.checks is not None else None
     declared = _build_declared_context(lib_res, roots, profile_path)
     traces = [
-        load_trace(inp, harness=args.harness, fmt=args.format, redact_paths=bool(args.redact_paths))
+        load_trace(
+            inp,
+            harness=args.harness,
+            fmt=args.format,
+            redact_paths=bool(args.redact_paths),
+            window_start=args.window_start,
+            window_end=args.window_end,
+        )
         for inp in args.input
     ]
+    project_roots = [Path(p).resolve() for p in (args.project_root or [])] or None
     if args.work_package:
         review_records: list[dict[str, Any]] | None = None
         if args.review_record:
@@ -421,6 +437,7 @@ def _run_analyze_cmd(
             governance_mode=args.governance_mode,
             review_records=review_records,
             target_revision=args.target_revision,
+            project_roots=project_roots,
         )
     else:
         reports = [
@@ -433,6 +450,7 @@ def _run_analyze_cmd(
                 roots=roots or None,
                 profile_path=profile_path,
                 governance_mode=args.governance_mode,
+                project_roots=project_roots,
             )
             for tr in traces
         ]
