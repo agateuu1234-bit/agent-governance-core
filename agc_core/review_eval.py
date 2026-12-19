@@ -186,10 +186,18 @@ def has_unverified_shell_exit(
         if command.startswith("&&", i):
             i += 2
             continue
-        if ch in ";\n\r|&#()`" or command.startswith("$(", i) or command.startswith("<<", i):
+        if ch in ";\n\r|&#()`!" or command.startswith("$(", i) or command.startswith("<<", i):
             return True
         i += 1
-    return in_sq or in_dq or esc
+    if in_sq or in_dq or esc:
+        return True
+    for seg, _ in _split_top_level_delims(command, ("&&",)):
+        tokens = seg.split()
+        while tokens and (_ENV_ASSIGN_RE.match(tokens[0]) or Path(tokens[0]).name == "env"):
+            tokens = tokens[1:]
+        if tokens and Path(tokens[0]).name.lower() in {"sh", "bash", "zsh", "dash", "ksh"}:
+            return True
+    return False
 
 
 has_unverified_pipeline_exit = has_unverified_shell_exit
@@ -911,54 +919,63 @@ def _is_md_table_separator(line: str, expected_cols: int) -> bool:
 def _parse_markdown_review_tables(lines: list[str], source_label: str) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
     idx = 0
-    while idx + 1 < len(lines):
+    while idx < len(lines):
         hdr_line = lines[idx].strip()
-        sep_line = lines[idx + 1].strip()
         headers = [h.lower() for h in _split_md_table_row(hdr_line)] if "|" in hdr_line else []
-        if headers and _is_md_table_separator(sep_line, len(headers)):
-            is_rev_tbl = any(_is_stage_column_header(h) for h in headers) and any(
-                any(k in h for k in ("outcome", "result", "结论", "结果")) for h in headers
-            )
-            j = idx + 2
-            tbl_rows = 0
-            while j < len(lines) and lines[j].strip():
-                line_j = lines[j]
-                if "|" not in line_j:
-                    s_j = line_j.strip()
-                    is_md_break = bool(re.match(r"^#{1,6}(?:\s|$)|^(?:`{3,}|~{3,})", s_j))
-                    if is_rev_tbl and not is_md_break:
-                        raise AgcBlockedError(
-                            "CORRUPT_REVIEW_RECORD",
-                            detail=f"Malformed Markdown review table row missing '|' in {source_label}:{j + 1}",
-                        )
-                    break
-                if is_rev_tbl:
-                    cells = _split_md_table_row(lines[j])
-                    if len(cells) != len(headers):
-                        raise AgcBlockedError("CORRUPT_REVIEW_RECORD", detail=f"Malformed Markdown review table row in {source_label}:{j + 1}")
-                    row: dict[str, Any] = {}
-                    for h, val in zip(headers, cells):
-                        if "revision" in h or "sha" in h:
-                            row["reviewed_revision"] = val
-                        elif "reviewer" in h:
-                            row["reviewer_requested"] = val
-                        elif any(k in h for k in ("tier", "等级")):
-                            row["tier_or_type"] = val
-                        elif any(k in h for k in ("outcome", "result", "结论", "结果", "轮次")):
-                            row["outcome"] = val
-                            row.setdefault("rounds", val)
-                        elif "timestamp" in h or "time" in h:
-                            row["record_timestamp"] = val
-                        elif _is_stage_column_header(h):
-                            row["review"] = val
-                    records.append(_normalize_record_dict(row, source_label=source_label, line_ref=j + 1))
-                    tbl_rows += 1
-                j += 1
-            if is_rev_tbl and tbl_rows == 0:
-                raise AgcBlockedError("CORRUPT_REVIEW_RECORD", detail=f"Empty Markdown review table at {source_label}:{idx + 1}")
-            idx = j
+        is_rev_hdr = (
+            len(headers) >= 2
+            and any(_is_stage_column_header(h) for h in headers)
+            and any(any(k in h for k in ("outcome", "result", "结论", "结果")) for h in headers)
+        )
+        sep_line = lines[idx + 1].strip() if idx + 1 < len(lines) else ""
+        if not (headers and idx + 1 < len(lines) and _is_md_table_separator(sep_line, len(headers))):
+            if is_rev_hdr:
+                raise AgcBlockedError(
+                    "CORRUPT_REVIEW_RECORD",
+                    detail=f"Malformed Markdown review table missing valid separator at {source_label}:{idx + 1}",
+                )
+            idx += 1
             continue
-        idx += 1
+
+        is_rev_tbl = is_rev_hdr
+        j = idx + 2
+        tbl_rows = 0
+        while j < len(lines) and lines[j].strip():
+            line_j = lines[j]
+            if "|" not in line_j:
+                s_j = line_j.strip()
+                is_md_break = bool(re.match(r"^#{1,6}(?:\s|$)|^(?:`{3,}|~{3,})", s_j))
+                if is_rev_tbl and not is_md_break:
+                    raise AgcBlockedError(
+                        "CORRUPT_REVIEW_RECORD",
+                        detail=f"Malformed Markdown review table row missing '|' in {source_label}:{j + 1}",
+                    )
+                break
+            if is_rev_tbl:
+                cells = _split_md_table_row(lines[j])
+                if len(cells) != len(headers):
+                    raise AgcBlockedError("CORRUPT_REVIEW_RECORD", detail=f"Malformed Markdown review table row in {source_label}:{j + 1}")
+                row: dict[str, Any] = {}
+                for h, val in zip(headers, cells):
+                    if "revision" in h or "sha" in h:
+                        row["reviewed_revision"] = val
+                    elif "reviewer" in h:
+                        row["reviewer_requested"] = val
+                    elif any(k in h for k in ("tier", "等级")):
+                        row["tier_or_type"] = val
+                    elif any(k in h for k in ("outcome", "result", "结论", "结果", "轮次")):
+                        row["outcome"] = val
+                        row.setdefault("rounds", val)
+                    elif "timestamp" in h or "time" in h:
+                        row["record_timestamp"] = val
+                    elif _is_stage_column_header(h):
+                        row["review"] = val
+                records.append(_normalize_record_dict(row, source_label=source_label, line_ref=j + 1))
+                tbl_rows += 1
+            j += 1
+        if is_rev_tbl and tbl_rows == 0:
+            raise AgcBlockedError("CORRUPT_REVIEW_RECORD", detail=f"Empty Markdown review table at {source_label}:{idx + 1}")
+        idx = j
     return records
 
 

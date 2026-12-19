@@ -240,6 +240,8 @@ class Phase2AObservabilityTests(unittest.TestCase):
             ("omp --model x --print || true", "silenced"),
             ("omp --model x --print || true", "Verdict: PASS"),
             ("omp --model x --print || true", "Verdict: CHANGES_REQUIRED"),
+            ("! omp --model x --print", "Verdict: PASS"),
+            ("bash -c 'omp --model x --print || true'", "Verdict: PASS"),
         ):
             r_wrap = _eval_layer_b_command_match(
                 check,
@@ -392,6 +394,10 @@ class Phase2AObservabilityTests(unittest.TestCase):
             "set positional -e; pytest -q; true",
             "# note; set -e\npytest -q; true",
             "(pytest -q); true",
+            "! pytest -q",
+            "cd /repo && ! pytest -q",
+            "bash -c 'pytest -q; true'",
+            "sh -c 'pytest -q'",
         ):
             rep_u = analyze_trace(_trace([
                 _ev(1, tool_name="write_file", target_path="/repo/a.py"),
@@ -1070,6 +1076,8 @@ class Phase2AObservabilityTests(unittest.TestCase):
             ("bare_review_missing_outcome.md", b"Review: Pre-PR\n| Pre-PR | BLOCKED |\n\nOutcome: PASS\n"),
             ("kv_incomplete.md", b"Review: Pre-PR / abc1234\nTier/type: L2\n"),
             ("empty_tbl.md", b"| Gate | Outcome |\n| --- | --- |\n"),
+            ("kv_plus_bad_sep.md", b"Review: Pre-PR\nOutcome: PASS\n\nGate | Outcome\n--- | x\nSpec | BLOCKED\n"),
+            ("kv_plus_missing_sep.md", b"Review: Pre-PR\nOutcome: PASS\n\nGate | Outcome\nSpec | BLOCKED\n"),
             ("bad_md_row_nopipe.md", b"Review: Pre-PR / abc1234\nOutcome: PASS\n\nGate | Outcome\n--- | ---\nPre-PR | PASS\nSpec | \n"),
             ("kv_plus_bad_tbl.md", b"Review: Pre-PR / abc1234\nOutcome: PASS\n\n| Gate | Outcome |\n| --- | --- |\n| Spec | |\n"),
             ("bad_utf8.md", b"\xff\xfe"),
