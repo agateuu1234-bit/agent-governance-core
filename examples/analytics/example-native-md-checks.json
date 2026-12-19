@@ -54,7 +54,8 @@
       },
       "evidence_rule": {
         "kind": "command_match",
-        "command_regex": "\\b(?:unittest|pytest|swift\\s+test|xcodebuild)\\b",
+        "command_regex": "(?:^|(?:&&|[;\\n|])\\s*)(?:[A-Za-z_][A-Za-z0-9_]*=\\S+\\s+)*(?:(?:\\S*/)?python3?(?:\\.\\d+)?\\s+(?:-[A-Za-z]+\\s+)*-m\\s+(?:unittest|pytest)|(?:\\S*/)?pytest|(?:\\S*/)?swift\\s+test|(?:\\S*/)?xcodebuild\\b[^;\\n|&]*?(?<=\\s)(?:test|test-without-building)(?=\\s|$))\\b",
+        "exclude_command_regex": "(?:^|\\s)(?:--collect-only|--co|--list-tests|-list|-showsdks|-showdestinations|-showbuildsettings|--help|-h|--version|-version)(?=\\s|$)",
         "require_exit_zero": true,
         "require_after_last_write": true
       }

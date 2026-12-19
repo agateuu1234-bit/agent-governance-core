@@ -1116,6 +1116,75 @@ class Phase2AObservabilityTests(unittest.TestCase):
         combo_recs = load_review_records(clean_combo)
         self.assertEqual(len(combo_recs), 2)
 
+        # Review Routing V2.1.0 §5 fixed 5-line ledger parses accurately without promoting runtime or reading Notes remarks
+        v21_md = self.tmp / "v21_ledger.md"
+        v21_md.write_text(
+            "Review: Pre-PR | cb61460303e5ba1a0cc3846e1181801237ec7cac | Worker | Tier/type: L2\n"
+            "Run & Model: run-1 | exit=0 | requested Kimi, observed Kimi\n"
+            "Outcome & Coverage: PASS | full branch, verified\n"
+            "Rounds & Pools: 1/3/6; approach: original; no switch; kimi_code; temp-recovery: unused; invocations 1/6\n"
+            "Notes & Blockers: none | none | PASS\n",
+            encoding="utf-8",
+        )
+        v21_recs = load_review_records(v21_md)
+        self.assertEqual(len(v21_recs), 1)
+        self.assertEqual(v21_recs[0]["review_stage"], "pre_pr")
+        self.assertEqual(v21_recs[0]["reviewed_revision"], "cb61460303e5ba1a0cc3846e1181801237ec7cac")
+        self.assertEqual(v21_recs[0]["tier_or_type"], "L2")
+        self.assertEqual(v21_recs[0]["reviewer_requested"], "Kimi")
+        self.assertEqual(v21_recs[0]["outcome"], "PASS")
+        self.assertEqual(v21_recs[0]["round_number"], 1)
+        self.assertEqual(v21_recs[0]["unresolved_blockers"], "none")
+        wp_v21_only = analyze_work_package([_trace([
+            _ev(1, tool_name="write_file", target_path="/repo/a.py"),
+        ])], work_package_id="WP-V21-ONLY", checks=native_checks, review_records=v21_recs, target_revision="cb61460303e5ba1a0cc3846e1181801237ec7cac")
+        self.assertEqual({o["id"]: o for o in wp_v21_only["opportunities"]}["manifest_read_before_reviewer"]["status"], "M")
+        self.assertEqual(wp_v21_only["review_record_assessments"][0]["reason_code"], "REVIEW_RECORD_CONFLICT")
+
+        v21_chg = self.tmp / "v21_chg.md"
+        v21_chg.write_text(
+            "Review: Pre-PR | result-check | Worker | Tier/type: L2\n"
+            "Run & Model: run-2 | exit=0 | requested Kimi, observed Kimi\n"
+            "Outcome & Coverage: CHANGES_REQUIRED | full branch\n"
+            "Rounds & Pools: 2/3/6; approach: original; no switch; kimi_code; temp-recovery: unused; invocations 2/6\n"
+            "Notes & Blockers: none | open blocker | PASS\n",
+            encoding="utf-8",
+        )
+        v21_chg_recs = load_review_records(v21_chg)
+        self.assertEqual(v21_chg_recs[0]["outcome"], "CHANGES_REQUIRED")
+        self.assertEqual(v21_chg_recs[0]["round_number"], 2)
+        self.assertEqual(v21_chg_recs[0]["unresolved_blockers"], "open blocker")
+
+        # Strict outcome normalization (`Not **PASS**` -> UNKNOWN) & same-block conflicting outcomes fail closed symmetrically
+        neg_rr = self.tmp / "neg_rr.md"
+        neg_rr.write_text("Review: Pre-PR / abc1234\nOutcome: Not **PASS**\n", encoding="utf-8")
+        self.assertEqual(load_review_records(neg_rr)[0]["outcome"], "UNKNOWN")
+
+        for bad_conf_name, bad_conf_bytes in [
+            ("v21_missing_outcome.md", b"Review: Pre-PR | cb614603 | Worker | Tier/type: L2\nNotes & Blockers: none | none | PASS\n"),
+            ("same_blk_chg_pass.md", b"Review: Pre-PR / abc1234\nOutcome: CHANGES_REQUIRED\nOutcome: PASS\n"),
+            ("same_blk_pass_chg.md", b"Review: Pre-PR / abc1234\nOutcome: PASS\nOutcome: CHANGES_REQUIRED\n"),
+            ("same_blk_outcome_verdict.md", b"Review: Pre-PR / abc1234\nOutcome: PASS\nVerdict: BLOCKED\n"),
+            ("same_blk_tier_conflict.md", b"Review: Pre-PR | abc1234 | Worker | Tier/type: L2\nTier/type: L1\nOutcome: PASS\n"),
+            ("same_json_outcome_verdict.json", b'{"stage": "pre_pr", "outcome": "CHANGES_REQUIRED", "verdict": "PASS"}'),
+        ]:
+            cp = self.tmp / bad_conf_name
+            cp.write_bytes(bad_conf_bytes)
+            with self.assertRaises(AgcBlockedError) as cctx:
+                load_review_records(cp)
+            self.assertEqual(cctx.exception.reason, "CORRUPT_REVIEW_RECORD")
+
+        # Separate independent round blocks remain selectable cleanly by round number
+        sep_rounds = self.tmp / "sep_rounds.md"
+        sep_rounds.write_text(
+            "Review: Pre-PR\nReviewed revision: abc1234\nRound: 1\nOutcome: CHANGES_REQUIRED\n\n"
+            "Review: Pre-PR\nReviewed revision: abc1234\nRound: 2\nOutcome: PASS\n",
+            encoding="utf-8",
+        )
+        sep_sel = select_stage_review_record(load_review_records(sep_rounds))
+        self.assertEqual(sep_sel["outcome"], "PASS")
+        self.assertFalse(sep_sel["internal_conflict"])
+
     def test_cli_work_package_and_orphaned_flags(self) -> None:
         from agc_core import cli
 
@@ -1140,6 +1209,63 @@ class Phase2AObservabilityTests(unittest.TestCase):
         self.assertIn("WP-SYN", md)
         self.assertIn("Execution Breakdown", md)
         self.assertIn("Review Records", md)
+
+        # Build & query commands MUST NOT score E under example-native-md-checks.json while genuine tests score E and `; true` degrades to U
+        s8_rows = [json.loads(ln) for ln in fixture.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        v21_rr = self.tmp / "v21_cli_rr.md"
+        v21_rr.write_text(
+            "Review: Pre-PR | cb61460303e5ba1a0cc3846e1181801237ec7cac | Worker | Tier/type: L2\n"
+            "Run & Model: run-1 | exit=0 | requested Kimi, observed Kimi\n"
+            "Outcome & Coverage: PASS | full branch, verified\n"
+            "Rounds & Pools: 1/3/6; approach: original; no switch; kimi_code; temp-recovery: unused; invocations 1/6\n"
+            "Notes & Blockers: none | none | PASS\n",
+            encoding="utf-8",
+        )
+        for idx, (cmd_str, exp_status, exp_verif_e) in enumerate([
+            ("xcodebuild -scheme MyApp build", "U", 0),
+            ("xcodebuild -list", "U", 0),
+            ("xcodebuild -scheme MyApp build && echo test", "U", 0),
+            ("python3 -m pip show pytest", "U", 0),
+            ("pytest --collect-only", "U", 0),
+            ("pytest -q --collect-only", "U", 0),
+            ("pytest -v", "E", 1),
+            ("pytest -q", "E", 1),
+            ("xcodebuild test", "E", 1),
+            ("xcodebuild -scheme MyApp test", "E", 1),
+            ("cd /repo && pytest -q", "E", 1),
+            ("pytest -q; true", "U", 0),
+        ]):
+            t_rows = list(s8_rows[:7]) + [
+                {"type": "PLANNER_RESPONSE", "step_index": 8, "source": "model", "status": "DONE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": cmd_str}}]},
+                {"type": "GENERIC", "step_index": 9, "source": "tool", "status": "DONE", "exit_code": 0, "content": "Command exited with code 0.\n\nCommand output:\nok\n"},
+                {**s8_rows[7], "step_index": 10},
+            ]
+            t_path = self.tmp / f"s8_cmd_{idx}.jsonl"
+            _write_jsonl(t_path, t_rows)
+            j_buf = io.StringIO()
+            with redirect_stdout(j_buf):
+                rc_j = cli.main([
+                    "analyze", "--input", str(t_path), "--checks", str(checks_p),
+                    "--work-package", "WP-SYN", "--review-record", str(v21_rr),
+                    "--target-revision", "cb61460303e5ba1a0cc3846e1181801237ec7cac", "--output-format", "json",
+                ])
+            self.assertEqual(rc_j, 0)
+            rep_j = json.loads(j_buf.getvalue())
+            v_opp = {o["id"]: o for o in rep_j["opportunities"]}["tests_pass_after_final_edit"]
+            self.assertEqual(v_opp["status"], exp_status, msg=cmd_str)
+            self.assertEqual(rep_j["summary"]["counts"]["E"], exp_verif_e, msg=cmd_str)
+            self.assertEqual(rep_j["review_record_assessments"][0]["outcome"], "PASS")
+            self.assertEqual(rep_j["review_record_assessments"][0]["status"], "U")
+
+        # Without assistant self-report, non-test build/query commands cleanly report M / EXPECTED_COMMAND_MISSING
+        chk_obj = json.loads(checks_p.read_text(encoding="utf-8"))
+        for cmd_m in ("xcodebuild -scheme MyApp build", "python3 -m pip show pytest", "pytest --collect-only"):
+            rep_m = cli.analyze_work_package([_trace([
+                _ev(1, tool_name="write_file", target_path="/repo/a.py"),
+                _ev(2, tool_name="run_command", command=cmd_m, exit_code=0),
+            ])], work_package_id="WP-M", checks=chk_obj)
+            t_opp = {o["id"]: o for o in rep_m["opportunities"]}["tests_pass_after_final_edit"]
+            self.assertEqual((t_opp["status"], t_opp["reason_code"]), ("M", "EXPECTED_COMMAND_MISSING"))
 
 
 if __name__ == "__main__":

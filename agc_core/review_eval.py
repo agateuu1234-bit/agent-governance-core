@@ -21,7 +21,7 @@ _TOOL_PREFLIGHT_FLAGS = frozenset({"--version", "-version", "--help", "-h", "-sh
 _REVIEW_EXEC_FLAG_TOKENS = frozenset({"--print", "-p", "--mode", "--agent", "--model", "-m"})
 _REVIEW_EXEC_FLAG_PREFIXES = ("--mode=", "--agent=", "--model=")
 
-_KV_LINE_RE = re.compile(r"^\s*([A-Za-z][A-Za-z0-9 _/\-]+?)\s*:\s*(.+?)\s*$")
+_KV_LINE_RE = re.compile(r"^\s*([A-Za-z][A-Za-z0-9 _/&-]+?)\s*:\s*(.+?)\s*$")
 _KV_KEY_MAP = {
     "review": "review",
     "stage": "review",
@@ -31,6 +31,10 @@ _KV_KEY_MAP = {
     "runtime observed": "runtime_observed",
     "outcome": "outcome",
     "verdict": "outcome",
+    "run & model": "run_and_model",
+    "outcome & coverage": "outcome_and_coverage",
+    "rounds & pools": "rounds_and_pools",
+    "notes & blockers": "notes_and_blockers",
     "rounds": "rounds",
     "round": "round_number",
     "timestamp": "record_timestamp",
@@ -235,8 +239,23 @@ def _segment_is_preflight(seg: str, *, include_test_tools: bool = False) -> bool
             rest = tokens[1:]
         if prog == "swift" and rest and rest[0] == "test":
             rest = rest[1:]
-        if prog in {"pytest", "unittest", "swift", "xcodebuild"}:
-            return bool(rest) and all(tok in _TOOL_PREFLIGHT_FLAGS for tok in rest)
+        if prog == "pytest":
+            return bool(rest) and (
+                all(tok in _TOOL_PREFLIGHT_FLAGS for tok in rest)
+                or any(tok in {"--collect-only", "--co", "--version", "--help", "-h", "--fixtures", "--markers"} for tok in rest)
+            )
+        if prog == "unittest":
+            return bool(rest) and any(tok in {"--help", "-h"} for tok in rest)
+        if prog == "swift":
+            return bool(rest) and (
+                all(tok in _TOOL_PREFLIGHT_FLAGS for tok in rest)
+                or any(tok in {"--list-tests", "--help", "-h", "--version"} for tok in rest)
+            )
+        if prog == "xcodebuild":
+            return bool(rest) and (
+                all(tok in _TOOL_PREFLIGHT_FLAGS for tok in rest)
+                or any(tok in {"-version", "--version", "-help", "--help", "-showsdks", "-list", "-showdestinations", "-showbuildsettings"} for tok in rest)
+            )
     return False
 
 
@@ -755,10 +774,9 @@ def normalize_review_stage(label: str | None) -> str:
 
 
 def _normalize_outcome(raw: Any) -> str:
-    txt = str(raw or "").upper()
-    for cand in ("CHANGES_REQUIRED", "INSUFFICIENT", "BLOCKED", "PASS"):
-        if re.search(rf"(?<![A-Z0-9_]){cand}(?![A-Z0-9_])", txt):
-            return cand
+    cleaned = _clean_verdict_value(str(raw or "")).upper()
+    if cleaned in _VALID_RECORD_OUTCOMES:
+        return cleaned
     return "UNKNOWN"
 
 
@@ -774,7 +792,10 @@ def _extract_round_num(raw: Any) -> int | None:
         return raw
     if not raw:
         return None
-    m = _ROUND_RE.search(str(raw))
+    s = str(raw).strip()
+    if s.isdigit():
+        return int(s)
+    m = _ROUND_RE.search(s)
     if not m:
         return None
     val = m.group(1) or m.group(2) or m.group(3)
@@ -802,6 +823,9 @@ def _normalize_record_dict(raw: dict[str, Any], *, source_label: str, line_ref: 
     norm_stage_input = _pick_str_field(raw, ("review_stage",), source_label=source_label, line_ref=line_ref, field_name="review_stage") or raw_stage
     raw_outcome = _pick_str_field(raw, ("outcome", "verdict"), source_label=source_label, line_ref=line_ref, field_name="outcome", required=True)
     assert raw_outcome is not None
+    if isinstance(raw.get("outcome"), str) and isinstance(raw.get("verdict"), str):
+        if _normalize_outcome(raw["outcome"]) != _normalize_outcome(raw["verdict"]):
+            raise AgcBlockedError("CORRUPT_REVIEW_RECORD", detail=f"Conflicting outcome and verdict in {source_label}:{line_ref}")
     stage = normalize_review_stage(norm_stage_input)
     rev_raw = _pick_str_field(raw, ("reviewed_revision", "revision", "sha"), source_label=source_label, line_ref=line_ref, field_name="reviewed_revision")
     rev = _extract_sha(rev_raw or raw_stage)
@@ -849,6 +873,77 @@ def _normalize_record_dict(raw: dict[str, Any], *, source_label: str, line_ref: 
     }
 
 
+def _set_checked_kv_field(cur: dict[str, Any], key: str, value: str, *, source_label: str, ln: int) -> None:
+    if key == "outcome":
+        if "outcome" in cur and _normalize_outcome(cur["outcome"]) != _normalize_outcome(value):
+            raise AgcBlockedError("CORRUPT_REVIEW_RECORD", detail=f"Conflicting outcomes in same review block at {source_label}:{ln}")
+        cur["outcome"] = value
+        return
+    if key in cur and str(cur[key]).strip().lower() != value.strip().lower():
+        raise AgcBlockedError("CORRUPT_REVIEW_RECORD", detail=f"Conflicting '{key}' values in same review block at {source_label}:{ln}")
+    cur[key] = value
+
+
+def _apply_routing_kv_field(
+    cur: dict[str, Any],
+    *,
+    mapped: str,
+    raw_val: str,
+    source_label: str,
+    ln: int,
+) -> None:
+    if mapped == "review":
+        if "|" not in raw_val:
+            cur["review"] = raw_val
+            return
+        parts = [p.strip() for p in raw_val.split("|")]
+        if not parts[0]:
+            raise AgcBlockedError("CORRUPT_REVIEW_RECORD", detail=f"Missing stage in Review header at {source_label}:{ln}")
+        cur["review"] = parts[0]
+        for idx_p, part in enumerate(parts[1:], 1):
+            m_tier = re.match(r"(?i)^tier(?:/type)?\s*:\s*(.+)$", part)
+            if m_tier:
+                tier_val = m_tier.group(1).strip()
+                if not tier_val:
+                    raise AgcBlockedError("CORRUPT_REVIEW_RECORD", detail=f"Empty Tier/type in Review header at {source_label}:{ln}")
+                _set_checked_kv_field(cur, "tier_or_type", tier_val, source_label=source_label, ln=ln)
+            elif idx_p == 1 and part:
+                sha = _extract_sha(part)
+                if sha:
+                    _set_checked_kv_field(cur, "reviewed_revision", sha, source_label=source_label, ln=ln)
+        return
+    if mapped == "outcome":
+        _set_checked_kv_field(cur, "outcome", raw_val, source_label=source_label, ln=ln)
+        return
+    if mapped == "outcome_and_coverage":
+        out_part = raw_val.split("|", 1)[0].strip()
+        if not out_part:
+            raise AgcBlockedError("CORRUPT_REVIEW_RECORD", detail=f"Empty outcome in Outcome & Coverage at {source_label}:{ln}")
+        _set_checked_kv_field(cur, "outcome", out_part, source_label=source_label, ln=ln)
+        return
+    if mapped == "run_and_model":
+        cur["runtime_observed"] = raw_val.strip()
+        parts = [p.strip() for p in raw_val.split("|")]
+        if len(parts) >= 3:
+            m_req = re.search(r"(?i)\brequested\s+([^,|]+)", parts[2])
+            if m_req:
+                cur.setdefault("reviewer_requested", m_req.group(1).strip())
+        return
+    if mapped == "rounds_and_pools":
+        rounds_part = raw_val.split(";", 1)[0].strip()
+        if rounds_part:
+            cur["rounds"] = rounds_part
+        return
+    if mapped == "notes_and_blockers":
+        parts = [p.strip() for p in raw_val.split("|")]
+        cur["unresolved_blockers"] = parts[1] if len(parts) >= 2 else raw_val.strip()
+        return
+    if mapped in {"tier_or_type", "reviewed_revision"}:
+        _set_checked_kv_field(cur, mapped, raw_val, source_label=source_label, ln=ln)
+        return
+    cur[mapped] = raw_val
+
+
 def _parse_routing_kv_blocks(lines: list[str], source_label: str) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
     cur: dict[str, Any] = {}
@@ -882,17 +977,18 @@ def _parse_routing_kv_blocks(lines: list[str], source_label: str) -> list[dict[s
             if cur:
                 if "outcome" in cur:
                     flush()
-                    cur = {"review": m.group(2)}
+                    cur = {}
                     start_line = ln
+                    _apply_routing_kv_field(cur, mapped="review", raw_val=m.group(2), source_label=source_label, ln=ln)
                 elif k_norm != "review":
                     cur.setdefault("stage_hint", m.group(2))
                 else:
                     raise AgcBlockedError("CORRUPT_REVIEW_RECORD", detail=f"Incomplete KV review block missing Outcome before {source_label}:{ln}")
             else:
-                cur = {"review": m.group(2)}
                 start_line = ln
+                _apply_routing_kv_field(cur, mapped="review", raw_val=m.group(2), source_label=source_label, ln=ln)
         elif cur:
-            cur[mapped] = m.group(2)
+            _apply_routing_kv_field(cur, mapped=mapped, raw_val=m.group(2), source_label=source_label, ln=ln)
     if cur:
         flush()
     return records
@@ -927,6 +1023,10 @@ def _parse_markdown_review_tables(lines: list[str], source_label: str) -> list[d
     idx = 0
     while idx < len(lines):
         hdr_line = lines[idx].strip()
+        m_kv_hdr = _KV_LINE_RE.match(hdr_line)
+        if m_kv_hdr and m_kv_hdr.group(1).strip().lower() in _KV_KEY_MAP:
+            idx += 1
+            continue
         headers = [h.lower() for h in _split_md_table_row(hdr_line)] if "|" in hdr_line else []
         is_rev_hdr = (
             len(headers) >= 2
