@@ -1162,6 +1162,13 @@ class Phase2AObservabilityTests(unittest.TestCase):
 
         for bad_conf_name, bad_conf_bytes in [
             ("v21_missing_outcome.md", b"Review: Pre-PR | cb614603 | Worker | Tier/type: L2\nNotes & Blockers: none | none | PASS\n"),
+            ("v21_missing_run_model.md", b"Review: Pre-PR | cb614603 | Worker | Tier/type: L2\nOutcome & Coverage: PASS | full\nRounds & Pools: 1/3/6; kimi_code\nNotes & Blockers: none | none | PASS\n"),
+            ("v21_missing_rounds_pools.md", b"Review: Pre-PR | cb614603 | Worker | Tier/type: L2\nRun & Model: run-1 | exit=0 | requested Kimi\nOutcome & Coverage: PASS | full\nNotes & Blockers: none | none | PASS\n"),
+            ("v21_missing_notes_blockers.md", b"Review: Pre-PR | cb614603 | Worker | Tier/type: L2\nRun & Model: run-1 | exit=0 | requested Kimi\nOutcome & Coverage: PASS | full\nRounds & Pools: 1/3/6; kimi_code\n"),
+            ("v21_missing_outcome_cov.md", b"Review: Pre-PR | cb614603 | Worker | Tier/type: L2\nRun & Model: run-1 | exit=0 | requested Kimi\nRounds & Pools: 1/3/6; kimi_code\nNotes & Blockers: none | none | PASS\n"),
+            ("v21_missing_review_hdr.md", b"Run & Model: run-1 | exit=0 | requested Kimi\nOutcome & Coverage: PASS | full\nRounds & Pools: 1/3/6; kimi_code\nNotes & Blockers: none | none | PASS\n"),
+            ("v21_missing_tier.md", b"Review: Pre-PR | cb614603 | Worker\nRun & Model: run-1 | exit=0 | requested Kimi\nOutcome & Coverage: PASS | full\nRounds & Pools: 1/3/6; kimi_code\nNotes & Blockers: none | none | PASS\n"),
+            ("v21_empty_rounds.md", b"Review: Pre-PR | cb614603 | Worker | Tier/type: L2\nRun & Model: run-1 | exit=0 | requested Kimi\nOutcome & Coverage: PASS | full\nRounds & Pools: ; kimi_code\nNotes & Blockers: none | none | PASS\n"),
             ("same_blk_chg_pass.md", b"Review: Pre-PR / abc1234\nOutcome: CHANGES_REQUIRED\nOutcome: PASS\n"),
             ("same_blk_pass_chg.md", b"Review: Pre-PR / abc1234\nOutcome: PASS\nOutcome: CHANGES_REQUIRED\n"),
             ("same_blk_outcome_verdict.md", b"Review: Pre-PR / abc1234\nOutcome: PASS\nVerdict: BLOCKED\n"),
@@ -1173,6 +1180,19 @@ class Phase2AObservabilityTests(unittest.TestCase):
             with self.assertRaises(AgcBlockedError) as cctx:
                 load_review_records(cp)
             self.assertEqual(cctx.exception.reason, "CORRUPT_REVIEW_RECORD")
+
+        # Legacy KV, JSON, and Markdown table formats remain backward compatible
+        legacy_kv_md = self.tmp / "legacy_kv.md"
+        legacy_kv_md.write_text("Review: Pre-PR / abc1234\nTier/type: L2\nOutcome: PASS\n", encoding="utf-8")
+        legacy_kv_recs = load_review_records(legacy_kv_md)
+        self.assertEqual(legacy_kv_recs[0]["review_stage"], "pre_pr")
+        self.assertEqual(legacy_kv_recs[0]["reviewed_revision"], "abc1234")
+        self.assertEqual(legacy_kv_recs[0]["tier_or_type"], "L2")
+        self.assertEqual(legacy_kv_recs[0]["outcome"], "PASS")
+
+        legacy_json = self.tmp / "legacy.json"
+        legacy_json.write_text(json.dumps({"stage": "spec", "outcome": "PASS", "reviewed_revision": "abc1234"}), encoding="utf-8")
+        self.assertEqual(load_review_records(legacy_json)[0]["review_stage"], "spec")
 
         # Separate independent round blocks remain selectable cleanly by round number
         sep_rounds = self.tmp / "sep_rounds.md"
@@ -1225,6 +1245,11 @@ class Phase2AObservabilityTests(unittest.TestCase):
             ("xcodebuild -scheme MyApp build", "U", 0),
             ("xcodebuild -list", "U", 0),
             ("xcodebuild -scheme MyApp build && echo test", "U", 0),
+            ("swift test list", "U", 0),
+            ("/usr/bin/swift test list", "U", 0),
+            ("xcodebuild test -enumerate-tests", "U", 0),
+            ("xcodebuild test-without-building -enumerate-tests", "U", 0),
+            ("xcodebuild -scheme MyApp test-without-building -enumerate-tests", "U", 0),
             ("python3 -m pip show pytest", "U", 0),
             ("pytest --collect-only", "U", 0),
             ("pytest -q --collect-only", "U", 0),
@@ -1233,8 +1258,11 @@ class Phase2AObservabilityTests(unittest.TestCase):
             ("python3 -O -m pytest -q", "E", 1),
             ("pytest -v", "E", 1),
             ("pytest -q", "E", 1),
+            ("swift test", "E", 1),
+            ("swift test --filter list", "E", 1),
             ("xcodebuild test", "E", 1),
             ("xcodebuild -scheme MyApp test", "E", 1),
+            ("xcodebuild -scheme MyApp test-without-building", "E", 1),
             ("cd /repo && pytest -q", "E", 1),
             ("pytest -q; true", "U", 0),
         ]):
@@ -1264,6 +1292,9 @@ class Phase2AObservabilityTests(unittest.TestCase):
         chk_obj = json.loads(checks_p.read_text(encoding="utf-8"))
         for cmd_m in (
             "xcodebuild -scheme MyApp build",
+            "swift test list",
+            "xcodebuild test -enumerate-tests",
+            "xcodebuild test-without-building -enumerate-tests",
             "python3 -m pip show pytest",
             "pytest --collect-only",
             "python3.12 -m pytest --fixtures",

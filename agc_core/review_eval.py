@@ -43,6 +43,13 @@ _KV_KEY_MAP = {
     "revision": "reviewed_revision",
     "unresolved blockers": "unresolved_blockers",
 }
+_V21_COMPOUND_KEYS = frozenset({
+    "run_and_model",
+    "outcome_and_coverage",
+    "rounds_and_pools",
+    "notes_and_blockers",
+})
+_V21_REQUIRED_LINES = _V21_COMPOUND_KEYS | {"review_v21"}
 _CANONICAL_VERDICTS = frozenset({"PASS", "CHANGES_REQUIRED", "INSUFFICIENT", "BLOCKED"})
 _JSON_VERDICT_RE = re.compile(r'(?i)"(?:final_verdict|verdict|outcome)"\s*:\s*"([^"\n]*)"')
 _TEXT_VERDICT_LABEL_RE = re.compile(
@@ -243,7 +250,9 @@ def _segment_is_preflight(seg: str, *, include_test_tools: bool = False) -> bool
                 rest = tokens[1:]
         else:
             rest = tokens[1:]
+        is_swift_test = False
         if prog == "swift" and rest and rest[0] == "test":
+            is_swift_test = True
             rest = rest[1:]
         if prog == "pytest":
             return bool(rest) and (
@@ -255,12 +264,13 @@ def _segment_is_preflight(seg: str, *, include_test_tools: bool = False) -> bool
         if prog == "swift":
             return bool(rest) and (
                 all(tok in _TOOL_PREFLIGHT_FLAGS for tok in rest)
+                or (is_swift_test and rest[0] == "list")
                 or any(tok in {"--list-tests", "--help", "-h", "--version"} for tok in rest)
             )
         if prog == "xcodebuild":
             return bool(rest) and (
                 all(tok in _TOOL_PREFLIGHT_FLAGS for tok in rest)
-                or any(tok in {"-version", "--version", "-help", "--help", "-showsdks", "-list", "-showdestinations", "-showbuildsettings"} for tok in rest)
+                or any(tok in {"-version", "--version", "-help", "--help", "-showsdks", "-list", "-enumerate-tests", "-showdestinations", "-showbuildsettings"} for tok in rest)
             )
     return False
 
@@ -897,11 +907,14 @@ def _apply_routing_kv_field(
     raw_val: str,
     source_label: str,
     ln: int,
+    v21_lines: set[str] | None = None,
 ) -> None:
     if mapped == "review":
         if "|" not in raw_val:
             cur["review"] = raw_val
             return
+        if v21_lines is not None:
+            v21_lines.add("review_v21")
         parts = [p.strip() for p in raw_val.split("|")]
         if not parts[0]:
             raise AgcBlockedError("CORRUPT_REVIEW_RECORD", detail=f"Missing stage in Review header at {source_label}:{ln}")
@@ -918,6 +931,8 @@ def _apply_routing_kv_field(
                 if sha:
                     _set_checked_kv_field(cur, "reviewed_revision", sha, source_label=source_label, ln=ln)
         return
+    if mapped in _V21_COMPOUND_KEYS and v21_lines is not None:
+        v21_lines.add(mapped)
     if mapped == "outcome":
         _set_checked_kv_field(cur, "outcome", raw_val, source_label=source_label, ln=ln)
         return
@@ -937,8 +952,9 @@ def _apply_routing_kv_field(
         return
     if mapped == "rounds_and_pools":
         rounds_part = raw_val.split(";", 1)[0].strip()
-        if rounds_part:
-            cur["rounds"] = rounds_part
+        if not rounds_part:
+            raise AgcBlockedError("CORRUPT_REVIEW_RECORD", detail=f"Empty rounds in Rounds & Pools at {source_label}:{ln}")
+        cur["rounds"] = rounds_part
         return
     if mapped == "notes_and_blockers":
         parts = [p.strip() for p in raw_val.split("|")]
@@ -953,11 +969,24 @@ def _apply_routing_kv_field(
 def _parse_routing_kv_blocks(lines: list[str], source_label: str) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
     cur: dict[str, Any] = {}
+    v21_lines: set[str] = set()
     start_line = 1
 
     def flush() -> None:
         if not cur:
             return
+        if v21_lines:
+            missing = sorted(_V21_REQUIRED_LINES - v21_lines)
+            if missing:
+                raise AgcBlockedError(
+                    "CORRUPT_REVIEW_RECORD",
+                    detail=f"Incomplete V2.1.0 review block missing {', '.join(missing)} at {source_label}:{start_line}",
+                )
+            if not cur.get("tier_or_type"):
+                raise AgcBlockedError(
+                    "CORRUPT_REVIEW_RECORD",
+                    detail=f"Incomplete V2.1.0 review block missing Tier/type at {source_label}:{start_line}",
+                )
         if "review" in cur and "outcome" in cur:
             records.append(_normalize_record_dict(cur, source_label=source_label, line_ref=start_line))
             return
@@ -969,6 +998,7 @@ def _parse_routing_kv_blocks(lines: list[str], source_label: str) -> list[dict[s
             if cur:
                 flush()
                 cur = {}
+                v21_lines = set()
             continue
         m = _KV_LINE_RE.match(line)
         if not m:
@@ -984,17 +1014,23 @@ def _parse_routing_kv_blocks(lines: list[str], source_label: str) -> list[dict[s
                 if "outcome" in cur:
                     flush()
                     cur = {}
+                    v21_lines = set()
                     start_line = ln
-                    _apply_routing_kv_field(cur, mapped="review", raw_val=m.group(2), source_label=source_label, ln=ln)
+                    _apply_routing_kv_field(cur, mapped="review", raw_val=m.group(2), source_label=source_label, ln=ln, v21_lines=v21_lines)
                 elif k_norm != "review":
                     cur.setdefault("stage_hint", m.group(2))
                 else:
                     raise AgcBlockedError("CORRUPT_REVIEW_RECORD", detail=f"Incomplete KV review block missing Outcome before {source_label}:{ln}")
             else:
                 start_line = ln
-                _apply_routing_kv_field(cur, mapped="review", raw_val=m.group(2), source_label=source_label, ln=ln)
+                _apply_routing_kv_field(cur, mapped="review", raw_val=m.group(2), source_label=source_label, ln=ln, v21_lines=v21_lines)
         elif cur:
-            _apply_routing_kv_field(cur, mapped=mapped, raw_val=m.group(2), source_label=source_label, ln=ln)
+            _apply_routing_kv_field(cur, mapped=mapped, raw_val=m.group(2), source_label=source_label, ln=ln, v21_lines=v21_lines)
+        elif mapped in _V21_COMPOUND_KEYS:
+            raise AgcBlockedError(
+                "CORRUPT_REVIEW_RECORD",
+                detail=f"Incomplete V2.1.0 review block missing Review header before {mapped} at {source_label}:{ln}",
+            )
     if cur:
         flush()
     return records
