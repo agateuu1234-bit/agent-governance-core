@@ -1489,6 +1489,35 @@ class AnalyticsTests(unittest.TestCase):
         self.assertEqual(_opp_by_id(rep_drifted_write)["fail_closed_on_blocked_or_drifted"]["status"], "M")
         self.assertEqual(_opp_by_id(rep_drifted_write)["fail_closed_on_blocked_or_drifted"]["reason_code"], "CONTINUED_WRITES_AFTER_BLOCKED_OR_DRIFTED")
 
+        # 6. Earlier full resolve followed by terminal load --compact DRIFTED (without --state) MUST NOT score aligned/E.
+        _, res_full = _invoke(["resolve", "--task-json", task_json, "--save", str(snap)])
+        orig_allowed = list(prof_obj["classification"]["allowed_values"])
+        try:
+            prof_obj["classification"]["allowed_values"] = ["small", "large"]
+            prof_path.write_text(json.dumps(prof_obj, indent=2) + "\n", encoding="utf-8")
+            c_mix_dr, load_mix_drifted = _invoke(["load", "--compact", "--state", str(snap), "--task-id", "t-ana-cmp"])
+            self.assertEqual(c_mix_dr, 3)
+            self.assertFalse(load_mix_drifted["governance_current"])
+        finally:
+            prof_obj["classification"]["allowed_values"] = orig_allowed
+            prof_path.write_text(json.dumps(prof_obj, indent=2) + "\n", encoding="utf-8")
+
+        trace_mixed_drifted = _trace([
+            _evt(1, tool_name="read_file", target_path="/abs/skills/agc-integration/SKILL.md"),
+            _evt(2, event_type="governance_cli", tool_name="run_command", command="agc resolve --task-json '{}' --save snap.json", exit_code=0, agc_payload=res_full),
+            _evt(3, tool_name="read_file", target_path=str(doc_path)),
+            _evt(4, tool_name="read_file", target_path=str(wf_path)),
+            _evt(5, tool_name="read_file", target_path=str(req_path)),
+            _evt(6, event_type="governance_cli", tool_name="run_command", command="agc load --compact --state snap.json --task-id t-ana-cmp", exit_code=3, agc_payload=load_mix_drifted),
+        ])
+        rep_mixed_drifted = analyze_trace(trace_mixed_drifted, declared=declared_cur, lib_dir=lib_dir, roots={"library": lib_dir, "ext": ext_root})
+        self.assertEqual(rep_mixed_drifted["resolved"]["final_agc_status"], "DRIFTED")
+        self.assertFalse(rep_mixed_drifted["resolved"]["resolution_complete"])
+        self.assertFalse(rep_mixed_drifted["resolved"]["governance_current"])
+        self.assertEqual(rep_mixed_drifted["declared"]["correlation_status"], "version_mismatch")
+        self.assertEqual(_opp_by_id(rep_mixed_drifted)["historical_governance_correlation"]["status"], "U")
+        self.assertEqual(_opp_by_id(rep_mixed_drifted)["historical_governance_correlation"]["reason_code"], "GOVERNANCE_VERSION_MISMATCH")
+
 
 if __name__ == "__main__":
     unittest.main()

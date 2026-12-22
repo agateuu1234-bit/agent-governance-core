@@ -991,7 +991,25 @@ class AgcCoreTests(unittest.TestCase):
         finally:
             (self.ext / "ext-s" / "SKILL.md").write_text(orig_ext, encoding="utf-8")
 
-        # 4. Early-return profile drift preserves profile_drifted and omits policy_docs identically to load_state.
+        # 4. Early-return policy_docs drift and profile drift preserve drift keys and omit policy_docs identically to load_state.
+        orig_pdocs = list(prof_obj["policy_docs"])
+        prof_obj["policy_docs"] = [
+            *orig_pdocs,
+            {"id": "extra-req", "label": "Extra Req", "source_root": "ext", "rel_path": "docs/req.md", "required": True},
+        ]
+        prof_path.write_text(json.dumps(prof_obj, indent=2) + "\n", encoding="utf-8")
+        c_pdd, o_pdd, _ = _run_cli([
+            "--library", str(v2_lib), "--source-root", f"ext={self.ext}",
+            "load", "--compact", "--state", str(snap), "--task-id", "t-load-1",
+        ])
+        self.assertEqual(c_pdd, 3)
+        self.assertEqual(o_pdd["status"], "DRIFTED")
+        self.assertIn("policy_docs_drifted", o_pdd)
+        self.assertNotIn("policy_docs", o_pdd)
+        self.assertIn("profile_sha256", o_pdd)
+        self.assertNotIn("optional_skills", o_pdd)
+        prof_obj["policy_docs"] = orig_pdocs
+
         prof_obj["classification"]["allowed_values"] = ["small", "large", "xl"]
         prof_path.write_text(json.dumps(prof_obj, indent=2) + "\n", encoding="utf-8")
         c_pd, o_pd, _ = _run_cli([
