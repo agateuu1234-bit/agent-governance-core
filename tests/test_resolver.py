@@ -733,11 +733,296 @@ class AgcCoreTests(unittest.TestCase):
 
         # 5. Integration Skill clarifies discover/resolve/load permission recovery and separates read-only vs --save/mutating commands.
         skill_doc = (REPO_ROOT / "skills" / "agc-integration" / "SKILL.md").read_text(encoding="utf-8")
-        self.assertIn("version: 0.2.2", skill_doc)
+        self.assertIn("version: 0.2.3", skill_doc)
         self.assertIn("Strictly read-only AGC commands", skill_doc)
         self.assertIn("Mutating AGC commands", skill_doc)
         self.assertIn("discover`, `resolve`, and `load`", skill_doc)
         self.assertIn("resolve ... --save", skill_doc)
+
+    def test_resolve_compact_preserves_governance_and_snapshots_and_omits_boilerplate(self) -> None:
+        # 1. legacy_v1 dev & fallback tasks: full vs --compact parity, short-task completeness, full --save preserved.
+        dev_task = {"task_id": "t-compact-dev", "work_class": "development", "domains": ["development"]}
+        c_full, o_full, raw_full = _run_cli(["--library", str(self.lib), "resolve", "--task-json", json.dumps(dev_task)])
+        self.assertEqual(c_full, 0)
+        self.assertNotIn("compact", o_full)
+
+        snap = self.work / "compact-dev.json"
+        c_cmp, o_cmp, raw_cmp = _run_cli([
+            "--library", str(self.lib),
+            "resolve", "--compact", "--task-json", json.dumps(dev_task), "--save", str(snap),
+        ])
+        self.assertEqual(c_cmp, 0)
+        self.assertEqual(raw_cmp.count("\n"), 1)
+        self.assertNotIn("\n  ", raw_cmp)
+        self.assertTrue(o_cmp["compact"])
+        self.assertFalse(o_cmp["is_authorization_or_pass"])
+        self.assertEqual(o_cmp["task_id"], "t-compact-dev")
+        self.assertEqual(o_cmp["work_class"], "development")
+        self.assertEqual(o_cmp["domains"], ["development"])
+        self.assertNotIn("classification_field", o_cmp)
+        self.assertNotIn("note", o_cmp)
+        for key in ("workflows", "required_skills", "selected_skills"):
+            self.assertEqual(
+                [(x["name"], x["path"]) for x in o_cmp[key]],
+                [(x["name"], x["path"]) for x in o_full[key]],
+            )
+            for item in o_cmp[key]:
+                self.assertEqual(set(item.keys()), {"name", "path"})
+        self.assertEqual(o_cmp["policy_docs"], [])
+        self.assertIsInstance(o_cmp["optional_skills"], list)
+        self.assertEqual(o_cmp["fallback_used"], o_full["fallback_used"])
+        self.assertEqual(o_cmp["available_skills_count"], o_full["available_skills_count"])
+
+        # Full --save snapshot keeps schema, saved_utc, and SHA-256 hashes untouched.
+        saved = json.loads(snap.read_text(encoding="utf-8"))
+        self.assertEqual(saved["schema"], resolver.STATE_SCHEMA)
+        self.assertIn("saved_utc", saved)
+        self.assertTrue(all("sha256" in x for x in saved["workflows"] + saved["required_skills"]))
+
+        # Valid short task without --save preserves all decision fields in --compact mode.
+        short_task = {"task_id": "t-short", "work_class": "non-development", "domains": ["marketing"]}
+        c_short, o_short, _ = _run_cli([
+            "--library", str(self.lib), "resolve", "--compact", "--task-json", json.dumps(short_task),
+        ])
+        self.assertEqual(c_short, 0)
+        self.assertTrue(o_short["compact"])
+        self.assertEqual([w["name"] for w in o_short["workflows"]], ["marketing-workflow"])
+        self.assertEqual(o_short["work_class"], "non-development")
+
+        # 2. v2 + profile + custom classification + policy_docs + optional_skills filtering + unresolved_optional_skills.
+        (self.ext / "opt-plain").mkdir(parents=True)
+        (self.ext / "opt-plain" / "SKILL.md").write_text(
+            "---\nname: opt-plain\ndescription: Plain optional skill.\n---\n# Plain\n",
+            encoding="utf-8",
+        )
+        (self.ext / "opt-rich").mkdir(parents=True)
+        (self.ext / "opt-rich" / "SKILL.md").write_text(
+            "---\nname: opt-rich\ndescription: Rich optional skill.\ndomains: [engineering]\ntags: [perf]\nrequires: [code-verify]\ncompatible_harnesses: [agy]\n---\n# Rich\n",
+            encoding="utf-8",
+        )
+        (self.ext / "docs").mkdir(parents=True)
+        (self.ext / "docs" / "gov.md").write_text("# Gov\n", encoding="utf-8")
+        (self.ext / "docs" / "notes.md").write_text("# Notes\n", encoding="utf-8")
+
+        v2_lib = self.tmp / "v2-compact-lib"
+        shutil.copytree(EXAMPLE_LIBRARY, v2_lib)
+        cat_v2 = json.loads((v2_lib / "catalog.json").read_text(encoding="utf-8"))
+        cat_v2["schema"] = "agc-catalog/v2"
+        cat_v2["skill_roots"].append({"source_root": "ext", "subdir": "."})
+        (v2_lib / "catalog.json").write_text(json.dumps(cat_v2, indent=2) + "\n", encoding="utf-8")
+        prof_v2 = {
+            "schema": "agc-profile/v1",
+            "profile_id": "p-compact",
+            "mode": "workflow",
+            "classification": {"field": "risk_tier", "allowed_values": ["low", "high"]},
+            "routes": [
+                {
+                    "id": "default-route",
+                    "when": {"default": True},
+                    "workflows": ["development-workflow"],
+                    "optional_skills": ["opt-plain", "opt-rich"],
+                }
+            ],
+            "policy_docs": [
+                {"id": "gov", "label": "gov", "source_root": "ext", "rel_path": "docs/gov.md", "required": True},
+                {"id": "notes", "label": "Extra Notes", "source_root": "ext", "rel_path": "docs/notes.md", "required": False},
+            ],
+        }
+        (v2_lib / "profile.json").write_text(json.dumps(prof_v2, indent=2) + "\n", encoding="utf-8")
+
+        v2_task = {
+            "task_id": "t-v2-cmp",
+            "risk_tier": "high",
+            "domains": ["engineering"],
+            "harness": "agy",
+            "workspace": "ws-alpha",
+            "selected_skills": ["opt-plain"],
+            "optional_skills": ["missing-opt"],
+        }
+        c_v2_full, o_v2_full, _ = _run_cli([
+            "--library", str(v2_lib), "--source-root", f"ext={self.ext}",
+            "resolve", "--task-json", json.dumps(v2_task),
+        ])
+        c_v2_cmp, o_v2_cmp, _ = _run_cli([
+            "--library", str(v2_lib), "--source-root", f"ext={self.ext}",
+            "resolve", "--compact", "--task-json", json.dumps(v2_task),
+        ])
+        self.assertEqual((c_v2_full, c_v2_cmp), (0, 0))
+        self.assertEqual(o_v2_cmp["profile_id"], "p-compact")
+        self.assertEqual(o_v2_cmp["profile_sha256"], o_v2_full["profile_sha256"])
+        self.assertEqual(o_v2_cmp["classification_field"], "risk_tier")
+        self.assertEqual(o_v2_cmp["classification_value"], "high")
+        self.assertEqual(o_v2_cmp["harness"], "agy")
+        self.assertEqual(o_v2_cmp["workspace"], "ws-alpha")
+        self.assertEqual(o_v2_cmp["unresolved_optional_skills"], ["missing-opt"])
+        self.assertEqual(len(o_v2_cmp["policy_docs"]), 2)
+        self.assertNotIn("label", o_v2_cmp["policy_docs"][0])
+        self.assertEqual(o_v2_cmp["policy_docs"][1]["label"], "Extra Notes")
+
+        opt_by_name = {x["name"]: x for x in o_v2_cmp["optional_skills"]}
+        self.assertIn("opt-rich", opt_by_name)
+        rich = opt_by_name["opt-rich"]
+        self.assertEqual(rich["domains"], ["engineering"])
+        self.assertEqual(rich["tags"], ["perf"])
+        self.assertEqual(rich["requires"], ["code-verify"])
+        self.assertEqual(rich["harness_compatibility"], "compatible")
+        self.assertNotIn("integrity_ok", rich)
+        self.assertNotIn("ownership", rich)
+        self.assertNotIn("compatible_harnesses", rich)
+
+        # Managed library optional skill drift (integrity_ok=False) survives in optional_skills when false.
+        (v2_lib / "skills" / "lib-opt-drifted").mkdir(parents=True)
+        (v2_lib / "skills" / "lib-opt-drifted" / "SKILL.md").write_text(
+            "---\nname: lib-opt-drifted\ndescription: Managed optional skill.\n---\n# Lib Opt\n",
+            encoding="utf-8",
+        )
+        prof_v2["routes"][0]["optional_skills"].append("lib-opt-drifted")
+        (v2_lib / "profile.json").write_text(json.dumps(prof_v2, indent=2) + "\n", encoding="utf-8")
+        lock_obj = {
+            "schema": "agc-skills-lock/v1",
+            "skills": {
+                "lib-opt-drifted": {
+                    "name": "lib-opt-drifted",
+                    "version": "1.0.0",
+                    "package_sha256": "0" * 64,
+                    "skill_md_sha256": "0" * 64,
+                }
+            },
+        }
+        (v2_lib / "skills-lock.json").write_text(json.dumps(lock_obj, indent=2), encoding="utf-8")
+        c_lock, o_lock, _ = _run_cli([
+            "--library", str(v2_lib), "--source-root", f"ext={self.ext}",
+            "resolve", "--compact", "--task-json", json.dumps(v2_task),
+        ])
+        self.assertEqual(c_lock, 0)
+        opt_locked = {x["name"]: x for x in o_lock["optional_skills"]}["lib-opt-drifted"]
+        self.assertIs(opt_locked["integrity_ok"], False)
+
+        # Invalid task input under --compact preserves exit 2 and emits single-line compact JSON.
+        c_bad, o_bad, raw_bad = _run_cli(["--library", str(self.lib), "resolve", "--compact", "--task-json", "{bad"])
+        self.assertEqual(c_bad, 2)
+        self.assertEqual(raw_bad.count("\n"), 1)
+        self.assertEqual((o_bad["status"], o_bad["reason"]), ("ERROR", "INVALID_TASK_INPUT"))
+
+    def test_load_compact_flattens_loaded_drifted_and_preserves_drift_and_blocks(self) -> None:
+        (self.ext / "ext-s").mkdir(parents=True)
+        (self.ext / "ext-s" / "SKILL.md").write_text(
+            "---\nname: ext-s\ndescription: Ext\nharness_compatibility: [agy, codex]\n---\n",
+            encoding="utf-8",
+        )
+        (self.ext / "docs").mkdir(parents=True)
+        (self.ext / "docs" / "req.md").write_text("# Req\n", encoding="utf-8")
+
+        v2_lib = self.tmp / "v2-load-lib"
+        shutil.copytree(EXAMPLE_LIBRARY, v2_lib)
+        cat_v2 = json.loads((v2_lib / "catalog.json").read_text(encoding="utf-8"))
+        cat_v2["schema"] = "agc-catalog/v2"
+        cat_v2["skill_roots"].append({"source_root": "ext", "subdir": "."})
+        (v2_lib / "catalog.json").write_text(json.dumps(cat_v2, indent=2) + "\n", encoding="utf-8")
+        prof_path = v2_lib / "profile.json"
+        prof_obj = {
+            "schema": "agc-profile/v1",
+            "profile_id": "p-load",
+            "mode": "skills_only",
+            "classification": {"field": "scope", "allowed_values": ["small", "large"], "required": True},
+            "policy_docs": [{"id": "req", "label": "req", "source_root": "ext", "rel_path": "docs/req.md", "required": True}],
+        }
+        prof_path.write_text(json.dumps(prof_obj, indent=2) + "\n", encoding="utf-8")
+
+        snap = self.work / "load-state.json"
+        task = {"task_id": "t-load-1", "scope": "small", "harness": "agy", "workspace": "ws-1", "selected_skills": ["ext-s"]}
+        c_res, _, _ = _run_cli([
+            "--library", str(v2_lib), "--source-root", f"ext={self.ext}",
+            "resolve", "--compact", "--task-json", json.dumps(task), "--save", str(snap),
+        ])
+        self.assertEqual(c_res, 0)
+
+        # 1. Normal LOADED --compact flattens state, preserves profile_sha256, saved_harness, policy_docs, omits optional_skills.
+        c_full, o_full, _ = _run_cli([
+            "--library", str(v2_lib), "--source-root", f"ext={self.ext}",
+            "load", "--state", str(snap), "--task-id", "t-load-1", "--workspace", "ws-1", "--harness", "codex",
+        ])
+        c_cmp, o_cmp, raw_cmp = _run_cli([
+            "--library", str(v2_lib), "--source-root", f"ext={self.ext}",
+            "load", "--compact", "--state", str(snap), "--task-id", "t-load-1", "--workspace", "ws-1", "--harness", "codex",
+        ])
+        self.assertEqual((c_full, c_cmp), (0, 0))
+        self.assertEqual(raw_cmp.count("\n"), 1)
+        self.assertTrue(o_cmp["compact"])
+        self.assertEqual(o_cmp["status"], "LOADED")
+        self.assertNotIn("state", o_cmp)
+        self.assertNotIn("optional_skills", o_cmp)
+        self.assertNotIn("note", o_cmp)
+        self.assertEqual(o_cmp["task_id"], "t-load-1")
+        self.assertEqual(o_cmp["profile_id"], "p-load")
+        self.assertEqual(o_cmp["profile_sha256"], o_full["state"]["profile_sha256"])
+        self.assertEqual(o_cmp["saved_harness"], "agy")
+        self.assertEqual(o_cmp["current_harness"], "codex")
+        self.assertTrue(o_cmp["harness_changed"])
+        self.assertTrue(o_cmp["harness_compatibility_reverified"])
+        self.assertEqual([d["id"] for d in o_cmp["policy_docs"]], ["req"])
+        self.assertEqual([s["name"] for s in o_cmp["selected_skills"]], ["ext-s"])
+
+        # 2. untrusted_paths_rebound preserved on load --compact.
+        snap_data = json.loads(snap.read_text(encoding="utf-8"))
+        snap_data["selected_skills"][0]["path"] = "/untrusted/evil/SKILL.md"
+        snap.write_text(json.dumps(snap_data, indent=2), encoding="utf-8")
+        c_reb, o_reb, _ = _run_cli([
+            "--library", str(v2_lib), "--source-root", f"ext={self.ext}",
+            "load", "--compact", "--state", str(snap), "--task-id", "t-load-1",
+        ])
+        self.assertEqual(c_reb, 0)
+        self.assertTrue(o_reb["untrusted_paths_rebound"])
+
+        # 3. File content drift preserves drifted details and exit 3.
+        orig_ext = (self.ext / "ext-s" / "SKILL.md").read_text(encoding="utf-8")
+        try:
+            (self.ext / "ext-s" / "SKILL.md").write_text(orig_ext + "\n# changed\n", encoding="utf-8")
+            c_dr, o_dr, raw_dr = _run_cli([
+                "--library", str(v2_lib), "--source-root", f"ext={self.ext}",
+                "load", "--compact", "--state", str(snap), "--task-id", "t-load-1",
+            ])
+            self.assertEqual(c_dr, 3)
+            self.assertEqual(raw_dr.count("\n"), 1)
+            self.assertEqual(o_dr["status"], "DRIFTED")
+            self.assertFalse(o_dr["integrity_ok"])
+            self.assertEqual(o_dr["drifted"][0]["name"], "ext-s")
+            self.assertIn("policy_docs", o_dr)
+        finally:
+            (self.ext / "ext-s" / "SKILL.md").write_text(orig_ext, encoding="utf-8")
+
+        # 4. Early-return profile drift preserves profile_drifted and omits policy_docs identically to load_state.
+        prof_obj["classification"]["allowed_values"] = ["small", "large", "xl"]
+        prof_path.write_text(json.dumps(prof_obj, indent=2) + "\n", encoding="utf-8")
+        c_pd, o_pd, _ = _run_cli([
+            "--library", str(v2_lib), "--source-root", f"ext={self.ext}",
+            "load", "--compact", "--state", str(snap), "--task-id", "t-load-1",
+        ])
+        self.assertEqual(c_pd, 3)
+        self.assertEqual(o_pd["status"], "DRIFTED")
+        self.assertIn("profile_drifted", o_pd)
+        self.assertNotIn("policy_docs", o_pd)
+        self.assertIn("profile_sha256", o_pd)
+        self.assertNotIn("optional_skills", o_pd)
+
+        # 5. BLOCKED responses under --compact keep exact exit codes & fields in single-line JSON.
+        for bad_args, exp_code, exp_reason in (
+            (["load", "--compact", "--state", str(self.tmp / "nope.json")], 1, "MISSING_STATE_FILE"),
+            (["load", "--compact", "--state", str(snap), "--task-id", "wrong-task"], 1, "TASK_MISMATCH"),
+            (["load", "--compact", "--state", str(snap), "--workspace", "wrong-ws"], 1, "WORKSPACE_MISMATCH"),
+        ):
+            c_blk, o_blk, raw_blk = _run_cli(["--library", str(v2_lib), "--source-root", f"ext={self.ext}", *bad_args])
+            self.assertEqual(c_blk, exp_code)
+            self.assertEqual(raw_blk.count("\n"), 1)
+            self.assertEqual((o_blk["status"], o_blk["reason"]), ("BLOCKED", exp_reason))
+
+    def test_integration_skill_v023_compact_and_dedup(self) -> None:
+        skill_doc = (REPO_ROOT / "skills" / "agc-integration" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("version: 0.2.3", skill_doc)
+        self.assertIn("--compact", skill_doc)
+        self.assertIn("default full JSON", skill_doc)
+        self.assertIn("static cache marker", skill_doc)
+        self.assertIn("Recovery Precedence", skill_doc)
 
 
 if __name__ == "__main__":

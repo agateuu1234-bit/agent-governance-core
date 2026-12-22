@@ -324,6 +324,52 @@ class AgcWrapperTests(unittest.TestCase):
         self.assertEqual(res_an.returncode, 0, res_an.stdout + res_an.stderr)
         self.assertIn("## Task / Work Package Summary", res_an.stdout)
 
+    def test_wrapper_compact_passthrough_and_bootstrap_permission_unchanged(self) -> None:
+        snap = self.tmp / "wrap-compact.json"
+        task_json = json.dumps({"task_id": "t-wrap-cmp", "work_class": "development", "domains": ["development"]})
+        bare_res = self._run_bin(["resolve", "--compact", "--task-json", task_json, "--save", str(snap)])
+        self.assertEqual(bare_res.returncode, 0, bare_res.stderr)
+        self.assertEqual(bare_res.stdout.count("\n"), 1)
+        res_payload = json.loads(bare_res.stdout)
+        self.assertTrue(res_payload["compact"])
+        self.assertEqual(res_payload["status"], "RESOLVED")
+        # Full snapshot written via wrapper retains asset sha256 hashes.
+        saved = json.loads(snap.read_text(encoding="utf-8"))
+        self.assertTrue(all("sha256" in x for x in saved["workflows"] + saved["required_skills"]))
+
+        bare_load = self._run_bin(["load", "--compact", "--state", str(snap), "--task-id", "t-wrap-cmp"])
+        self.assertEqual(bare_load.returncode, 0, bare_load.stderr)
+        self.assertEqual(bare_load.stdout.count("\n"), 1)
+        load_payload = json.loads(bare_load.stdout)
+        self.assertTrue(load_payload["compact"])
+        self.assertEqual(load_payload["status"], "LOADED")
+        self.assertNotIn("state", load_payload)
+
+        # Core-originated BLOCKED under --compact emits single-line compact JSON with exit 1.
+        core_blk = self._run_bin(["load", "--compact", "--state", str(self.tmp / "missing-snap.json")])
+        self.assertEqual(core_blk.returncode, 1)
+        self.assertEqual(core_blk.stdout.count("\n"), 1)
+        self.assertEqual(json.loads(core_blk.stdout)["reason"], "MISSING_STATE_FILE")
+
+        # Pre-CLI wrapper bootstrap PERMISSION_DENIED keeps indent=2 JSON untouched even if --compact is in argv.
+        manifest_path = os.path.abspath(str(self.home / "INSTALL_MANIFEST.json"))
+        orig_stat = os.stat
+
+        def _deny_manifest(path, *args, **kwargs):
+            if os.path.abspath(os.fspath(path)) == manifest_path:
+                raise PermissionError(errno.EACCES, "Permission denied", os.fspath(path))
+            return orig_stat(path, *args, **kwargs)
+
+        buf = io.StringIO()
+        with mock.patch("os.stat", side_effect=_deny_manifest), redirect_stdout(buf):
+            code = agc_wrapper.main(["resolve", "--compact", "--task-json", task_json], agc_home=self.home)
+        raw_perm = buf.getvalue()
+        self.assertEqual(code, 1)
+        self.assertGreater(raw_perm.count("\n"), 1)
+        self.assertIn("\n  ", raw_perm)
+        perm_payload = json.loads(raw_perm)
+        self.assertEqual((perm_payload["status"], perm_payload["reason"]), ("BLOCKED", "PERMISSION_DENIED"))
+
 
 if __name__ == "__main__":
     unittest.main()
