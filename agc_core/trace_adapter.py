@@ -692,7 +692,7 @@ def _parse_agy_transcript(
             )
             gov_version = found_ver or gov_version
             last_planner_closed_ok = closed_ok
-            saw_planner_error = is_err
+            saw_planner_error = saw_planner_error or is_err
 
     session = {
         "session_id": _PENDING_SESSION_ID,

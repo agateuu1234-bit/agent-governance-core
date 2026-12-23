@@ -957,6 +957,76 @@ class TokenMeteringTests(unittest.TestCase):
         self.assertNotEqual(res_red.returncode, 0)
         self.assertIn("PRE_REDACTED_INPUT", res_red.stdout + res_red.stderr)
 
+    def test_prepr_r1_regressions_fallback_sha_terminal_summary_sticky_error_and_utc_norm(self) -> None:
+        # 1. No-explicit-SHA in-memory WP inputs with identical session/events but conflicting token_records must NOT falsely dedup!
+        no_sha_a = _make_ir_trace(
+            sid="s-nosha", sha=None,
+            token_records=[_pc_rec(100, 10, rid="r-conf", tid="t1")],
+            turn_lifecycle=[_lc("turn_completed", tid="t1")],
+        )
+        no_sha_b = _make_ir_trace(
+            sid="s-nosha", sha=None,
+            token_records=[_pc_rec(999, 10, rid="r-conf", tid="t1")],
+            turn_lifecycle=[_lc("turn_completed", tid="t1")],
+        )
+        self.assertNotEqual(normalize_trace_ir(no_sha_a)["source"]["sha256"], normalize_trace_ir(no_sha_b)["source"]["sha256"])
+        wp_nosha = meter_work_package([no_sha_a, no_sha_b])
+        self.assertEqual(wp_nosha["observed_token_usage"]["status"], "unknown")
+        self.assertIn("conflicting_response_id_usage", wp_nosha["observed_token_usage"]["reasons"])
+        self.assertTrue(wp_nosha["observed_token_usage"]["overlap_warnings"])
+
+        # 2. Shared-session distinct-SHA terminal_summary captures must NOT double-count (100+100 != 200); fail closed!
+        ts_cap1 = _make_ir_trace(sid="s-ts-dup", sha="a" * 64, harness="antigravity", fmt="agy_stream_json",
+                                 token_records=[_ts_rec(100, 10, tidx=1)], turn_lifecycle=[_lc("stream_result", tidx=1, status="SUCCESS")])
+        ts_cap2 = _make_ir_trace(sid="s-ts-dup", sha="b" * 64, harness="antigravity", fmt="agy_stream_json",
+                                 token_records=[_ts_rec(100, 10, tidx=1)], turn_lifecycle=[_lc("stream_result", tidx=1, status="SUCCESS")])
+        wp_ts_amb = meter_work_package([ts_cap1, ts_cap2])["observed_token_usage"]
+        self.assertEqual(wp_ts_amb["status"], "unknown")
+        self.assertIsNone(wp_ts_amb["input_tokens"])
+        self.assertIn("ambiguous_multi_capture_terminal_summary", wp_ts_amb["reasons"])
+        self.assertTrue(any("ambiguous_terminal_summary:s-ts-dup" in w for w in wp_ts_amb["overlap_warnings"]))
+
+        # Conflicting shared-session terminal_summary captures (100 vs 150) + another valid session -> partial (200 only!)
+        ts_cap_conf = _make_ir_trace(sid="s-ts-dup", sha="c" * 64, harness="antigravity", fmt="agy_stream_json",
+                                     token_records=[_ts_rec(150, 15, tidx=1)], turn_lifecycle=[_lc("stream_result", tidx=1, status="SUCCESS")])
+        ts_other = _make_ir_trace(sid="s-ts-ok", sha="d" * 64, harness="antigravity", fmt="agy_stream_json",
+                                  token_records=[_ts_rec(200, 20, tidx=1)], turn_lifecycle=[_lc("stream_result", tidx=1, status="SUCCESS")])
+        wp_ts_part = meter_work_package([ts_cap1, ts_cap_conf, ts_other])["observed_token_usage"]
+        self.assertEqual((wp_ts_part["status"], wp_ts_part["input_tokens"], wp_ts_part["turns_with_usage"], wp_ts_part["turns_total"]),
+                         ("partial", 200, 1, 2))
+        self.assertIn("conflicting_terminal_summary_for_session", wp_ts_part["reasons"])
+
+        # Two distinct raw_session_ids with valid terminal_summary sum cleanly -> 300, observed!
+        wp_ts_two = meter_work_package([ts_cap1, ts_other])["observed_token_usage"]
+        self.assertEqual((wp_ts_two["status"], wp_ts_two["accounting"], wp_ts_two["input_tokens"], wp_ts_two["turns_with_usage"], wp_ts_two["turns_total"]),
+                         ("observed", "sum_of_terminal_result_summaries", 300, 2, 2))
+
+        # 3. Earlier agy_transcript planner ERROR followed by later DONE -> BOTH unwindowed & windowed report failed!
+        p_err = self.tmp / "tr-err-then-done.jsonl"
+        _write_jsonl(p_err, [
+            {"type": "PLANNER_RESPONSE", "step_index": 1, "created_at": "2026-12-18T10:00:00Z", "status": "ERROR", "content": "boom"},
+            {"type": "PLANNER_RESPONSE", "step_index": 2, "created_at": "2026-12-18T10:01:00Z", "status": "DONE", "content": "recovered"},
+        ])
+        tr_err = load_trace(p_err)
+        self.assertEqual(tr_err["session"]["terminal_status"], "failed")
+        _, meta_err = project_workflow_window(tr_err, parse_window_bounds("2026-12-18T09:59:00Z", "2026-12-18T10:05:00Z"))
+        self.assertEqual(meta_err["windowed_terminal_status"], "failed")
+
+        # 4. Semantically equivalent UTC windows (Z vs +08:00) emit canonical UTC ISO strings & build uniform aggregate window!
+        t_z = _make_ir_trace(sid="s-z", sha="1" * 64, token_records=[_pc_rec(100, 10, ts="2026-12-18T10:01:00Z", rid="rz", tid="t1")],
+                             turn_lifecycle=[_lc("turn_completed", ts="2026-12-18T10:01:00Z", tid="t1")])
+        t_off = _make_ir_trace(sid="s-off", sha="2" * 64, token_records=[_pc_rec(200, 20, ts="2026-12-18T10:02:00Z", rid="ro", tid="t1")],
+                               turn_lifecycle=[_lc("turn_completed", ts="2026-12-18T10:02:00Z", tid="t1")])
+        rep_z = analyze_trace(t_z, governance_mode="native_md", window_start="2026-12-18T10:00:00Z", window_end="2026-12-18T10:05:00Z")
+        rep_off = analyze_trace(t_off, governance_mode="native_md", window_start="2026-12-18T18:00:00+08:00", window_end="2026-12-18T18:05:00+08:00")
+        self.assertEqual(rep_off["workflow_event_window"]["window_start"], "2026-12-18T10:00:00Z")
+        self.assertEqual(rep_off["workflow_event_window"]["window_end"], "2026-12-18T10:05:00Z")
+        agg_eq = aggregate_reports([rep_z, rep_off])
+        self.assertIsNotNone(agg_eq["workflow_event_window"])
+        self.assertEqual(agg_eq["workflow_event_window"]["window_start"], "2026-12-18T10:00:00Z")
+        self.assertEqual(agg_eq["workflow_event_window"]["window_end"], "2026-12-18T10:05:00Z")
+        self.assertEqual(agg_eq["workflow_event_window"]["windowed_terminal_status"], "completed")
+
 
 if __name__ == "__main__":
     unittest.main()

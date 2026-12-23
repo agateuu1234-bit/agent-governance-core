@@ -57,7 +57,7 @@ def _parse_bound_arg(raw: str | None, name: str) -> tuple[datetime | None, str |
     dt = parse_utc_timestamp(raw)
     if dt is None:
         raise AgcBlockedError("INVALID_WINDOW_BOUNDARY", detail=f"{name} must be tz-aware ISO-8601; got {raw!r}.")
-    return dt, raw.strip()
+    return dt, dt.isoformat().replace("+00:00", "Z")
 
 
 def parse_window_bounds(window_start: str | None = None, window_end: str | None = None) -> WindowBounds:
@@ -680,25 +680,57 @@ def _collect_non_per_call_reasons(
     return reasons
 
 
+def _invalid_reasons_for_recs(recs: list[tuple[int, dict[str, Any]]]) -> set[str]:
+    bad: set[str] = set()
+    for _, r in recs:
+        if not r.get("usage_valid"):
+            bad.add("invalid_usage_payload")
+            bad |= _invalid_reasons(r)
+    return bad
+
+
+def _reconcile_session_terminal_summary(
+    rsid: str,
+    entries: list[tuple[int, dict[str, Any]]],
+    idx_map: dict[int, str],
+) -> tuple[tuple[int, str, dict[str, Any]] | None, set[str], set[str]]:
+    ts_recs = [
+        (t, r) for t, tr in entries for r in (tr.get("token_records") or [])
+        if not r.get("is_checkpoint") and r.get("record_kind") == "terminal_summary"
+    ]
+    if not ts_recs:
+        return None, {"uninstrumented_sessions_in_provider_group"}, set()
+    bad = _invalid_reasons_for_recs(ts_recs)
+    if bad:
+        return None, bad, set()
+    if len(ts_recs) == 1:
+        return (ts_recs[0][0], rsid, ts_recs[0][1]), set(), set()
+    usages = {_usage_tuple(r) for _, r in ts_recs}
+    turn_sets = {frozenset(_record_turn_keys(r, idx_map, t)) for t, r in ts_recs}
+    if len(usages) > 1 or len(turn_sets) > 1:
+        return None, {"conflicting_terminal_summary_for_session"}, {f"conflicting_terminal_summary:{rsid}"}
+    if len({t for t, _ in ts_recs}) > 1:
+        return None, {"ambiguous_multi_capture_terminal_summary"}, {f"ambiguous_terminal_summary:{rsid}"}
+    return (ts_recs[0][0], rsid, ts_recs[0][1]), set(), set()
+
+
 def _collect_terminal_summary_records(
-    by_sid: dict[str, list[tuple[int, dict[str, Any]]]]
-) -> tuple[list[tuple[int, str, dict[str, Any]]], set[str], bool]:
+    by_sid: dict[str, list[tuple[int, dict[str, Any]]]],
+    idx_to_tid_by_sid: dict[str, dict[int, str]],
+) -> tuple[list[tuple[int, str, dict[str, Any]]], set[str], set[str], bool]:
     valid_recs: list[tuple[int, str, dict[str, Any]]] = []
     reasons: set[str] = set()
+    warnings: set[str] = set()
     degraded = False
     for rsid, entries in by_sid.items():
-        ts_recs = [(t, r) for t, tr in entries for r in (tr.get("token_records") or []) if not r.get("is_checkpoint") and r.get("record_kind") == "terminal_summary"]
-        if not ts_recs:
+        winner, r_set, w_set = _reconcile_session_terminal_summary(rsid, entries, idx_to_tid_by_sid.get(rsid, {}))
+        reasons |= r_set
+        warnings |= w_set
+        if winner is not None:
+            valid_recs.append(winner)
+        else:
             degraded = True
-            reasons.add("uninstrumented_sessions_in_provider_group")
-        for tidx, r in ts_recs:
-            if r.get("usage_valid"):
-                valid_recs.append((tidx, rsid, r))
-            else:
-                degraded = True
-                reasons.add("invalid_usage_payload")
-                reasons |= _invalid_reasons(r)
-    return valid_recs, reasons, degraded
+    return valid_recs, reasons, warnings, degraded
 
 
 def _meter_terminal_summary_group(
@@ -712,14 +744,15 @@ def _meter_terminal_summary_group(
     base_warnings: set[str],
     single_session: bool,
 ) -> dict[str, Any]:
-    valid_recs, reasons, degraded = _collect_terminal_summary_records(by_sid)
+    valid_recs, reasons, ts_warns, degraded = _collect_terminal_summary_records(by_sid, idx_to_tid_by_sid)
+    warnings = set(base_warnings) | ts_warns
     if bounds.active or not valid_recs:
         if bounds.active:
             reasons.add("terminal_summary_unsliceable_under_window")
         return format_token_meter(
             status="unknown", accounting=None, scope=scope, bounds=bounds, counts=None,
             turns_with_usage=0, turns_total=len(expected_turns), checkpoint_turns_excluded=cp_excl,
-            reasons=reasons, overlap_warnings=base_warnings,
+            reasons=reasons, overlap_warnings=warnings,
         )
     covered = {(rsid, k) for tidx, rsid, rec in valid_recs for k in _record_turn_keys(rec, idx_to_tid_by_sid.get(rsid, {}), tidx)}
     exp = set(expected_turns) | covered
@@ -730,7 +763,7 @@ def _meter_terminal_summary_group(
         status="partial" if (degraded or len(covered) < len(exp)) else "observed",
         accounting=acct, scope=scope, bounds=bounds, counts=_sum_all_or_none([r for _, _, r in valid_recs]),
         turns_with_usage=len(covered), turns_total=len(exp), checkpoint_turns_excluded=cp_excl,
-        reasons=reasons, overlap_warnings=base_warnings,
+        reasons=reasons, overlap_warnings=warnings,
     )
 
 

@@ -325,23 +325,41 @@ def build_lifecycle_event(
     }
 
 
-def _compute_fallback_sha256(source: dict[str, Any], session: dict[str, Any], events: list[Any]) -> str:
+def _compute_fallback_sha256(
+    source: dict[str, Any],
+    session: dict[str, Any],
+    events: list[Any],
+    token_records: Any = None,
+    turn_lifecycle: Any = None,
+) -> str:
     raw_sha = source.get("sha256")
     if isinstance(raw_sha, str) and _SHA256_HEX_RE.match(raw_sha.strip()):
         return raw_sha.strip().lower()
     clean_sess = {k: v for k, v in session.items() if k not in {"path", "cwd"}}
-    blob = json.dumps({"session": clean_sess, "events": events}, sort_keys=True, ensure_ascii=True, default=str)
+    payload: dict[str, Any] = {"session": clean_sess, "events": events}
+    if token_records is not None:
+        payload["token_records"] = token_records
+    if turn_lifecycle is not None:
+        payload["turn_lifecycle"] = turn_lifecycle
+    blob = json.dumps(payload, sort_keys=True, ensure_ascii=True, default=str)
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
-def _resolve_identity(source: dict[str, Any], session: dict[str, Any], events: list[Any]) -> tuple[str, str]:
+def _resolve_identity(
+    source: dict[str, Any],
+    session: dict[str, Any],
+    events: list[Any],
+    token_records: Any = None,
+    turn_lifecycle: Any = None,
+) -> tuple[str, str]:
     raw_sid = _nonempty_str(session.get("raw_session_id"))
     if raw_sid and session.get("identity_quality") in IDENTITY_QUALITIES:
         return raw_sid, str(session["identity_quality"])
     sess_sid = _nonempty_str(session.get("session_id"))
     if sess_sid and sess_sid != "unknown":
         return sess_sid, ("fallback" if sess_sid.startswith("unattributed:") else "native")
-    return f"unattributed:{_compute_fallback_sha256(source, session, events)[:16]}", "fallback"
+    sha = _compute_fallback_sha256(source, session, events, token_records, turn_lifecycle)
+    return f"unattributed:{sha[:16]}", "fallback"
 
 
 def _normalize_event(ev: dict[str, Any], eff_sid: str, harness: str) -> dict[str, Any]:
@@ -663,12 +681,13 @@ def normalize_trace_ir(raw_trace: dict[str, Any]) -> dict[str, Any]:
     """Normalize any agc-trace/v1 or legacy trace dict into the single canonical IR."""
     check_not_pre_redacted(raw_trace)
     source_in, session_in, events_in = _validate_trace_envelope(raw_trace)
-    raw_sid, identity_quality = _resolve_identity(source_in, session_in, events_in)
+    raw_toks_in, raw_lc_in = raw_trace.get("token_records"), raw_trace.get("turn_lifecycle")
+    raw_sid, identity_quality = _resolve_identity(source_in, session_in, events_in, raw_toks_in, raw_lc_in)
     harness = _nonempty_str(session_in.get("harness")) or "unknown"
     norm_events = [_normalize_event(ev, raw_sid, harness) for ev in events_in]
     norm_source: dict[str, Any] = {
         **source_in,
-        "sha256": _compute_fallback_sha256(source_in, session_in, events_in),
+        "sha256": _compute_fallback_sha256(source_in, session_in, events_in, raw_toks_in, raw_lc_in),
         "line_count": _nonneg_or(source_in.get("line_count"), len(norm_events)),
         "malformed_lines": _nonneg_or(source_in.get("malformed_lines"), 0),
         "truncated_records": _nonneg_or(source_in.get("truncated_records"), 0),
