@@ -509,8 +509,10 @@ def order_cross_session_events(
     regressed_sessions: set[str] | None = None,
 ) -> tuple[list[dict[str, Any]], bool]:
     """Sort events chronologically while enforcing within-session seq vs timestamp consistency."""
-    if len(events) <= 1:
-        return list(events), True
+    if not events:
+        return [], True
+    if len(events) == 1:
+        return list(events), (opt_seq(events[0].get("seq")) is not None)
     by_sess: dict[str, list[dict[str, Any]]] = {}
     for ev in events:
         by_sess.setdefault(str(ev.get("session_id") or ""), []).append(ev)

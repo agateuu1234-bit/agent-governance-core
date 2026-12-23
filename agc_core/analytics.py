@@ -496,11 +496,7 @@ def _scan_agc_invocations(
     final_reason: str | None = None
 
     raw_invs = list(observed["agc_invocations"])
-    ordered_invs, res_order_ok = (
-        order_cross_session_events(raw_invs, regressed_sessions=regressed_sessions)
-        if len(raw_invs) > 1
-        else (raw_invs, True)
-    )
+    ordered_invs, res_order_ok = order_cross_session_events(raw_invs, regressed_sessions=regressed_sessions)
     ambig_resolution = False
     if not res_order_ok:
         ordered_invs = sorted(raw_invs, key=event_sort_key)
@@ -1105,9 +1101,7 @@ def _compute_read_boundary(
     regressed_sessions: set[str] | None = None,
 ) -> tuple[int | None, bool, dict[str, Any] | None, bool]:
     invs = (observed or {}).get("agc_invocations") or []
-    ordered_invs, inv_order_ok = (
-        order_cross_session_events(invs, regressed_sessions=regressed_sessions) if len(invs) > 1 else (invs, True)
-    )
+    ordered_invs, inv_order_ok = order_cross_session_events(invs, regressed_sessions=regressed_sessions)
     res_invs = [
         inv for inv in ordered_invs
         if isinstance(inv.get("agc_payload"), dict) and inv["agc_payload"].get("status") in {"RESOLVED", "LOADED"}
@@ -1349,10 +1343,8 @@ def _check_fail_closed(
     *,
     regressed_sessions: set[str] | None = None,
 ) -> dict[str, Any]:
-    ordered_invs, inv_order_ok = (
-        order_cross_session_events(observed["agc_invocations"], regressed_sessions=regressed_sessions)
-        if len(observed["agc_invocations"]) > 1
-        else (observed["agc_invocations"], True)
+    ordered_invs, inv_order_ok = order_cross_session_events(
+        observed["agc_invocations"], regressed_sessions=regressed_sessions
     )
     block_inv = next(
         (
@@ -1407,10 +1399,8 @@ def _check_cross_harness_reverification(
     if not handoff_harnesses:
         return _opp("cross_harness_reverification", "Re-verify via agc load on cross-harness handoff", "cross_harness_handoff", "NA", "SAME_HARNESS")
 
-    ordered_invs, inv_order_ok = (
-        order_cross_session_events(observed["agc_invocations"], regressed_sessions=regressed_sessions)
-        if len(observed["agc_invocations"]) > 1
-        else (observed["agc_invocations"], True)
+    ordered_invs, inv_order_ok = order_cross_session_events(
+        observed["agc_invocations"], regressed_sessions=regressed_sessions
     )
     if not inv_order_ok and observed["agc_invocations"]:
         return _opp("cross_harness_reverification", "Re-verify via agc load on cross-harness handoff", "cross_harness_handoff", "U", "CROSS_SESSION_ORDERING_UNVERIFIABLE")

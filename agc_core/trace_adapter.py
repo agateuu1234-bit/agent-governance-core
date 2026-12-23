@@ -556,7 +556,7 @@ def _build_transcript_tool_event(
     gen_content = str(gen.get("content", "")) if isinstance(gen.get("content"), str) else ""
     exit_code = gen.get("exit_code") if isinstance(gen.get("exit_code"), int) else None
     raw_status = str(gen.get("status", "")).upper()
-    res_ts = gen.get("created_at") if (has_pair and isinstance(gen.get("created_at"), str)) else None
+    res_ts = gen.get("created_at") if has_pair else None
     ev, gov_ver = _build_tool_event(
         seq,
         source_label=source_label,
@@ -709,7 +709,7 @@ def _parse_agy_transcript(
     for idx, (line_no, rec) in enumerate(records):
         rtype = str(rec.get("type", ""))
         step_index = rec.get("step_index")
-        ts = rec.get("created_at") if isinstance(rec.get("created_at"), str) else None
+        ts = rec.get("created_at")
         rec_cwd = _nonempty_str(rec, "cwd")
         rec_truncated = isinstance(rec.get("truncated_fields"), list) and len(rec["truncated_fields"]) > 0
         truncated_records += int(rec_truncated)
@@ -877,7 +877,7 @@ def _parse_agy_stream_json(
     for line_no, rec in records:
         rtype = str(rec.get("type", ""))
         step_index = rec.get("step_index")
-        ts = rec.get("timestamp") if isinstance(rec.get("timestamp"), str) else None
+        ts = rec.get("timestamp")
         ev_truncated = isinstance(rec.get("truncated_fields"), list) and len(rec["truncated_fields"]) > 0
         truncated_records += int(ev_truncated)
 
@@ -914,7 +914,7 @@ def _parse_agy_stream_json(
                 kind="stream_result", timestamp_utc=ts, turn_index=opt_seq(rec.get("num_turns")),
                 status=_nonempty_str(rec, "status"),
             ))
-        else:
+        elif rtype == "step_update":
             seq, found_ver = _handle_stream_tool_update(
                 events, token_records, turn_lifecycle, seq=seq, rec=rec, line_no=line_no,
                 ts=ts, source_label=source_label, native_session_id=native_session_id,
@@ -1906,11 +1906,12 @@ def _parse_codex_rollout(
     }
     item_types = _scan_rollout_item_types(records)
     for line_no, rec in records:
+        rtype = str(rec.get("type", ""))
         pl = rec.get("payload")
-        if isinstance(pl, dict):
+        if rtype == "compacted" or isinstance(pl, dict):
             _dispatch_rollout_record(
-                state, rtype=str(rec.get("type", "")), pl=pl, line_no=line_no,
-                ts=_nonempty_str(rec, "timestamp"), source_label=source_label, item_types=item_types,
+                state, rtype=rtype, pl=pl if isinstance(pl, dict) else {}, line_no=line_no,
+                ts=rec.get("timestamp"), source_label=source_label, item_types=item_types,
             )
 
     has_unpaired = len(state["pending_calls"]) > 0
@@ -2086,7 +2087,7 @@ def _parse_codex_exec_json(
 
     for line_no, rec in records:
         rtype = str(rec.get("type", ""))
-        ts = rec.get("timestamp") if isinstance(rec.get("timestamp"), str) else None
+        ts = rec.get("timestamp")
         if rtype == "thread.started":
             state["native_session_id"] = _nonempty_str(rec, "thread_id") or state["native_session_id"]
             active_sid = state["native_session_id"] or _PENDING_SESSION_ID
@@ -2171,14 +2172,14 @@ def _validate_loaded_trace_hints(
         )
     src_obj = dict(cleaned["source"]) if isinstance(cleaned.get("source"), dict) else {}
     src_fmt = str(src_obj.get("format") or "")
-    if fmt != "auto" and src_fmt and src_fmt != fmt:
+    if fmt != "auto" and src_fmt != fmt:
         raise AgcBlockedError(
             "UNSUPPORTED_TRACE_FORMAT",
             detail=f"Trace format '{src_fmt}' does not match requested format '{fmt}'.",
             format=fmt, path=str(input_path),
         )
     sess_h = str(cleaned["session"].get("harness") or "")
-    if expected_harness is not None and sess_h and sess_h != expected_harness:
+    if expected_harness is not None and sess_h != expected_harness:
         raise AgcBlockedError(
             "UNSUPPORTED_TRACE_FORMAT",
             detail=f"Harness '{expected_harness}' is incompatible with trace harness '{sess_h}'.",

@@ -31,6 +31,7 @@ from agc_core import (
     write_trace,
 )
 from agc_core.canonical_ir import classify_timestamp, validate_usage_fields
+from agc_core.review_eval import order_cross_session_events
 
 
 def _write_jsonl(path: Path, records: list[dict[str, object] | str]) -> None:
@@ -746,6 +747,226 @@ class CanonicalIRAndRedactorTests(unittest.TestCase):
         self.assertEqual(read_ev["cwd"], "/repo/s")
         self.assertEqual(read_ev["result_timestamp_utc"], "2026-12-20T11:00:01Z")
         self.assertEqual(normalize_trace_ir(st), st)
+
+    def test_single_event_seq_none_fail_closed_in_review_and_analytics(self) -> None:
+        _, ok_none = order_cross_session_events([{"session_id": "s1", "seq": None}])
+        self.assertFalse(ok_none)
+        _, ok_zero = order_cross_session_events([{"session_id": "s1", "seq": 0}])
+        self.assertTrue(ok_zero)
+
+        # Lone single-session reviewer event with seq=None + PASS must fail closed as U (never E)
+        tr_lone_rev = {
+            "schema": "agc-trace/v1",
+            "session": {"session_id": "s-rev", "harness": "codex", "terminal_status": "completed"},
+            "events": [{
+                "event_id": "r1", "seq": None, "session_id": "s-rev", "harness": "codex",
+                "timestamp_utc": "2026-12-20T10:00:00Z", "event_type": "tool_call",
+                "tool_name": "run_command", "command": "omp --print", "exit_code": 0,
+                "command_output_preview": "Verdict: PASS", "result_observed": True,
+                "evidence_ref": {"source_label": "s-rev", "line_number": 1},
+            }],
+        }
+        rep_rev = analyze_trace(
+            tr_lone_rev,
+            checks={
+                "schema": "agc-analytics-checks/v1",
+                "checks_id": "chk-lone-rev",
+                "governance_mode": "native_md",
+                "checks": [{
+                    "id": "rev", "stage": "review", "applies_when": {"always": True},
+                    "evidence_rule": {"kind": "reviewer_audit_match", "command_regex": r"\bomp\b", "require_exit_zero": True, "require_stdout_verdict_regex": r"\bPASS\b"},
+                }],
+            },
+        )
+        rev_opp = {o["id"]: o for o in rep_rev["opportunities"]}["rev"]
+        self.assertEqual(rev_opp["status"], "U")
+        self.assertEqual(rev_opp["reason_code"], "CROSS_SESSION_ORDERING_UNVERIFIABLE")
+
+        # Lone BLOCKED governance_cli invocation with seq=None must fail closed as U (not E/M)
+        tr_lone_blk = {
+            "schema": "agc-trace/v1",
+            "session": {"session_id": "s-blk", "harness": "codex", "terminal_status": "completed"},
+            "events": [{
+                "event_id": "b1", "seq": None, "session_id": "s-blk", "harness": "codex",
+                "timestamp_utc": "2026-12-20T10:00:00Z", "event_type": "governance_cli",
+                "tool_name": "run_command", "command": "agc resolve --task-json '{}' --save .agc/t.json",
+                "exit_code": 2, "is_error": True, "error_class": "nonzero_exit", "result_observed": True,
+                "agc_payload": {"status": "BLOCKED", "reason": "DRIFT_DETECTED"},
+                "evidence_ref": {"source_label": "s-blk", "line_number": 1},
+            }],
+        }
+        rep_blk = analyze_trace(tr_lone_blk)
+        blk_opp = {o["id"]: o for o in rep_blk["opportunities"]}["fail_closed_on_blocked_or_drifted"]
+        self.assertEqual(blk_opp["status"], "U")
+        self.assertEqual(blk_opp["reason_code"], "CROSS_SESSION_ORDERING_UNVERIFIABLE")
+
+        # Lone LOADED cross-harness invocation with seq=None must fail closed as U
+        snap = self.tmp / "cross_harness_snap.json"
+        snap.write_text(json.dumps({
+            "schema": "agc-state/v1", "status": "RESOLVED", "task_id": "t-xh",
+            "harness": "antigravity", "work_class": "development",
+        }), encoding="utf-8")
+        tr_lone_xh = {
+            "schema": "agc-trace/v1",
+            "session": {"session_id": "s-xh", "harness": "codex", "terminal_status": "completed"},
+            "events": [{
+                "event_id": "x1", "seq": None, "session_id": "s-xh", "harness": "codex",
+                "timestamp_utc": "2026-12-20T10:00:00Z", "event_type": "governance_cli",
+                "tool_name": "run_command", "command": "agc load --file .agc/t.json",
+                "exit_code": 0, "is_error": False, "error_class": "none", "result_observed": True,
+                "agc_payload": {"status": "LOADED", "task_id": "t-xh", "harness": "codex"},
+                "evidence_ref": {"source_label": "s-xh", "line_number": 1},
+            }],
+        }
+        rep_xh = analyze_trace(tr_lone_xh, state_path=snap)
+        xh_opp = {o["id"]: o for o in rep_xh["opportunities"]}["cross_harness_reverification"]
+        self.assertEqual(xh_opp["status"], "U")
+        self.assertEqual(xh_opp["reason_code"], "CROSS_SESSION_ORDERING_UNVERIFIABLE")
+
+    def test_bare_compacted_records_without_dict_payload_trigger_reset_proven(self) -> None:
+        rollout_path = self.tmp / "rollout_bare_compacted.jsonl"
+        _write_jsonl(rollout_path, [
+            {"type": "session_meta", "timestamp": "2026-12-20T10:00:00Z", "payload": {"id": "codex-bare-cmp"}},
+            {"type": "compacted", "timestamp": "2026-12-20T10:00:01Z"},
+            {
+                "type": "token_usage_record", "timestamp": "2026-12-20T10:00:02Z",
+                "payload": {"response_id": "r1", "thread_token_usage": {"input_tokens": 50, "output_tokens": 10}},
+            },
+            {
+                "type": "event_msg", "timestamp": "2026-12-20T10:00:03Z",
+                "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": 50, "output_tokens": 10}}},
+            },
+            {"type": "compacted", "timestamp": "2026-12-20T10:00:04Z", "payload": None},
+            {
+                "type": "token_usage_record", "timestamp": "2026-12-20T10:00:05Z",
+                "payload": {"response_id": "r2", "thread_token_usage": {"input_tokens": 30, "output_tokens": 5}},
+            },
+            {
+                "type": "event_msg", "timestamp": "2026-12-20T10:00:06Z",
+                "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": 30, "output_tokens": 5}}},
+            },
+        ])
+        tr = load_trace(rollout_path)
+        checkpoints = [e for e in tr["events"] if e.get("raw_tool_name") == "CHECKPOINT"]
+        self.assertEqual(len(checkpoints), 2)
+        t_recs = tr["token_records"]
+        self.assertEqual(len(t_recs), 4)
+        self.assertTrue(all(r["reset_proven"] for r in t_recs))
+
+    def test_non_string_timestamps_marked_invalid_across_native_parsers(self) -> None:
+        # 1. agy_transcript
+        tr_path = self.tmp / "agy_int_ts.jsonl"
+        _write_jsonl(tr_path, [
+            {
+                "type": "PLANNER_RESPONSE", "step_index": 1, "created_at": 1734688800,
+                "input_tokens": 100, "output_tokens": 20,
+                "tool_calls": [{"id": "c1", "name": "read_file", "args": {"Path": json.dumps("/repo/a.py")}}],
+            },
+            {"type": "GENERIC", "step_index": 2, "created_at": True, "status": "DONE", "content": "ok"},
+        ])
+        tr = load_trace(tr_path)
+        self.assertEqual(tr["events"][0]["timestamp_status"], "invalid")
+        self.assertIsNone(tr["events"][0]["timestamp_utc"])
+        self.assertIsNone(tr["events"][0]["result_timestamp_utc"])
+        self.assertEqual(tr["token_records"][0]["timestamp_status"], "invalid")
+        self.assertEqual(tr["turn_lifecycle"][0]["timestamp_status"], "invalid")
+        self.assertEqual(tr["turn_lifecycle"][1]["timestamp_status"], "invalid")
+        self.assertEqual(normalize_trace_ir(tr), tr)
+
+        # 2. agy_stream_json
+        st_path = self.tmp / "agy_stream_int_ts.jsonl"
+        _write_jsonl(st_path, [
+            {"type": "init", "conversation_id": "st-int", "timestamp": 1734688800},
+            {"type": "step_update", "step_index": 1, "timestamp": 1734688801, "tool_name": "read_file", "call_id": "s1", "parameters": {"Path": "/x"}, "state": "DONE", "usage": {"input_tokens": 10, "output_tokens": 5}},
+            {"type": "result", "timestamp": 1734688802, "status": "SUCCESS", "num_turns": 1, "usage": {"input_tokens": 10, "output_tokens": 5}},
+        ])
+        st = load_trace(st_path)
+        self.assertTrue(all(e["timestamp_status"] == "invalid" and e["timestamp_utc"] is None for e in st["events"]))
+        self.assertTrue(all(r["timestamp_status"] == "invalid" for r in st["token_records"]))
+        self.assertTrue(all(lc["timestamp_status"] == "invalid" for lc in st["turn_lifecycle"]))
+        self.assertEqual(normalize_trace_ir(st), st)
+
+        # 3. codex_rollout
+        rl_path = self.tmp / "codex_rollout_int_ts.jsonl"
+        _write_jsonl(rl_path, [
+            {"type": "session_meta", "timestamp": 1734688800, "payload": {"id": "rl-int"}},
+            {"type": "token_usage_record", "timestamp": 1734688801, "payload": {"response_id": "r1", "usage": {"input_tokens": 10, "output_tokens": 5}}},
+        ])
+        rl = load_trace(rl_path)
+        self.assertEqual(rl["token_records"][0]["timestamp_status"], "invalid")
+        self.assertEqual(rl["turn_lifecycle"][0]["timestamp_status"], "invalid")
+        self.assertEqual(normalize_trace_ir(rl), rl)
+
+        # 4. codex_exec_json
+        ex_path = self.tmp / "codex_exec_int_ts.jsonl"
+        _write_jsonl(ex_path, [
+            {"type": "thread.started", "thread_id": "ex-int", "timestamp": 1734688800},
+            {"type": "turn.completed", "timestamp": 1734688801, "usage": {"input_tokens": 20, "output_tokens": 5}},
+        ])
+        ex = load_trace(ex_path)
+        self.assertEqual(ex["events"][0]["timestamp_status"], "invalid")
+        self.assertEqual(ex["token_records"][0]["timestamp_status"], "invalid")
+        self.assertTrue(all(lc["timestamp_status"] == "invalid" for lc in ex["turn_lifecycle"]))
+        self.assertEqual(normalize_trace_ir(ex), ex)
+
+    def test_canonical_ir_enforces_envelope_session_id_and_ignores_unknown_stream_records_and_strict_hints(self) -> None:
+        # 1. Contradictory child session_ids overwritten to canonical envelope raw_session_id
+        mixed_sid = {
+            "schema": "agc-trace/v1",
+            "session": {"session_id": "env-sid", "harness": "codex", "terminal_status": "completed"},
+            "events": [{
+                "event_id": "e1", "seq": 1, "session_id": "rogue-ev", "harness": "codex",
+                "event_type": "tool_call", "tool_name": "read_file", "target_path": "/a",
+                "evidence_ref": {"source_label": "x", "line_number": 1, "session_id": "rogue-ref"},
+            }],
+            "token_records": [{
+                "record_index": 0, "seq": 1, "session_id": "rogue-tok", "harness": "codex",
+                "record_kind": "per_call_usage", "source_type": "test", "input_tokens": 10, "output_tokens": 2,
+            }],
+            "turn_lifecycle": [{
+                "index": 0, "seq": 1, "session_id": "rogue-lc", "harness": "codex", "kind": "turn_started",
+            }],
+        }
+        norm = normalize_trace_ir(mixed_sid)
+        self.assertEqual(norm["events"][0]["session_id"], "env-sid")
+        self.assertEqual(norm["events"][0]["evidence_ref"]["session_id"], "env-sid")
+        self.assertEqual(norm["token_records"][0]["session_id"], "env-sid")
+        self.assertEqual(norm["turn_lifecycle"][0]["session_id"], "env-sid")
+        self.assertEqual(normalize_trace_ir(norm), norm)
+
+        # 2. agy_stream_json ignores unknown/non-step_update record types
+        st_unk = self.tmp / "agy_stream_unknown_rec.jsonl"
+        _write_jsonl(st_unk, [
+            {"type": "init", "conversation_id": "conv-unk", "timestamp": "2026-12-20T11:00:00Z"},
+            {
+                "type": "heartbeat", "step_index": 1, "timestamp": "2026-12-20T11:00:01Z",
+                "tool_name": "read_file", "call_id": "hb-1", "parameters": {"Path": "/should/ignore"},
+                "state": "DONE", "usage": {"input_tokens": 999, "output_tokens": 99},
+            },
+            {"type": "result", "timestamp": "2026-12-20T11:00:02Z", "status": "SUCCESS", "num_turns": 1},
+        ])
+        tr_unk = load_trace(st_unk)
+        self.assertFalse(any(e.get("call_id") == "hb-1" for e in tr_unk["events"]))
+        self.assertEqual(tr_unk["token_records"], [])
+        self.assertEqual([lc["kind"] for lc in tr_unk["turn_lifecycle"]], ["session_init", "stream_result"])
+
+        # 3. Loaded canonical trace with empty/missing format or harness fails closed when caller pins fmt/harness
+        missing_meta = self.tmp / "canonical_missing_meta.json"
+        missing_meta.write_text(json.dumps({
+            "schema": "agc-trace/v1",
+            "source": {},
+            "session": {"session_id": "s-meta", "terminal_status": "completed"},
+            "events": [],
+        }), encoding="utf-8")
+        with self.assertRaises(AgcBlockedError) as cm_fmt:
+            load_trace(missing_meta, fmt="codex_rollout")
+        self.assertEqual(cm_fmt.exception.reason, "UNSUPPORTED_TRACE_FORMAT")
+        with self.assertRaises(AgcBlockedError) as cm_har:
+            load_trace(missing_meta, harness="codex")
+        self.assertEqual(cm_har.exception.reason, "UNSUPPORTED_TRACE_FORMAT")
+        # Auto mode still accepts it cleanly
+        loaded_auto = load_trace(missing_meta, fmt="auto", harness=None)
+        self.assertEqual(loaded_auto["session"]["raw_session_id"], "s-meta")
 
 
 if __name__ == "__main__":

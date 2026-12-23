@@ -288,8 +288,7 @@ def _resolve_identity(source: dict[str, Any], session: dict[str, Any], events: l
 def _normalize_event(ev: dict[str, Any], eff_sid: str, harness: str) -> dict[str, Any]:
     out = dict(ev)
     out["seq"] = opt_seq(ev.get("seq"))
-    ev_sid = _nonempty_str(ev.get("session_id")) or eff_sid
-    out["session_id"] = ev_sid
+    out["session_id"] = eff_sid
     out["harness"] = _nonempty_str(ev.get("harness")) or harness
     out["timestamp_utc"], out["timestamp_status"] = classify_timestamp(
         ev.get("timestamp_utc"), prior_status=ev.get("timestamp_status")
@@ -300,7 +299,7 @@ def _normalize_event(ev: dict[str, Any], eff_sid: str, harness: str) -> dict[str
     out["direct_argv"] = [str(x) for x in raw_argv] if isinstance(raw_argv, list) and raw_argv else None
     ref = ev.get("evidence_ref")
     if isinstance(ref, dict):
-        out["evidence_ref"] = {**ref, "session_id": _nonempty_str(ref.get("session_id")) or ev_sid}
+        out["evidence_ref"] = {**ref, "session_id": eff_sid}
     return out
 
 
@@ -333,7 +332,7 @@ def _normalize_single_token_record(idx: int, rec: Any, eff_sid: str, harness: st
     usage_src, prior_reasons = _extract_token_record_usage(rec)
     return build_token_record(
         record_index=idx, line_number=rec.get("line_number"), seq=rec.get("seq"),
-        session_id=_nonempty_str(rec.get("session_id")) or eff_sid,
+        session_id=eff_sid,
         harness=_nonempty_str(rec.get("harness")) or harness,
         record_kind=str(rec.get("record_kind") or "per_call_usage"),
         source_type=str(rec.get("source_type") or "unknown"),
@@ -359,7 +358,7 @@ def _derive_event_lifecycle(ev: dict[str, Any], start_idx: int, eff_sid: str, ha
     et = str(ev.get("event_type") or "")
     ref = ev.get("evidence_ref")
     line_no = ref.get("line_number") if isinstance(ref, dict) else None
-    sid = str(ev.get("session_id") or eff_sid)
+    sid = eff_sid
     har = str(ev.get("harness") or harness)
     base = {"line_number": line_no, "seq": ev.get("seq"), "session_id": sid, "harness": har,
             "timestamp_utc": ev.get("timestamp_utc"), "prior_timestamp_status": ev.get("timestamp_status")}
@@ -415,7 +414,7 @@ def _normalize_turn_lifecycle(
             raise AgcBlockedError("CORRUPT_TRACE_INPUT", detail="Each turn_lifecycle entry must be an object.")
         out.append(build_lifecycle_event(
             index=idx, line_number=item.get("line_number"), seq=item.get("seq"),
-            session_id=_nonempty_str(item.get("session_id")) or eff_sid,
+            session_id=eff_sid,
             harness=_nonempty_str(item.get("harness")) or harness,
             kind=str(item.get("kind") or "tool_result"),
             timestamp_utc=item.get("timestamp_utc"), prior_timestamp_status=item.get("timestamp_status"),
