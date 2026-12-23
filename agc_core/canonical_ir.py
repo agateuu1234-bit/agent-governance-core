@@ -34,6 +34,15 @@ TURN_LIFECYCLE_KINDS = frozenset({
     "session_init",
     "stream_result",
 })
+TURN_LEVEL_LIFECYCLE_KINDS = frozenset({
+    "turn_started",
+    "turn_completed",
+    "turn_aborted",
+    "turn_failed",
+    "planner_tool_call",
+    "planner_done",
+    "stream_result",
+})
 RECOGNIZED_USAGE_KEYS = (
     "input_tokens",
     "output_tokens",
@@ -72,6 +81,47 @@ def event_sort_key(ev: dict[str, Any]) -> tuple[str, int, int, str]:
 def is_non_bool_nonneg_int(value: Any) -> bool:
     """Return True strictly for non-bool integers >= 0."""
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def build_turn_alias_map(
+    turn_lifecycle: list[dict[str, Any]],
+    token_records: list[dict[str, Any]],
+) -> dict[int, str]:
+    """Map each unambiguous turn_index -> turn_id observed across lifecycle & token records."""
+    idx_to_tids: dict[int, set[str]] = {}
+    for item in list(turn_lifecycle) + list(token_records):
+        if not isinstance(item, dict):
+            continue
+        tid = _nonempty_str(item.get("turn_id"))
+        tidx = opt_seq(item.get("turn_index"))
+        if tid is not None and tidx is not None:
+            idx_to_tids.setdefault(tidx, set()).add(tid)
+    return {idx: next(iter(tids)) for idx, tids in idx_to_tids.items() if len(tids) == 1}
+
+
+def canonical_turn_key(item: dict[str, Any], idx_to_tid: dict[int, str]) -> str | None:
+    """Resolve one logical turn key, collapsing unambiguous turn_index aliases onto tid:."""
+    tid = _nonempty_str(item.get("turn_id"))
+    if tid is not None:
+        return f"tid:{tid}"
+    tidx = opt_seq(item.get("turn_index"))
+    if tidx is not None:
+        mapped = idx_to_tid.get(tidx)
+        return f"tid:{mapped}" if mapped is not None else f"idx:{tidx}"
+    return None
+
+
+def canonicalize_turn_key_str(raw_key: str, idx_to_tid: dict[int, str]) -> str:
+    """Canonicalize a stored 'idx:<n>' key string through idx_to_tid when mapped."""
+    if raw_key.startswith("idx:"):
+        try:
+            tidx = int(raw_key[4:])
+        except ValueError:
+            return raw_key
+        mapped = idx_to_tid.get(tidx)
+        if mapped is not None:
+            return f"tid:{mapped}"
+    return raw_key
 
 
 def _nonempty_str(value: Any) -> str | None:
@@ -200,7 +250,10 @@ def build_token_record(
     prior_timestamp_status: str | None = None,
     response_id: str | None = None,
     turn_index: int | None = None,
-    reset_proven: bool = False,
+    turn_id: str | None = None,
+    inherited_from_session_id: str | None = None,
+    covered_turn_keys: list[str] | None = None,
+    reset_proven: Any = False,
     prior_invalid_reasons: list[str] | None = None,
 ) -> dict[str, Any]:
     """Construct one canonical token_records[] entry using strict usage validation."""
@@ -210,6 +263,8 @@ def build_token_record(
     if prior_invalid_reasons:
         reasons = sorted(set(reasons) | {str(r) for r in prior_invalid_reasons if isinstance(r, str) and r})
         valid = len(reasons) == 0
+    rid = _nonempty_str(response_id)
+    ctk = [str(k) for k in covered_turn_keys if isinstance(k, str) and k] if isinstance(covered_turn_keys, list) else []
     return {
         "record_index": record_index,
         "line_number": opt_seq(line_number),
@@ -221,9 +276,13 @@ def build_token_record(
         "is_checkpoint": bool(is_checkpoint),
         "timestamp_utc": ts_val,
         "timestamp_status": ts_status,
-        "response_id": _nonempty_str(response_id),
+        "response_id": rid,
+        "missing_response_id": rid is None,
         "turn_index": opt_seq(turn_index),
-        "reset_proven": bool(reset_proven),
+        "turn_id": _nonempty_str(turn_id),
+        "inherited_from_session_id": _nonempty_str(inherited_from_session_id),
+        "covered_turn_keys": ctk or None,
+        "reset_proven": (reset_proven is True),
         **counts,
         "usage_valid": valid,
         "usage_invalid_reasons": reasons,
@@ -244,7 +303,7 @@ def build_lifecycle_event(
     turn_id: str | None = None,
     call_id: str | None = None,
     status: str | None = None,
-    reset_proven: bool = False,
+    reset_proven: Any = False,
 ) -> dict[str, Any]:
     """Construct one canonical turn_lifecycle[] entry."""
     norm_kind = kind if kind in TURN_LIFECYCLE_KINDS else "tool_result"
@@ -262,7 +321,7 @@ def build_lifecycle_event(
         "turn_id": _nonempty_str(turn_id),
         "call_id": _nonempty_str(call_id),
         "status": _nonempty_str(status),
-        "reset_proven": bool(reset_proven),
+        "reset_proven": (reset_proven is True),
     }
 
 
@@ -303,17 +362,86 @@ def _normalize_event(ev: dict[str, Any], eff_sid: str, harness: str) -> dict[str
     return out
 
 
-def _adapt_legacy_token_records(session: dict[str, Any], eff_sid: str, harness: str) -> list[dict[str, Any]]:
+def _collect_ordered_lifecycle_keys(
+    norm_lc: list[dict[str, Any]], idx_to_tid: dict[int, str]
+) -> list[str]:
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for lc in norm_lc:
+        kind = lc.get("kind")
+        if kind not in TURN_LEVEL_LIFECYCLE_KINDS:
+            continue
+        if kind == "stream_result":
+            span = max(1, opt_seq(lc.get("turn_index")) or 1)
+            cands = [canonical_turn_key({"turn_index": i}, idx_to_tid) for i in range(1, span + 1)]
+        else:
+            cands = [canonical_turn_key(lc, idx_to_tid)]
+        for key in cands:
+            if key and key not in seen:
+                seen.add(key)
+                ordered.append(key)
+    return ordered
+
+
+def _select_legacy_turn_keys(
+    norm_lc: list[dict[str, Any]], eff_twu: int
+) -> list[str]:
+    idx_to_tid = build_turn_alias_map(norm_lc, [])
+    ordered = _collect_ordered_lifecycle_keys(norm_lc, idx_to_tid)
+    selected = list(ordered[:eff_twu])
+    seen = set(selected)
+    k = 1
+    while len(selected) < eff_twu:
+        cand = canonical_turn_key({"turn_index": k}, idx_to_tid)
+        if cand and cand not in seen:
+            seen.add(cand)
+            selected.append(cand)
+        k += 1
+    return selected
+
+
+def _resolve_legacy_binding(
+    selected: list[str], eff_twu: int, kind: str
+) -> tuple[str | None, int | None]:
+    if eff_twu == 1 and selected:
+        first = selected[0]
+        if first.startswith("tid:"):
+            return first[4:], None
+        if first.startswith("idx:"):
+            return None, int(first[4:])
+    if kind == "terminal_summary":
+        return None, eff_twu
+    return None, None
+
+
+def _adapt_legacy_token_records(
+    session: dict[str, Any], norm_lc: list[dict[str, Any]], eff_sid: str, harness: str
+) -> list[dict[str, Any]]:
     tu = session.get("token_usage")
-    if not isinstance(tu, dict) or tu.get("status") != "observed":
+    if not isinstance(tu, dict):
         return []
-    acct_map = {"terminal_result_summary": "terminal_summary", "cumulative_session_total": "cumulative_thread"}
-    kind = acct_map.get(str(tu.get("accounting") or ""), "per_call_usage")
-    usage_subset = {k: tu[k] for k in RECOGNIZED_USAGE_KEYS if k in tu and tu[k] is not None}
-    return [build_token_record(
-        record_index=0, line_number=None, seq=None, session_id=eff_sid, harness=harness,
-        record_kind=kind, source_type="legacy_session_token_usage", raw_usage=usage_subset,
-    )]
+    records: list[dict[str, Any]] = []
+    if tu.get("status") in {"observed", "partial"}:
+        acct_map = {"terminal_result_summary": "terminal_summary", "cumulative_session_total": "cumulative_thread"}
+        kind = acct_map.get(str(tu.get("accounting") or ""), "per_call_usage")
+        usage_subset = {k: tu[k] for k in RECOGNIZED_USAGE_KEYS if k in tu and tu[k] is not None}
+        twu = opt_seq(tu.get("turns_with_usage"))
+        eff_twu = twu if (twu is not None and twu > 0) else 1
+        selected = _select_legacy_turn_keys(norm_lc, eff_twu)
+        bound_tid, bound_tidx = _resolve_legacy_binding(selected, eff_twu, kind)
+        records.append(build_token_record(
+            record_index=0, line_number=None, seq=None, session_id=eff_sid, harness=harness,
+            record_kind=kind, source_type="legacy_session_token_usage", raw_usage=usage_subset,
+            turn_index=bound_tidx, turn_id=bound_tid, covered_turn_keys=list(selected),
+        ))
+    cp_cnt = opt_seq(tu.get("checkpoint_turns_excluded")) or 0
+    for _ in range(max(0, cp_cnt)):
+        records.append(build_token_record(
+            record_index=len(records), line_number=None, seq=None, session_id=eff_sid,
+            harness=harness, record_kind="per_call_usage", source_type="legacy_checkpoint",
+            raw_usage={"input_tokens": 0}, is_checkpoint=True, reset_proven=True,
+        ))
+    return records
 
 
 def _extract_token_record_usage(rec: dict[str, Any]) -> tuple[Any, list[str] | None]:
@@ -339,16 +467,18 @@ def _normalize_single_token_record(idx: int, rec: Any, eff_sid: str, harness: st
         raw_usage=usage_src, is_checkpoint=bool(rec.get("is_checkpoint")),
         timestamp_utc=rec.get("timestamp_utc"), prior_timestamp_status=rec.get("timestamp_status"),
         response_id=rec.get("response_id"), turn_index=rec.get("turn_index"),
-        reset_proven=bool(rec.get("reset_proven")), prior_invalid_reasons=prior_reasons,
+        turn_id=rec.get("turn_id"), inherited_from_session_id=rec.get("inherited_from_session_id"),
+        covered_turn_keys=rec.get("covered_turn_keys"),
+        reset_proven=(rec.get("reset_proven") is True), prior_invalid_reasons=prior_reasons,
     )
 
 
 def _normalize_token_records(
-    raw_trace: dict[str, Any], session: dict[str, Any], eff_sid: str, harness: str
+    raw_trace: dict[str, Any], session: dict[str, Any], norm_lc: list[dict[str, Any]], eff_sid: str, harness: str
 ) -> list[dict[str, Any]]:
     raw_records = raw_trace.get("token_records")
     if raw_records is None:
-        return _adapt_legacy_token_records(session, eff_sid, harness)
+        return _adapt_legacy_token_records(session, norm_lc, eff_sid, harness)
     if not isinstance(raw_records, list):
         raise AgcBlockedError("CORRUPT_TRACE_INPUT", detail="Trace field 'token_records' must be a list.")
     return [_normalize_single_token_record(idx, rec, eff_sid, harness) for idx, rec in enumerate(raw_records)]
@@ -381,6 +511,61 @@ def _derive_event_lifecycle(ev: dict[str, Any], start_idx: int, eff_sid: str, ha
     return [], False
 
 
+def _assign_legacy_turn_indices(
+    lifecycle: list[dict[str, Any]], has_trailing_fallback: bool
+) -> int:
+    cur_turn = 0
+    prev_closed = False
+    last_idx = len(lifecycle) - 1
+    for i, lc in enumerate(lifecycle):
+        kind = lc["kind"]
+        if kind == "session_init":
+            lc["turn_index"] = None
+            continue
+        if has_trailing_fallback and i == last_idx:
+            cur_turn = cur_turn or 1
+            lc["turn_index"] = cur_turn
+            continue
+        if kind in {"planner_tool_call", "planner_done", "stream_result"}:
+            if cur_turn == 0 or prev_closed:
+                cur_turn += 1
+            prev_closed = kind in {"planner_done", "stream_result"}
+        else:
+            cur_turn = cur_turn or 1
+        lc["turn_index"] = cur_turn
+    return cur_turn
+
+
+def _reconcile_legacy_lifecycle_turns(
+    lifecycle: list[dict[str, Any]],
+    *,
+    has_trailing_fallback: bool,
+    session: dict[str, Any],
+    eff_sid: str,
+    harness: str,
+) -> list[dict[str, Any]]:
+    cur_turn = _assign_legacy_turn_indices(lifecycle, has_trailing_fallback)
+    tu = session.get("token_usage")
+    declared_t = opt_seq(tu.get("turns_total")) if isinstance(tu, dict) else None
+    if declared_t is None or declared_t <= 0:
+        return lifecycle
+    if cur_turn < declared_t:
+        term = str(session.get("terminal_status") or "unknown")
+        pad_map = {"completed": "turn_completed", "failed": "turn_failed"}
+        pad_kind = pad_map.get(term, "turn_started")
+        for tidx in range(cur_turn + 1, declared_t + 1):
+            lifecycle.append(build_lifecycle_event(
+                index=len(lifecycle), line_number=None, seq=None,
+                session_id=eff_sid, harness=harness, kind=pad_kind, turn_index=tidx, status=term,
+            ))
+    elif cur_turn > declared_t:
+        for lc in lifecycle:
+            ti = opt_seq(lc.get("turn_index"))
+            if ti is not None and ti > declared_t:
+                lc["turn_index"] = declared_t
+    return lifecycle
+
+
 def _derive_legacy_lifecycle(
     events: list[dict[str, Any]], session: dict[str, Any], eff_sid: str, harness: str
 ) -> list[dict[str, Any]]:
@@ -391,13 +576,17 @@ def _derive_legacy_lifecycle(
         lifecycle.extend(items)
         saw_terminal = saw_terminal or is_term
     term = str(session.get("terminal_status") or "unknown")
+    appended_fallback = False
     if not saw_terminal and term in {"completed", "failed"}:
         kind = "turn_completed" if term == "completed" else "turn_failed"
         lifecycle.append(build_lifecycle_event(
             index=len(lifecycle), line_number=None, seq=None,
             session_id=eff_sid, harness=harness, kind=kind, status=term,
         ))
-    return lifecycle
+        appended_fallback = True
+    return _reconcile_legacy_lifecycle_turns(
+        lifecycle, has_trailing_fallback=appended_fallback, session=session, eff_sid=eff_sid, harness=harness
+    )
 
 
 def _normalize_turn_lifecycle(
@@ -420,7 +609,7 @@ def _normalize_turn_lifecycle(
             timestamp_utc=item.get("timestamp_utc"), prior_timestamp_status=item.get("timestamp_status"),
             turn_index=item.get("turn_index"), turn_id=item.get("turn_id"),
             call_id=item.get("call_id"), status=item.get("status"),
-            reset_proven=bool(item.get("reset_proven")),
+            reset_proven=(item.get("reset_proven") is True),
         ))
     return out
 
@@ -485,12 +674,14 @@ def normalize_trace_ir(raw_trace: dict[str, Any]) -> dict[str, Any]:
         "truncated_records": _nonneg_or(source_in.get("truncated_records"), 0),
     }
     norm_session = _build_norm_session(session_in, raw_sid, identity_quality, harness, norm_events)
+    norm_lc = _normalize_turn_lifecycle(raw_trace, norm_events, norm_session, raw_sid, harness)
+    norm_toks = _normalize_token_records(raw_trace, norm_session, norm_lc, raw_sid, harness)
     return {
         "schema": str(raw_trace.get("schema") or TRACE_SCHEMA),
         "ir_version": IR_VERSION,
         "source": norm_source,
         "session": norm_session,
         "events": norm_events,
-        "token_records": _normalize_token_records(raw_trace, norm_session, raw_sid, harness),
-        "turn_lifecycle": _normalize_turn_lifecycle(raw_trace, norm_events, norm_session, raw_sid, harness),
+        "token_records": norm_toks,
+        "turn_lifecycle": norm_lc,
     }

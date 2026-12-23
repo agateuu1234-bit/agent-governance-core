@@ -31,6 +31,19 @@ from .review_eval import (
     load_review_records,
     order_cross_session_events,
 )
+from .token_metering import (
+    aggregate_terminal_statuses,
+    build_uniform_agg_window,
+    default_token_usage as _default_token_usage,
+    detect_report_window_overlaps,
+    extract_report_window_entry as _extract_report_window_entry,
+    format_token_usage_markdown as _format_token_usage_line,
+    meter_trace,
+    meter_work_package,
+    normalize_token_usage as _normalize_token_usage,
+    parse_window_bounds,
+    project_workflow_window,
+)
 from .trace_adapter import is_conditional_shell_command
 
 CHECKS_SCHEMA = "agc-analytics-checks/v1"
@@ -191,44 +204,6 @@ def _is_load_command(command: str | None) -> bool:
 
 def _is_write_tool(ev: dict[str, Any]) -> bool:
     return ev.get("tool_name") in {"write_file", "edit_file"} and not ev.get("is_error") and bool(ev.get("result_observed", True))
-
-
-def _default_token_usage() -> dict[str, Any]:
-    return {
-        "status": "unknown",
-        "source": None,
-        "accounting": None,
-        "scope": "session_api_total_not_agc_overhead",
-        "input_tokens": None,
-        "output_tokens": None,
-        "cache_read_tokens": None,
-        "turns_with_usage": 0,
-        "turns_total": 0,
-        "coverage_ratio": None,
-        "checkpoint_turns_excluded": 0,
-    }
-
-
-def _normalize_token_usage(raw_usage: Any) -> dict[str, Any]:
-    if not isinstance(raw_usage, dict) or raw_usage.get("status") != "observed":
-        base = _default_token_usage()
-        if isinstance(raw_usage, dict):
-            base["turns_total"] = int(raw_usage.get("turns_total") or 0)
-            base["checkpoint_turns_excluded"] = int(raw_usage.get("checkpoint_turns_excluded") or 0)
-        return base
-    return {
-        "status": "observed",
-        "source": raw_usage.get("source") or "native_log_metadata",
-        "accounting": raw_usage.get("accounting"),
-        "scope": raw_usage.get("scope") or "session_api_total_not_agc_overhead",
-        "input_tokens": raw_usage.get("input_tokens"),
-        "output_tokens": raw_usage.get("output_tokens"),
-        "cache_read_tokens": raw_usage.get("cache_read_tokens"),
-        "turns_with_usage": int(raw_usage.get("turns_with_usage") or 0),
-        "turns_total": int(raw_usage.get("turns_total") or 0),
-        "coverage_ratio": raw_usage.get("coverage_ratio"),
-        "checkpoint_turns_excluded": int(raw_usage.get("checkpoint_turns_excluded") or 0),
-    }
 
 
 def _record_error_bucket(
@@ -1978,11 +1953,20 @@ def analyze_trace(
     roots: dict[str, Path] | None = None,
     profile_path: Path | None = None,
     governance_mode: str = "auto",
+    window_start: str | None = None,
+    window_end: str | None = None,
+    slice_workflow: bool | None = None,
 ) -> dict[str, Any]:
     """Correlate Declared/Resolved/Observed truth and emit an agc-analytics-report/v1 report."""
-    trace = normalize_trace_ir(trace)
+    bounds = parse_window_bounds(window_start, window_end)
+    eff_slice = bounds.active if slice_workflow is None else bool(slice_workflow)
+    ir = normalize_trace_ir(trace)
+    token_meter = meter_trace(ir, window_start=bounds.start_iso, window_end=bounds.end_iso)
+    proj_trace, wf_window = project_workflow_window(ir, bounds, slice_workflow=eff_slice)
+    trace = {**proj_trace, "session": {**proj_trace["session"], "token_usage": token_meter}}
     eff_mode = _resolve_analytics_governance_mode(governance_mode, checks)
     session = trace.get("session") or {}
+    source = trace.get("source") or {}
     declared_obj: dict[str, Any] = dict(declared) if declared else {"status": "unknown", "source": None, "catalog_schema": None, "profile_id": None}
     declared_obj["analytics_governance_mode"] = eff_mode
     if checks is not None:
@@ -2029,8 +2013,15 @@ def analyze_trace(
             "task_id": task_id,
             "work_package_ref": None,
             "session_ids": [session.get("session_id")],
+            "raw_session_ids": [session.get("raw_session_id")],
             "primary_harnesses": [session.get("harness", "unknown")],
         },
+        "source_provenance": {
+            "path": source.get("path"),
+            "format": source.get("format"),
+            "sha256": source.get("sha256"),
+        },
+        "workflow_event_window": wf_window,
         "declared": declared_obj,
         "resolved": resolved,
         "observed": {k: v for k, v in observed.items() if k != "assistant_messages"},
@@ -2164,12 +2155,7 @@ def _merge_wp_observed(primary_entries: list[tuple[str, dict[str, Any]]]) -> tup
             for ev in (tr.get("events") or [])
         )
 
-    if primary_entries and all(st == "completed" for st in term_statuses):
-        wp_term = "completed"
-    elif primary_entries:
-        wp_term = "incomplete"
-    else:
-        wp_term = "unknown"
+    wp_term = aggregate_terminal_statuses(term_statuses)
     merged["truncation_and_completeness"]["terminal_status"] = wp_term
     merged["truncation_and_completeness"]["has_truncated_output"] = any_trunc
     return merged, merged_events, wp_term, any_trunc
@@ -2188,36 +2174,43 @@ def analyze_work_package(
     governance_mode: str = "auto",
     review_records: list[dict[str, Any]] | None = None,
     target_revision: str | None = None,
+    window_start: str | None = None,
+    window_end: str | None = None,
+    slice_workflow: bool | None = None,
 ) -> dict[str, Any]:
     """Analyze a multi-session work package cohesively with sidecar isolation and review records."""
     wp_id = (work_package_id or "").strip()
     if not wp_id:
         raise AgcBlockedError("MISSING_WORK_PACKAGE_ID", detail="work_package_id must be a non-empty string.")
+    bounds = parse_window_bounds(window_start, window_end)
+    eff_slice = bounds.active if slice_workflow is None else bool(slice_workflow)
     traces = [normalize_trace_ir(tr) for tr in traces]
     eff_mode = _resolve_analytics_governance_mode(governance_mode, checks)
 
-    primary_entries: list[tuple[str, dict[str, Any]]] = []
-    excluded_sidecars: list[str] = []
-    session_ids: list[str] = []
-    harnesses: list[str] = []
-    token_usage_by_session: list[dict[str, Any]] = []
+    disambig = _disambiguate_wp_traces(traces)
+    eff_sids = [sid for sid, _ in disambig]
+    ordered_traces = [tr for _, tr in disambig]
+    wp_metering = meter_work_package(
+        ordered_traces, eff_sids=eff_sids, window_start=bounds.start_iso, window_end=bounds.end_iso
+    )
 
-    for eff_sid, tr in _disambiguate_wp_traces(traces):
+    primary_entries: list[tuple[str, dict[str, Any]]] = []
+    primary_windows: list[dict[str, Any]] = []
+    session_ids: list[str] = []
+    raw_session_ids: list[str] = []
+    harnesses: list[str] = []
+
+    for eff_sid, tr in disambig:
         sess = tr.get("session") or {}
         har = str(sess.get("harness") or "unknown")
         role_hint = sess.get("session_role_hint")
         _append_unique(session_ids, eff_sid)
-        token_usage_by_session.append({
-            "session_id": eff_sid,
-            "harness": har,
-            "session_role_hint": role_hint,
-            "token_usage": _normalize_token_usage(sess.get("token_usage")),
-        })
-        if role_hint == "auto_review_sidecar":
-            excluded_sidecars.append(eff_sid)
-        else:
+        _append_unique(raw_session_ids, sess.get("raw_session_id"))
+        if role_hint != "auto_review_sidecar":
             _append_unique(harnesses, har)
-            primary_entries.append((eff_sid, tr))
+            proj_tr, wf_win = project_workflow_window(tr, bounds, slice_workflow=eff_slice)
+            primary_entries.append((eff_sid, proj_tr))
+            primary_windows.append(wf_win)
 
     declared_obj: dict[str, Any] = dict(declared) if declared else {"status": "unknown", "source": None, "catalog_schema": None, "profile_id": None}
     declared_obj["analytics_governance_mode"] = eff_mode
@@ -2225,6 +2218,20 @@ def analyze_work_package(
     declared_obj["rule_ids"] = [c["id"] for c in checks.get("checks", [])] if checks is not None else []
 
     observed, merged_events, wp_term, any_trunc = _merge_wp_observed(primary_entries)
+    observed["token_usage"] = wp_metering["observed_token_usage"]
+    observed["token_usage_deduplicated_by_provider"] = wp_metering["token_usage_deduplicated_by_provider"]
+    wp_wf_window = {
+        "active": bounds.active,
+        "window_start": bounds.start_iso,
+        "window_end": bounds.end_iso,
+        "boundary_semantics": "half_open_utc",
+        "slice_workflow": eff_slice,
+        "events_in_window": sum(int(w.get("events_in_window") or 0) for w in primary_windows),
+        "events_excluded_out_of_window": sum(int(w.get("events_excluded_out_of_window") or 0) for w in primary_windows),
+        "events_excluded_undated": sum(int(w.get("events_excluded_undated") or 0) for w in primary_windows),
+        "late_results_scrubbed": sum(int(w.get("late_results_scrubbed") or 0) for w in primary_windows),
+        "windowed_terminal_status": wp_term,
+    }
     reg = find_clock_regressed_sessions(
         list(merged_events)
         + list(observed.get("files_read") or [])
@@ -2278,11 +2285,13 @@ def analyze_work_package(
             "task_id": resolved.get("task_id") or wp_id,
             "work_package_ref": wp_id,
             "session_ids": session_ids,
+            "raw_session_ids": raw_session_ids,
             "primary_harnesses": harnesses,
         },
         "target_revision": target_revision,
-        "excluded_sidecar_sessions": excluded_sidecars,
-        "token_usage_by_session": token_usage_by_session,
+        "workflow_event_window": wp_wf_window,
+        "excluded_sidecar_sessions": wp_metering["excluded_sidecar_sessions"],
+        "token_usage_by_session": wp_metering["token_usage_by_session"],
         "declared": declared_obj,
         "resolved": resolved,
         "observed": {k: v for k, v in observed.items() if k != "assistant_messages"},
@@ -2313,6 +2322,9 @@ def aggregate_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
     native_friction: list[dict[str, Any]] = []
     approval_denials: list[dict[str, Any]] = []
     token_usage_by_session: list[dict[str, Any]] = []
+    wp_token_meters: list[dict[str, Any]] = []
+    per_report_windows: list[dict[str, Any]] = []
+
     for rep in reports:
         all_opps.extend(rep.get("opportunities") or [])
         ru = rep.get("report_unit") or {}
@@ -2325,14 +2337,37 @@ def aggregate_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
         blockers.extend(hl.get("blockers") or [])
         native_friction.extend(hl.get("native_friction") or [])
         approval_denials.extend(hl.get("approval_denials") or [])
-        token_usage_by_session.append({
-            "session_id": (ru.get("session_ids") or ["unknown"])[0],
-            "harness": (ru.get("primary_harnesses") or ["unknown"])[0],
-            "token_usage": (rep.get("observed") or {}).get("token_usage") or {"status": "unknown"},
-        })
+        per_report_windows.append(_extract_report_window_entry(rep))
+
+        rep_by_sess = rep.get("token_usage_by_session")
+        if isinstance(rep_by_sess, list) and rep_by_sess:
+            for item in rep_by_sess:
+                if isinstance(item, dict):
+                    token_usage_by_session.append({
+                        **item,
+                        "token_usage": _normalize_token_usage(item.get("token_usage")),
+                    })
+        else:
+            prov = rep.get("source_provenance") if isinstance(rep.get("source_provenance"), dict) else {}
+            raw_sids = ru.get("raw_session_ids") or ru.get("session_ids") or ["unknown"]
+            token_usage_by_session.append({
+                "session_id": (ru.get("session_ids") or ["unknown"])[0],
+                "raw_session_id": raw_sids[0],
+                "source_sha256": prov.get("sha256"),
+                "harness": (ru.get("primary_harnesses") or ["unknown"])[0],
+                "token_usage": _normalize_token_usage((rep.get("observed") or {}).get("token_usage")),
+            })
+        dedup_prov = (rep.get("observed") or {}).get("token_usage_deduplicated_by_provider")
+        if isinstance(dedup_prov, dict) and dedup_prov:
+            wp_token_meters.append({
+                "work_package_id": rep.get("work_package_id") or ru.get("work_package_ref") or ru.get("task_id"),
+                "token_usage_deduplicated_by_provider": dedup_prov,
+            })
 
     counts, metrics = _compute_counts_and_metrics(all_opps)
     breakdown = _compute_execution_breakdown(all_opps)
+    overlap_warnings = detect_report_window_overlaps(reports)
+    uniform_window = build_uniform_agg_window(per_report_windows)
     agg_highlights = {
         "deviations": [o for o in all_opps if o.get("status") == "M"],
         "unknowns": [o for o in all_opps if o.get("status") in {"U", "AU"}],
@@ -2347,7 +2382,11 @@ def aggregate_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
         "task_ids": task_ids,
         "session_ids": session_ids,
         "primary_harnesses": harnesses,
+        "per_report_windows": per_report_windows,
+        "workflow_event_window": uniform_window,
+        "overlap_warnings": overlap_warnings,
         "token_usage_by_session": token_usage_by_session,
+        "wp_token_meters": wp_token_meters,
         "stages": _group_by_stage(all_opps),
         "counts": counts,
         "metrics": metrics,
@@ -2360,46 +2399,6 @@ def aggregate_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
             "highlights": agg_highlights,
         },
     }
-
-
-def _tok_val(val: Any) -> str:
-    return str(val) if isinstance(val, int) and not isinstance(val, bool) else "unknown"
-
-
-def _format_token_usage_line(report: dict[str, Any]) -> str:
-    by_sess = report.get("token_usage_by_session")
-    if isinstance(by_sess, list) and by_sess:
-        lines = ["- **Token Usage (Session API Total, NOT AGC Overhead; NOT summed or compared across providers/sessions):**"]
-        for item in by_sess:
-            sid = item.get("session_id") or "unknown"
-            har = item.get("harness") or "unknown"
-            u = item.get("token_usage") or {}
-            if u.get("status") == "observed":
-                lines.append(
-                    f"  - `{sid}` (`{har}`): `input={_tok_val(u.get('input_tokens'))}`, "
-                    f"`output={_tok_val(u.get('output_tokens'))}`, "
-                    f"`cache_read={_tok_val(u.get('cache_read_tokens'))}` (`accounting={u.get('accounting') or 'native_log_metadata'}`)"
-                )
-            else:
-                lines.append(f"  - `{sid}` (`{har}`): `UNKNOWN` (not present in trace)")
-        return "\n".join(lines)
-    usage = (report.get("observed") or {}).get("token_usage") or {}
-    if usage.get("status") == "observed":
-        turns_w = usage.get("turns_with_usage") or 0
-        turns_t = usage.get("turns_total") or 0
-        cov = usage.get("coverage_ratio")
-        cov_str = f"{turns_w}/{turns_t} ({cov})" if turns_t else f"{turns_w} turns"
-        cp_excl = usage.get("checkpoint_turns_excluded") or 0
-        cp_note = f", excludes {cp_excl} checkpoint turns" if cp_excl else ""
-        acct = usage.get("accounting") or "native_log_metadata"
-        return (
-            f"- **Token Usage (Session API Total, NOT AGC Overhead):** "
-            f"`input={_tok_val(usage.get('input_tokens'))}`, "
-            f"`output={_tok_val(usage.get('output_tokens'))}`, "
-            f"`cache_read={_tok_val(usage.get('cache_read_tokens'))}`, "
-            f"`coverage={cov_str}` (`accounting={acct}`, `source={usage.get('source')}`{cp_note})"
-        )
-    return "- **Token Usage (Session API Total, NOT AGC Overhead):** `UNKNOWN` (not present in trace)"
 
 
 def _render_highlight_lines(highlights: dict[str, Any]) -> list[str]:

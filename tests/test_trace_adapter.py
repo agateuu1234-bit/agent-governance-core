@@ -85,6 +85,12 @@ class TraceAdapterTests(unittest.TestCase):
                     "exit_code": 0,
                     "content": 'Command exited with code 0.\n\nCommand output:\n{"status":"DISCOVERED","skills":[]}\n',
                 },
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "step_index": 5,
+                    "status": "DONE",
+                    "content": "Completed discovery.",
+                },
             ],
         )
 
@@ -365,7 +371,7 @@ class TraceAdapterTests(unittest.TestCase):
                     "status": "DONE",
                     "input_tokens": 250,
                     "output_tokens": 50,
-                    "cache_read_tokens": 900,
+                    "cache_read_tokens": 150,
                     "content": "Completed.",
                 },
             ],
@@ -380,11 +386,18 @@ class TraceAdapterTests(unittest.TestCase):
                 "scope": "session_api_total_not_agc_overhead",
                 "input_tokens": 1250,
                 "output_tokens": 200,
-                "cache_read_tokens": 1300,
+                "cache_read_tokens": 550,
+                "reasoning_output_tokens": None,
                 "turns_with_usage": 2,
                 "turns_total": 2,
                 "coverage_ratio": 1.0,
                 "checkpoint_turns_excluded": 0,
+                "reasons": [],
+                "overlap_warnings": [],
+                "dedup_scope": "single_analysis_input",
+                "window_start": None,
+                "window_end": None,
+                "cumulative_reference": None,
             },
         )
         self.assertNotIn("secret internal reasoning", json.dumps(t_obs))
@@ -414,10 +427,17 @@ class TraceAdapterTests(unittest.TestCase):
                 "input_tokens": 300,
                 "output_tokens": 40,
                 "cache_read_tokens": 120,
+                "reasoning_output_tokens": None,
                 "turns_with_usage": 1,
                 "turns_total": 1,
                 "coverage_ratio": 1.0,
                 "checkpoint_turns_excluded": 0,
+                "reasons": [],
+                "overlap_warnings": [],
+                "dedup_scope": "single_analysis_input",
+                "window_start": None,
+                "window_end": None,
+                "cumulative_reference": None,
             },
         )
 
@@ -441,10 +461,17 @@ class TraceAdapterTests(unittest.TestCase):
                 "input_tokens": None,
                 "output_tokens": None,
                 "cache_read_tokens": None,
+                "reasoning_output_tokens": None,
                 "turns_with_usage": 0,
                 "turns_total": 1,
                 "coverage_ratio": None,
                 "checkpoint_turns_excluded": 0,
+                "reasons": [],
+                "overlap_warnings": [],
+                "dedup_scope": "single_analysis_input",
+                "window_start": None,
+                "window_end": None,
+                "cumulative_reference": None,
             },
         )
 
@@ -462,17 +489,24 @@ class TraceAdapterTests(unittest.TestCase):
         self.assertEqual(
             t_part["session"]["token_usage"],
             {
-                "status": "observed",
+                "status": "partial",
                 "source": "native_log_metadata",
                 "accounting": "sum_of_per_turn_usage",
                 "scope": "session_api_total_not_agc_overhead",
                 "input_tokens": 400,
                 "output_tokens": 50,
                 "cache_read_tokens": None,
+                "reasoning_output_tokens": None,
                 "turns_with_usage": 1,
                 "turns_total": 2,
                 "coverage_ratio": 0.5,
                 "checkpoint_turns_excluded": 1,
+                "reasons": ["partial_per_call_turn_coverage"],
+                "overlap_warnings": [],
+                "dedup_scope": "single_analysis_input",
+                "window_start": None,
+                "window_end": None,
+                "cumulative_reference": None,
             },
         )
         cp_evts = [e for e in t_part["events"] if e.get("raw_tool_name") == "CHECKPOINT"]
@@ -759,8 +793,11 @@ class TraceAdapterTests(unittest.TestCase):
         self.assertEqual(usage["input_tokens"], 2500)
         self.assertEqual(usage["cache_read_tokens"], 1600)
         self.assertEqual(usage["output_tokens"], 200)
-        self.assertEqual(usage["accounting"], "cumulative_session_total")
-        self.assertEqual(usage["turns_with_usage"], 2)
+        self.assertEqual(usage["accounting"], "sum_of_per_turn_usage")
+        self.assertEqual(usage["turns_with_usage"], 1)
+        self.assertEqual(usage["turns_total"], 1)
+        self.assertIsNotNone(usage["cumulative_reference"])
+        self.assertEqual(usage["cumulative_reference"]["input_tokens"], 2500)
 
     def test_codex_rollout_fallback_function_call_custom_tool_call_and_incomplete_unpaired(self) -> None:
         from agc_core.trace_adapter import load_trace

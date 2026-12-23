@@ -26,6 +26,7 @@ from .canonical_ir import (
 )
 from .emit_redactor import redact_blocked_error, redact_trace_payload
 from .resolver import AgcBlockedError
+from .token_metering import meter_trace, parse_window_bounds, project_workflow_window
 
 TRACE_SCHEMA = "agc-trace/v1"
 _PENDING_SESSION_ID = "__agc_pending_session__"
@@ -274,83 +275,6 @@ def _actor_provenance(tool_name: str, call_id: str | None) -> dict[str, Any]:
     return {"actor_kind": "primary", "parent_call_id": None}
 
 
-def _init_token_usage_acc() -> dict[str, Any]:
-    return {
-        "input_tokens": 0,
-        "output_tokens": 0,
-        "cache_read_tokens": 0,
-        "seen_fields": set(),
-        "turns_with_usage": 0,
-        "turns_total": 0,
-        "checkpoint_turns_excluded": 0,
-    }
-
-
-def _accumulate_token_usage(
-    acc: dict[str, Any],
-    source: Any,
-    *,
-    is_checkpoint: bool = False,
-    count_turn: bool = True,
-) -> None:
-    keys = ("input_tokens", "output_tokens", "cache_read_tokens")
-    if is_checkpoint:
-        if isinstance(source, dict) and any(
-            isinstance(source.get(k), int) and not isinstance(source.get(k), bool) and source[k] >= 0
-            for k in keys
-        ):
-            acc["checkpoint_turns_excluded"] += 1
-        return
-    if count_turn:
-        acc["turns_total"] += 1
-    if not isinstance(source, dict):
-        return
-    found = False
-    for key in keys:
-        val = source.get(key)
-        if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
-            acc[key] += val
-            acc["seen_fields"].add(key)
-            found = True
-    if found:
-        acc["turns_with_usage"] += 1
-
-
-def _finalize_token_usage(acc: dict[str, Any], *, accounting: str = "sum_of_per_turn_usage") -> dict[str, Any]:
-    turns_total = int(acc["turns_total"])
-    turns_with = int(acc["turns_with_usage"])
-    cp_excl = int(acc["checkpoint_turns_excluded"])
-    seen = acc["seen_fields"]
-    cov = round(turns_with / turns_total, 4) if (turns_total > 0 and turns_with > 0) else None
-    if turns_with > 0:
-        return {
-            "status": "observed",
-            "source": "native_log_metadata",
-            "accounting": accounting,
-            "scope": "session_api_total_not_agc_overhead",
-            "input_tokens": acc["input_tokens"] if "input_tokens" in seen else None,
-            "output_tokens": acc["output_tokens"] if "output_tokens" in seen else None,
-            "cache_read_tokens": acc["cache_read_tokens"] if "cache_read_tokens" in seen else None,
-            "turns_with_usage": turns_with,
-            "turns_total": turns_total,
-            "coverage_ratio": cov,
-            "checkpoint_turns_excluded": cp_excl,
-        }
-    return {
-        "status": "unknown",
-        "source": None,
-        "accounting": None,
-        "scope": "session_api_total_not_agc_overhead",
-        "input_tokens": None,
-        "output_tokens": None,
-        "cache_read_tokens": None,
-        "turns_with_usage": 0,
-        "turns_total": turns_total,
-        "coverage_ratio": None,
-        "checkpoint_turns_excluded": cp_excl,
-    }
-
-
 def _make_event(
     seq: int,
     *,
@@ -585,15 +509,21 @@ def _build_transcript_tool_event(
 
 def _infer_transcript_terminal_status(
     records: list[tuple[int, dict[str, Any]]],
-    saw_end_message: bool,
+    last_planner_closed_ok: bool,
+    saw_planner_error: bool = False,
     has_unpaired_trailing_tool: bool = False,
 ) -> str:
     if not records:
         return "unknown"
+    if saw_planner_error:
+        return "failed"
     last_rec = records[-1][1]
-    if has_unpaired_trailing_tool or (str(last_rec.get("type", "")) == "PLANNER_RESPONSE" and bool(last_rec.get("tool_calls"))):
+    last_type = str(last_rec.get("type", ""))
+    if has_unpaired_trailing_tool or (last_type == "PLANNER_RESPONSE" and bool(last_rec.get("tool_calls"))):
         return "incomplete"
-    if saw_end_message or str(last_rec.get("status", "")).upper() == "DONE":
+    if last_type == "GENERIC":
+        return "incomplete"
+    if last_planner_closed_ok:
         return "completed"
     return "unknown"
 
@@ -625,7 +555,9 @@ def _maybe_record_transcript_usage(
         session_id=_PENDING_SESSION_ID, harness="antigravity",
         record_kind="per_call_usage", source_type=source_type,
         raw_usage=raw_u, is_checkpoint=is_checkpoint, timestamp_utc=ts,
-        response_id=rid, turn_index=turn_index, reset_proven=is_checkpoint,
+        response_id=rid, turn_index=turn_index,
+        inherited_from_session_id=_nonempty_str(rec, "inherited_from_session_id"),
+        reset_proven=is_checkpoint,
     ))
 
 
@@ -644,12 +576,14 @@ def _handle_transcript_planner_turn(
     rec_cwd: str | None,
     rec_truncated: bool,
     planner_turn_idx: int,
-) -> tuple[int, str | None, bool, bool]:
+) -> tuple[int, str | None, bool, bool, bool]:
     tool_calls = rec.get("tool_calls") if isinstance(rec.get("tool_calls"), list) else []
     step_index = rec.get("step_index")
     if not tool_calls:
         content = str(rec.get("content", "")).strip()
-        if content or str(rec.get("status", "")).upper() == "DONE":
+        st_upper = str(rec.get("status", "")).upper()
+        is_err = st_upper in {"ERROR", "FAILED"}
+        if content or st_upper == "DONE" or is_err:
             turn_lifecycle.append(build_lifecycle_event(
                 index=len(turn_lifecycle), line_number=line_no, seq=None,
                 session_id=_PENDING_SESSION_ID, harness="antigravity", kind="planner_done",
@@ -660,9 +594,10 @@ def _handle_transcript_planner_turn(
             events.append(_make_event(
                 seq, source_label=source_label, line_number=line_no, step_index=step_index,
                 ts=ts, cwd=rec_cwd, event_type="assistant_message", truncated=rec_truncated,
-                text_preview=_truncate_preview(content),
+                is_error=is_err, text_preview=_truncate_preview(content),
             ))
-        return seq, None, bool(content), False
+        closed_ok = (not is_err) and (bool(content) or st_upper == "DONE")
+        return seq, None, closed_ok, is_err, False
 
     first_cid = _nonempty_str(tool_calls[0], "id") if isinstance(tool_calls[0], dict) else None
     turn_lifecycle.append(build_lifecycle_event(
@@ -686,7 +621,7 @@ def _handle_transcript_planner_turn(
             paired_generic_call_ids[gen_line] = ev["call_id"]
         gov_ver = found_ver or gov_ver
         events.append(ev)
-    return seq, gov_ver, False, (len(paired_generics) < len(tool_calls))
+    return seq, gov_ver, False, False, (len(paired_generics) < len(tool_calls))
 
 
 def _parse_agy_transcript(
@@ -700,8 +635,8 @@ def _parse_agy_transcript(
     truncated_records = 0
     model_name: str | None = None
     gov_version = "unknown"
-    saw_end_message = False
-    usage_acc = _init_token_usage_acc()
+    last_planner_closed_ok = False
+    saw_planner_error = False
     last_planner_unpaired = False
     planner_turn_idx = 0
     paired_generic_call_ids: dict[int, str] = {}
@@ -716,6 +651,7 @@ def _parse_agy_transcript(
 
         if rtype == "USER_INPUT":
             last_planner_unpaired = False
+            last_planner_closed_ok = False
             seq += 1
             events.append(_make_event(
                 seq, source_label=source_label, line_number=line_no, step_index=step_index,
@@ -730,12 +666,12 @@ def _parse_agy_transcript(
                 ts=ts, cwd=rec_cwd, event_type="system_note", raw_tool_name="CHECKPOINT",
                 truncated=rec_truncated, text_preview="CHECKPOINT",
             ))
-            _accumulate_token_usage(usage_acc, rec, is_checkpoint=True, count_turn=False)
             _maybe_record_transcript_usage(
                 token_records, rec=rec, line_no=line_no, seq=seq, ts=ts,
                 source_type="CHECKPOINT", is_checkpoint=True, turn_index=planner_turn_idx or None,
             )
         elif rtype == "GENERIC":
+            last_planner_closed_ok = False
             turn_lifecycle.append(build_lifecycle_event(
                 index=len(turn_lifecycle), line_number=line_no, seq=None,
                 session_id=_PENDING_SESSION_ID, harness="antigravity", kind="tool_result",
@@ -744,29 +680,31 @@ def _parse_agy_transcript(
             ))
         elif rtype == "PLANNER_RESPONSE":
             planner_turn_idx += 1
-            _accumulate_token_usage(usage_acc, rec, is_checkpoint=False, count_turn=True)
             _maybe_record_transcript_usage(
                 token_records, rec=rec, line_no=line_no, seq=None, ts=ts,
                 source_type="PLANNER_RESPONSE", is_checkpoint=False, turn_index=planner_turn_idx,
             )
             model_name = _nonempty_str(rec, "model") or model_name
-            seq, found_ver, ended, last_planner_unpaired = _handle_transcript_planner_turn(
+            seq, found_ver, closed_ok, is_err, last_planner_unpaired = _handle_transcript_planner_turn(
                 events, turn_lifecycle, paired_generic_call_ids, records,
                 idx=idx, line_no=line_no, rec=rec, seq=seq, source_label=source_label,
                 ts=ts, rec_cwd=rec_cwd, rec_truncated=rec_truncated, planner_turn_idx=planner_turn_idx,
             )
             gov_version = found_ver or gov_version
-            saw_end_message = saw_end_message or ended
+            last_planner_closed_ok = closed_ok
+            saw_planner_error = is_err
 
     session = {
         "session_id": _PENDING_SESSION_ID,
         "harness": "antigravity",
         "cwd": None,
-        "terminal_status": _infer_transcript_terminal_status(records, saw_end_message, last_planner_unpaired),
+        "terminal_status": _infer_transcript_terminal_status(
+            records, last_planner_closed_ok, saw_planner_error, last_planner_unpaired
+        ),
         "model": model_name,
         "governance_version": gov_version,
         "has_truncated_output": truncated_records > 0 or any(e["truncated"] for e in events),
-        "token_usage": _finalize_token_usage(usage_acc, accounting="sum_of_per_turn_usage"),
+        "token_usage": {"status": "unknown"},
     }
     return {
         "session": session,
@@ -832,6 +770,7 @@ def _handle_stream_tool_update(
             record_kind="per_call_usage", source_type="step_update.usage",
             raw_usage=rec["usage"], is_checkpoint=False, timestamp_utc=ts,
             response_id=_nonempty_str(rec, "call_id"), turn_index=opt_seq(step_index),
+            inherited_from_session_id=_nonempty_str(rec, "inherited_from_session_id"),
         ))
     raw_name = rec.get("tool_name") if isinstance(rec.get("tool_name"), str) else None
     if not raw_name:
@@ -872,7 +811,6 @@ def _parse_agy_stream_json(
     native_session_id: str | None = None
     gov_version = "unknown"
     terminal_status = "unknown"
-    usage_acc = _init_token_usage_acc()
 
     for line_no, rec in records:
         rtype = str(rec.get("type", ""))
@@ -896,7 +834,6 @@ def _parse_agy_stream_json(
                 kind="session_init", timestamp_utc=ts,
             ))
         elif rtype == "result":
-            _accumulate_token_usage(usage_acc, rec.get("usage"), is_checkpoint=False, count_turn=True)
             if "usage" in rec:
                 token_records.append(build_token_record(
                     record_index=len(token_records), line_number=line_no, seq=None,
@@ -930,7 +867,7 @@ def _parse_agy_stream_json(
         "model": model_name,
         "governance_version": gov_version,
         "has_truncated_output": truncated_records > 0 or any(e["truncated"] for e in events),
-        "token_usage": _finalize_token_usage(usage_acc, accounting="terminal_result_summary"),
+        "token_usage": {"status": "unknown"},
     }
     return {
         "session": session,
@@ -1090,75 +1027,6 @@ def _extract_apply_patch_paths_checked(patch_text: str, cwd: str | None) -> tupl
 
 def _extract_apply_patch_paths(patch_text: str, cwd: str | None) -> list[tuple[str, str]]:
     return _extract_apply_patch_paths_checked(patch_text, cwd)[0]
-
-
-def _extract_codex_usage_dict(raw: Any) -> dict[str, int] | None:
-    if not isinstance(raw, dict):
-        return None
-    out: dict[str, int] = {}
-    for src_key, dst_key in (
-        ("input_tokens", "input_tokens"),
-        ("output_tokens", "output_tokens"),
-        ("cached_input_tokens", "cache_read_tokens"),
-        ("cache_read_tokens", "cache_read_tokens"),
-    ):
-        val = raw.get(src_key)
-        if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
-            out[dst_key] = val
-    return out or None
-
-
-def _finalize_codex_rollout_token_usage(
-    usage_records: list[dict[str, Any]],
-    token_counts: list[dict[str, Any]],
-    turns_total: int,
-) -> dict[str, Any]:
-    acc = _init_token_usage_acc()
-    acc["turns_total"] = turns_total
-    if usage_records:
-        deduped: list[dict[str, Any]] = []
-        seen_ids: set[str] = set()
-        for pl in usage_records:
-            rid = pl.get("response_id")
-            if isinstance(rid, str) and rid:
-                if rid in seen_ids:
-                    continue
-                seen_ids.add(rid)
-            deduped.append(pl)
-        last_thread = _extract_codex_usage_dict(deduped[-1].get("thread_token_usage"))
-        if last_thread:
-            acc["turns_with_usage"] = len(deduped)
-            for key, val in last_thread.items():
-                acc[key] = val
-                acc["seen_fields"].add(key)
-        else:
-            for pl in deduped:
-                _accumulate_token_usage(acc, _extract_codex_usage_dict(pl.get("usage")), count_turn=False)
-        acc["turns_total"] = max(turns_total, acc["turns_with_usage"])
-        return _finalize_token_usage(acc, accounting="cumulative_session_total")
-
-    if token_counts:
-        prev_snap: tuple[int | None, int | None, int | None] | None = None
-        last_total: dict[str, int] | None = None
-        unique_steps = 0
-        for pl in token_counts:
-            info = pl.get("info") if isinstance(pl.get("info"), dict) else {}
-            tot = _extract_codex_usage_dict(info.get("total_token_usage"))
-            if not tot:
-                continue
-            snap = (tot.get("input_tokens"), tot.get("output_tokens"), tot.get("cache_read_tokens"))
-            if snap != prev_snap:
-                unique_steps += 1
-                prev_snap = snap
-            last_total = tot
-        if last_total and unique_steps > 0:
-            acc["turns_with_usage"] = unique_steps
-            acc["turns_total"] = max(turns_total, unique_steps)
-            for key, val in last_total.items():
-                acc[key] = val
-                acc["seen_fields"].add(key)
-            return _finalize_token_usage(acc, accounting="cumulative_session_total")
-    return _finalize_token_usage(acc, accounting="cumulative_session_total")
 
 
 def _collect_codex_command_reads(parsed_cmd: Any, cmd_str: str, cmd_cwd: str | None) -> list[tuple[str, str]]:
@@ -1589,6 +1457,7 @@ def _handle_rollout_response_item(
     pending_calls: dict[str, dict[str, Any]],
     turn_lifecycle: list[dict[str, Any]],
     turn_index: int | None,
+    turn_id: str | None,
 ) -> tuple[int, str | None, bool, bool]:
     sub = str(pl.get("type", ""))
     if sub == "compaction":
@@ -1615,7 +1484,7 @@ def _handle_rollout_response_item(
         turn_lifecycle.append(build_lifecycle_event(
             index=len(turn_lifecycle), line_number=line_no, seq=None, session_id=session_id,
             harness="codex", kind="planner_tool_call", timestamp_utc=ts, turn_index=turn_index,
-            call_id=cid,
+            turn_id=turn_id, call_id=cid,
         ))
         return seq, None, False, False
     if sub in {"function_call_output", "custom_tool_call_output"}:
@@ -1628,7 +1497,7 @@ def _handle_rollout_response_item(
             turn_lifecycle.append(build_lifecycle_event(
                 index=len(turn_lifecycle), line_number=line_no, seq=seq if events else None,
                 session_id=session_id, harness="codex", kind="tool_result", timestamp_utc=ts,
-                turn_index=turn_index, call_id=call["call_id"],
+                turn_index=turn_index, turn_id=turn_id, call_id=call["call_id"],
             ))
             return seq, found_ver, has_unk, False
     return seq, None, False, False
@@ -1665,18 +1534,21 @@ def _append_rollout_token_count_records(
     ts: str | None,
     session_id: str,
     turn_index: int | None,
+    turn_id: str | None,
     pending_tc_reset: bool,
 ) -> bool:
     info = pl.get("info")
     if not isinstance(info, dict):
         return pending_tc_reset
+    inh = _nonempty_str(pl, "inherited_from_session_id")
+    eff_reset = pending_tc_reset or (pl.get("reset_proven") is True)
     if "total_token_usage" in info:
         token_records.append(build_token_record(
             record_index=len(token_records), line_number=line_no, seq=None,
             session_id=session_id, harness="codex", record_kind="cumulative_token_count",
             source_type="token_count.total_token_usage", raw_usage=info["total_token_usage"],
             is_checkpoint=False, timestamp_utc=ts, response_id=None, turn_index=turn_index,
-            reset_proven=pending_tc_reset,
+            turn_id=turn_id, inherited_from_session_id=inh, reset_proven=eff_reset,
         ))
         pending_tc_reset = False
     if "last_token_usage" in info:
@@ -1685,7 +1557,7 @@ def _append_rollout_token_count_records(
             session_id=session_id, harness="codex", record_kind="per_call_usage",
             source_type="token_count.last_token_usage", raw_usage=info["last_token_usage"],
             is_checkpoint=False, timestamp_utc=ts, response_id=None, turn_index=turn_index,
-            reset_proven=False,
+            turn_id=turn_id, inherited_from_session_id=inh, reset_proven=False,
         ))
     return pending_tc_reset
 
@@ -1698,16 +1570,20 @@ def _append_rollout_usage_records(
     ts: str | None,
     session_id: str,
     turn_index: int | None,
+    turn_id: str | None,
     pending_thread_reset: bool,
 ) -> bool:
     rid = _nonempty_str(pl, "response_id")
+    eff_tid = _nonempty_str(pl, "turn_id") or turn_id
+    inh = _nonempty_str(pl, "inherited_from_session_id")
+    eff_reset = pending_thread_reset or (pl.get("reset_proven") is True)
     if "thread_token_usage" in pl:
         token_records.append(build_token_record(
             record_index=len(token_records), line_number=line_no, seq=None,
             session_id=session_id, harness="codex", record_kind="cumulative_thread",
             source_type="token_usage_record.thread_token_usage", raw_usage=pl["thread_token_usage"],
             is_checkpoint=False, timestamp_utc=ts, response_id=rid, turn_index=turn_index,
-            reset_proven=pending_thread_reset,
+            turn_id=eff_tid, inherited_from_session_id=inh, reset_proven=eff_reset,
         ))
         pending_thread_reset = False
     if "usage" in pl:
@@ -1716,7 +1592,7 @@ def _append_rollout_usage_records(
             session_id=session_id, harness="codex", record_kind="per_call_usage",
             source_type="token_usage_record.usage", raw_usage=pl["usage"],
             is_checkpoint=False, timestamp_utc=ts, response_id=rid, turn_index=turn_index,
-            reset_proven=False,
+            turn_id=eff_tid, inherited_from_session_id=inh, reset_proven=False,
         ))
     return pending_thread_reset
 
@@ -1732,28 +1608,27 @@ def _handle_rollout_event_msg(
     session_id: str,
     cwd: str | None,
     seen_subagents: set[str],
-    token_counts: list[dict[str, Any]],
     token_records: list[dict[str, Any]],
     turn_lifecycle: list[dict[str, Any]],
     turns_started: int,
+    current_turn_id: str | None,
     pending_tc_reset: bool,
-) -> tuple[int, str | None, int, str | None, bool, bool, bool]:
+) -> tuple[int, str | None, int, str | None, str | None, bool, bool, bool]:
     sub = str(pl.get("type", ""))
-    turn_id = _nonempty_str(pl, "turn_id")
+    turn_id = _nonempty_str(pl, "turn_id") or current_turn_id
     if sub == "token_count":
-        token_counts.append(pl)
         pending_tc_reset = _append_rollout_token_count_records(
             token_records, pl=pl, line_no=line_no, ts=ts, session_id=session_id,
-            turn_index=turns_started or None, pending_tc_reset=pending_tc_reset,
+            turn_index=turns_started or None, turn_id=turn_id, pending_tc_reset=pending_tc_reset,
         )
-        return seq, None, 0, None, False, False, pending_tc_reset
+        return seq, None, 0, None, current_turn_id, False, False, pending_tc_reset
     if sub == "item_completed" and isinstance(pl.get("item"), dict):
         seq, found_ver, has_unk, saw_cp = _handle_rollout_item_completed(
             events, seq, item=pl["item"], source_label=source_label, session_id=session_id,
             line_no=line_no, ts=ts, cwd=cwd, seen_subagents=seen_subagents,
             turn_lifecycle=turn_lifecycle, turn_index=turns_started or None, turn_id=turn_id,
         )
-        return seq, found_ver, 0, None, has_unk, saw_cp, pending_tc_reset
+        return seq, found_ver, 0, None, current_turn_id, has_unk, saw_cp, pending_tc_reset
     turn_map = {
         "task_started": ("started", "turn_started", 1, "started"),
         "task_complete": ("completed", "turn_completed", 0, "completed"),
@@ -1762,13 +1637,16 @@ def _handle_rollout_event_msg(
     if sub in turn_map:
         t_state, lc_kind, dt, st_val = turn_map[sub]
         eff_ti = (turns_started + dt) or None
+        explicit_tid = _nonempty_str(pl, "turn_id")
+        eff_tid = explicit_tid if sub == "task_started" else (explicit_tid or current_turn_id)
+        next_tid = eff_tid if sub == "task_started" else None
         turn_lifecycle.append(build_lifecycle_event(
             index=len(turn_lifecycle), line_number=line_no, seq=None, session_id=session_id,
             harness="codex", kind=lc_kind, timestamp_utc=ts, turn_index=eff_ti,
-            turn_id=turn_id, status=st_val,
+            turn_id=eff_tid, status=st_val,
         ))
-        return seq, None, dt, t_state, False, False, pending_tc_reset
-    return seq, None, 0, None, False, False, pending_tc_reset
+        return seq, None, dt, t_state, next_tid, False, False, pending_tc_reset
+    return seq, None, 0, None, current_turn_id, False, False, pending_tc_reset
 
 
 def _rollout_terminal_status(
@@ -1821,15 +1699,16 @@ def _apply_rollout_event_and_resp(
     item_types: set[str],
 ) -> None:
     if rtype == "event_msg":
-        seq, found_ver, dt, turn_state, ev_unk, saw_cp, state["pending_tc_reset"] = _handle_rollout_event_msg(
+        seq, found_ver, dt, turn_state, next_tid, ev_unk, saw_cp, state["pending_tc_reset"] = _handle_rollout_event_msg(
             state["events"], state["seq"], pl=pl, line_no=line_no, ts=ts, source_label=source_label,
             session_id=active_sid, cwd=state["current_cwd"], seen_subagents=state["seen_subagents"],
-            token_counts=state["token_counts"], token_records=state["token_records"],
-            turn_lifecycle=state["turn_lifecycle"], turns_started=state["turns_started"],
+            token_records=state["token_records"], turn_lifecycle=state["turn_lifecycle"],
+            turns_started=state["turns_started"], current_turn_id=state["current_turn_id"],
             pending_tc_reset=state["pending_tc_reset"],
         )
         state["seq"] = seq
         state["turns_started"] += dt
+        state["current_turn_id"] = next_tid
         state["has_unknown_fc"] = state["has_unknown_fc"] or ev_unk
         if saw_cp:
             state["pending_thread_reset"] = state["pending_tc_reset"] = True
@@ -1842,7 +1721,7 @@ def _apply_rollout_event_and_resp(
             state["events"], state["seq"], pl=pl, line_no=line_no, ts=ts, source_label=source_label,
             session_id=active_sid, cwd=state["current_cwd"], item_types=item_types,
             pending_calls=state["pending_calls"], turn_lifecycle=state["turn_lifecycle"],
-            turn_index=state["turns_started"] or None,
+            turn_index=state["turns_started"] or None, turn_id=state["current_turn_id"],
         )
         state["seq"] = seq
         state["has_unknown_fc"] = state["has_unknown_fc"] or resp_unk
@@ -1879,10 +1758,10 @@ def _dispatch_rollout_record(
             state["current_cwd"] = tc_cwd
             state["session_cwd"] = state["session_cwd"] or tc_cwd
     elif rtype == "token_usage_record":
-        state["usage_records"].append(pl)
         state["pending_thread_reset"] = _append_rollout_usage_records(
             state["token_records"], pl=pl, line_no=line_no, ts=ts, session_id=active_sid,
-            turn_index=state["turns_started"] or None, pending_thread_reset=state["pending_thread_reset"],
+            turn_index=state["turns_started"] or None, turn_id=state["current_turn_id"],
+            pending_thread_reset=state["pending_thread_reset"],
         )
     else:
         _apply_rollout_event_and_resp(
@@ -1898,10 +1777,10 @@ def _parse_codex_rollout(
     state: dict[str, Any] = {
         "events": [], "token_records": [], "turn_lifecycle": [], "seq": 0,
         "native_session_id": None, "session_cwd": None, "current_cwd": None,
-        "model_name": None, "gov_version": "unknown", "usage_records": [],
-        "token_counts": [], "seen_subagents": set(), "pending_calls": {},
-        "turns_started": 0, "last_turn_state": None, "aborted_turns_count": 0,
-        "session_role_hint": None, "parent_session_id": None, "forked_from_id": None,
+        "model_name": None, "gov_version": "unknown", "seen_subagents": set(),
+        "pending_calls": {}, "turns_started": 0, "current_turn_id": None,
+        "last_turn_state": None, "aborted_turns_count": 0, "session_role_hint": None,
+        "parent_session_id": None, "forked_from_id": None,
         "pending_thread_reset": False, "pending_tc_reset": False, "has_unknown_fc": False,
     }
     item_types = _scan_rollout_item_types(records)
@@ -1935,9 +1814,7 @@ def _parse_codex_rollout(
         "governance_version": state["gov_version"],
         "has_truncated_output": state["has_unknown_fc"] or any(e["truncated"] for e in state["events"]),
         "has_unknown_file_change": state["has_unknown_fc"],
-        "token_usage": _finalize_codex_rollout_token_usage(
-            state["usage_records"], state["token_counts"], state["turns_started"]
-        ),
+        "token_usage": {"status": "unknown"},
     }
     for opt_k in ("session_role_hint", "parent_session_id", "forked_from_id"):
         if state[opt_k] is not None:
@@ -1961,6 +1838,7 @@ def _handle_exec_item_completed(
     ev_cwd: str | None,
     turn_lifecycle: list[dict[str, Any]],
     turn_index: int | None,
+    turn_id: str | None,
 ) -> tuple[int, str | None, bool]:
     itype = str(item.get("type", ""))
     cid = str(item.get("id") or f"line-{line_no}")
@@ -1976,7 +1854,7 @@ def _handle_exec_item_completed(
         turn_lifecycle.append(build_lifecycle_event(
             index=len(turn_lifecycle), line_number=line_no, seq=seq, session_id=session_id,
             harness="codex", kind="tool_result", timestamp_utc=ts, turn_index=turn_index,
-            call_id=cid, status=_nonempty_str(item, "status"),
+            turn_id=turn_id, call_id=cid, status=_nonempty_str(item, "status"),
         ))
         return seq, found_ver, False
     if itype == "file_change":
@@ -1988,7 +1866,7 @@ def _handle_exec_item_completed(
         turn_lifecycle.append(build_lifecycle_event(
             index=len(turn_lifecycle), line_number=line_no, seq=seq, session_id=session_id,
             harness="codex", kind="tool_result", timestamp_utc=ts, turn_index=turn_index,
-            call_id=cid, status=_nonempty_str(item, "status"),
+            turn_id=turn_id, call_id=cid, status=_nonempty_str(item, "status"),
         ))
         return seq, None, has_unk
     if itype == "agent_message":
@@ -2002,7 +1880,7 @@ def _handle_exec_item_completed(
         turn_lifecycle.append(build_lifecycle_event(
             index=len(turn_lifecycle), line_number=line_no, seq=seq, session_id=session_id,
             harness="codex", kind="tool_result", timestamp_utc=ts, turn_index=turn_index,
-            call_id=cid, status=_nonempty_str(item, "status"),
+            turn_id=turn_id, call_id=cid, status=_nonempty_str(item, "status"),
         ))
     elif itype == "error":
         msg = str(item.get("message") or item.get("text") or "item error")
@@ -2035,29 +1913,34 @@ def _handle_exec_turn_event(
     if rtype == "turn.started":
         state["turns_started"] += 1
         state["last_turn_state"] = "started"
+        state["current_turn_id"] = _nonempty_str(rec, "turn_id")
         state["turn_lifecycle"].append(build_lifecycle_event(
             index=len(state["turn_lifecycle"]), line_number=line_no, seq=None, session_id=active_sid,
             harness="codex", kind="turn_started", timestamp_utc=ts, turn_index=state["turns_started"],
-            turn_id=_nonempty_str(rec, "turn_id"), status="started",
+            turn_id=state["current_turn_id"], status="started",
         ))
     elif rtype == "turn.completed":
         state["last_turn_state"] = "completed"
-        _accumulate_token_usage(state["usage_acc"], _extract_codex_usage_dict(rec.get("usage")), is_checkpoint=False, count_turn=True)
+        eff_tid = _nonempty_str(rec, "turn_id") or state["current_turn_id"]
         state["turn_lifecycle"].append(build_lifecycle_event(
             index=len(state["turn_lifecycle"]), line_number=line_no, seq=None, session_id=active_sid,
             harness="codex", kind="turn_completed", timestamp_utc=ts, turn_index=state["turns_started"] or None,
-            turn_id=_nonempty_str(rec, "turn_id"), status="completed",
+            turn_id=eff_tid, status="completed",
         ))
         if "usage" in rec:
             state["token_records"].append(build_token_record(
                 record_index=len(state["token_records"]), line_number=line_no, seq=None,
                 session_id=active_sid, harness="codex", record_kind="per_call_usage",
                 source_type="turn.completed", raw_usage=rec["usage"], timestamp_utc=ts,
-                turn_index=state["turns_started"] or None,
+                response_id=_nonempty_str(rec, "response_id"),
+                turn_index=state["turns_started"] or None, turn_id=eff_tid,
+                inherited_from_session_id=_nonempty_str(rec, "inherited_from_session_id"),
             ))
+        state["current_turn_id"] = None
     elif rtype in {"turn.failed", "error"}:
         state["saw_failed"] = True
         state["last_turn_state"] = "failed"
+        eff_tid = _nonempty_str(rec, "turn_id") or state["current_turn_id"]
         err_obj = rec.get("error") if isinstance(rec.get("error"), dict) else {}
         err_msg = str(err_obj.get("message") or rec.get("message") or "turn failed")
         is_err, err_cls = _classify_error(is_error=True, exit_code=None, content=err_msg, agc_payload=None)
@@ -2070,8 +1953,9 @@ def _handle_exec_turn_event(
         state["turn_lifecycle"].append(build_lifecycle_event(
             index=len(state["turn_lifecycle"]), line_number=line_no, seq=state["seq"], session_id=active_sid,
             harness="codex", kind="turn_failed", timestamp_utc=ts, turn_index=state["turns_started"] or None,
-            turn_id=_nonempty_str(rec, "turn_id"), status="failed",
+            turn_id=eff_tid, status="failed",
         ))
+        state["current_turn_id"] = None
 
 
 def _parse_codex_exec_json(
@@ -2081,7 +1965,7 @@ def _parse_codex_exec_json(
     state: dict[str, Any] = {
         "events": [], "token_records": [], "turn_lifecycle": [], "seq": 0,
         "native_session_id": None, "session_cwd": None, "gov_version": "unknown",
-        "usage_acc": _init_token_usage_acc(), "turns_started": 0,
+        "turns_started": 0, "current_turn_id": None,
         "last_turn_state": None, "saw_failed": False, "has_unknown_fc": False,
     }
 
@@ -2108,13 +1992,13 @@ def _parse_codex_exec_json(
                 session_id=state["native_session_id"] or _PENDING_SESSION_ID, line_no=line_no,
                 ts=ts, ev_cwd=ev_cwd, turn_lifecycle=state["turn_lifecycle"],
                 turn_index=state["turns_started"] or None,
+                turn_id=_nonempty_str(rec, "turn_id") or state["current_turn_id"],
             )
             state["has_unknown_fc"] = state["has_unknown_fc"] or item_unk
             state["gov_version"] = found_ver or state["gov_version"]
         else:
             _handle_exec_turn_event(state, rtype=rtype, rec=rec, line_no=line_no, ts=ts, source_label=source_label)
 
-    state["usage_acc"]["turns_total"] = max(int(state["usage_acc"]["turns_total"]), state["turns_started"])
     session = {
         "session_id": state["native_session_id"] or _PENDING_SESSION_ID,
         "harness": "codex",
@@ -2124,7 +2008,7 @@ def _parse_codex_exec_json(
         "governance_version": state["gov_version"],
         "has_truncated_output": state["has_unknown_fc"] or any(e["truncated"] for e in state["events"]),
         "has_unknown_file_change": state["has_unknown_fc"],
-        "token_usage": _finalize_token_usage(state["usage_acc"], accounting="sum_of_per_turn_usage"),
+        "token_usage": {"status": "unknown"},
     }
     return {
         "session": session, "events": state["events"], "truncated_records": 0,
@@ -2310,12 +2194,20 @@ def load_trace(
     harness: str | None = None,
     fmt: str = "auto",
     redact_paths: bool = False,
+    window_start: str | None = None,
+    window_end: str | None = None,
+    slice_workflow: bool = False,
 ) -> dict[str, Any]:
     """Load an explicitly provided local trace file into normalized agc-trace/v1."""
     redacted_exc: AgcBlockedError | None = None
     payload: dict[str, Any] | None = None
     try:
-        payload = _load_trace_canonical(input_path, harness=harness, fmt=fmt)
+        bounds = parse_window_bounds(window_start, window_end)
+        ir = _load_trace_canonical(input_path, harness=harness, fmt=fmt)
+        meter = meter_trace(ir, window_start=bounds.start_iso, window_end=bounds.end_iso)
+        if slice_workflow and bounds.active:
+            ir, _ = project_workflow_window(ir, bounds, slice_workflow=True)
+        payload = {**ir, "session": {**ir["session"], "token_usage": meter}}
     except AgcBlockedError as exc:
         if not redact_paths:
             raise

@@ -262,6 +262,8 @@ def _build_parser(*, redact_paths: bool = False) -> argparse.ArgumentParser:
         help="Optional normalized review-routing record file (JSON or Markdown, repeatable).",
     )
     p_an.add_argument("--target-revision", default=None, help="Expected target revision SHA for work-package review alignment.")
+    p_an.add_argument("--window-start", default=None, help="Optional inclusive UTC ISO-8601 window start boundary.")
+    p_an.add_argument("--window-end", default=None, help="Optional exclusive UTC ISO-8601 window end boundary.")
     p_an.add_argument("--redact-paths", action="store_true", help="Replace local home directory prefixes with <HOME>.")
     p_an.add_argument("--output", type=Path, default=None, help="Optional output file path.")
     return p
@@ -458,6 +460,8 @@ def _run_analyze_cmd(
             governance_mode=args.governance_mode,
             review_records=review_records,
             target_revision=args.target_revision,
+            window_start=args.window_start,
+            window_end=args.window_end,
         )
     else:
         reports = [
@@ -470,6 +474,8 @@ def _run_analyze_cmd(
                 roots=roots or None,
                 profile_path=profile_path,
                 governance_mode=args.governance_mode,
+                window_start=args.window_start,
+                window_end=args.window_end,
             )
             for tr in traces
         ]
