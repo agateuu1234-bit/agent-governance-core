@@ -9,6 +9,7 @@ import re
 import shlex
 from typing import Any
 
+from .canonical_ir import event_sort_key, opt_seq
 from .resolver import AgcBlockedError
 from .trace_adapter import is_approval_denied_text, is_conditional_shell_command
 
@@ -458,10 +459,11 @@ def find_clock_regressed_sessions(events: list[dict[str, Any]]) -> set[str]:
             by_sess.setdefault(str(sid), []).append(ev)
     regressed: set[str] = set()
     for sid, sess_evts in by_sess.items():
-        if len(sess_evts) <= 1:
+        seq_evts = [ev for ev in sess_evts if opt_seq(ev.get("seq")) is not None]
+        if len(seq_evts) <= 1:
             continue
         prev_dt: datetime | None = None
-        for ev in sorted(sess_evts, key=lambda e: int(e.get("seq") or 0)):
+        for ev in sorted(seq_evts, key=event_sort_key):
             dt = parse_iso_utc(ev.get("timestamp_utc") or ev.get("ts"))
             if dt is None:
                 continue
@@ -472,25 +474,33 @@ def find_clock_regressed_sessions(events: list[dict[str, Any]]) -> set[str]:
     return regressed
 
 
+def _compare_by_timestamps(ev_a: dict[str, Any], ev_b: dict[str, Any]) -> int | None:
+    dt_a = parse_iso_utc(ev_a.get("timestamp_utc") or ev_a.get("ts"))
+    dt_b = parse_iso_utc(ev_b.get("timestamp_utc") or ev_b.get("ts"))
+    if dt_a is None or dt_b is None or dt_a == dt_b:
+        return None
+    return -1 if dt_a < dt_b else 1
+
+
 def compare_events_order(
     ev_a: dict[str, Any],
     ev_b: dict[str, Any],
     *,
     regressed_sessions: set[str] | None = None,
 ) -> int | None:
-    """Compare chronological order of two events; returns None if cross-session order is unverifiable."""
+    """Compare chronological order of two events; returns None if order is unverifiable."""
     sa = ev_a.get("session_id")
     sb = ev_b.get("session_id")
     if not sa or not sb or sa == sb:
-        sq_a, sq_b = int(ev_a.get("seq") or 0), int(ev_b.get("seq") or 0)
-        return -1 if sq_a < sq_b else (1 if sq_a > sq_b else 0)
+        sq_a, sq_b = opt_seq(ev_a.get("seq")), opt_seq(ev_b.get("seq"))
+        if sq_a is not None and sq_b is not None:
+            return -1 if sq_a < sq_b else (1 if sq_a > sq_b else 0)
+        if sa and regressed_sessions and str(sa) in regressed_sessions:
+            return None
+        return _compare_by_timestamps(ev_a, ev_b)
     if regressed_sessions and (str(sa) in regressed_sessions or str(sb) in regressed_sessions):
         return None
-    dt_a = parse_iso_utc(ev_a.get("timestamp_utc") or ev_a.get("ts"))
-    dt_b = parse_iso_utc(ev_b.get("timestamp_utc") or ev_b.get("ts"))
-    if dt_a is None or dt_b is None or dt_a == dt_b:
-        return None
-    return -1 if dt_a < dt_b else 1
+    return _compare_by_timestamps(ev_a, ev_b)
 
 
 def order_cross_session_events(
@@ -505,14 +515,18 @@ def order_cross_session_events(
     for ev in events:
         by_sess.setdefault(str(ev.get("session_id") or ""), []).append(ev)
     if len(by_sess) <= 1:
-        return sorted(events, key=lambda e: int(e.get("seq") or 0)), True
+        if any(opt_seq(e.get("seq")) is None for e in events):
+            return sorted(events, key=event_sort_key), False
+        return sorted(events, key=event_sort_key), True
     if regressed_sessions and any(sid in regressed_sessions for sid in by_sess if sid):
         return list(events), False
 
     parsed: list[tuple[datetime, int, dict[str, Any]]] = []
     seen_ts: dict[datetime, str] = {}
     for sid, sess_events in by_sess.items():
-        seq_sorted = sorted(sess_events, key=lambda e: int(e.get("seq") or 0))
+        if any(opt_seq(e.get("seq")) is None for e in sess_events):
+            return list(events), False
+        seq_sorted = sorted(sess_events, key=event_sort_key)
         prev_dt: datetime | None = None
         for ev in seq_sorted:
             dt = parse_iso_utc(ev.get("timestamp_utc") or ev.get("ts"))
@@ -525,7 +539,9 @@ def order_cross_session_events(
             if prev_sid is not None and prev_sid != sid:
                 return list(events), False
             seen_ts[dt] = sid
-            parsed.append((dt, int(ev.get("seq") or 0), ev))
+            seq_val = opt_seq(ev.get("seq"))
+            assert seq_val is not None
+            parsed.append((dt, seq_val, ev))
     parsed.sort(key=lambda item: (item[0], item[1]))
     return [item[2] for item in parsed], True
 
@@ -681,8 +697,8 @@ def evaluate_reviewer_audit_sequence(
     ordered_non_denied, order_ok = order_cross_session_events(non_denied_raw, regressed_sessions=reg)
     ordered_all, all_order_ok = order_cross_session_events(matched, regressed_sessions=reg)
 
-    def _det_key(e: dict[str, Any]) -> tuple[str, int, str]:
-        return (str(e.get("session_id") or ""), int(e.get("seq") or 0), str(e.get("evidence_ref") or ""))
+    def _det_key(e: dict[str, Any]) -> tuple[str, int, int, str]:
+        return event_sort_key(e)
 
     if all_order_ok:
         display_runs = ordered_all

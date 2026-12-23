@@ -15,6 +15,7 @@ import re
 import shlex
 from typing import Any
 
+from .canonical_ir import event_sort_key, normalize_trace_ir, opt_seq
 from .resolver import STATE_SCHEMA, AgcBlockedError, load_state, normalize_harness
 from .review_eval import (
     assess_work_package_review_records,
@@ -406,14 +407,14 @@ def _extract_observed(trace: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _collect_saved_snapshot_paths(observed: dict[str, Any]) -> list[tuple[int, str, bool]]:
+def _collect_saved_snapshot_paths(observed: dict[str, Any]) -> list[tuple[int | None, str, bool]]:
     """Return `(seq, save_path, exited_zero)` strictly from observed `agc resolve --save` argv."""
-    found: list[tuple[int, str, bool]] = []
+    found: list[tuple[int | None, str, bool]] = []
     for inv in observed["agc_invocations"]:
         save_arg = inv.get("save_path_arg")
         if save_arg and _is_resolve_command(inv.get("command")):
             ok = inv.get("exit_code") == 0 and not inv.get("is_error") and bool(inv.get("result_observed", True))
-            found.append((int(inv["seq"]), str(save_arg), ok))
+            found.append((opt_seq(inv.get("seq")), str(save_arg), ok))
     return found
 
 
@@ -485,9 +486,9 @@ def _scan_agc_invocations(
     last_resolve: dict[str, Any] | None = None
     last_load: dict[str, Any] | None = None
     last_terminal_payload: dict[str, Any] | None = None
-    last_resolution_seq = 0
+    last_resolution_seq: int | None = 0
     latest_kind: str | None = None
-    resolve_history: list[tuple[int, str | None]] = []
+    resolve_history: list[tuple[int | None, str | None]] = []
     unrecovered_perm_ref: Any = None
     any_truncated_agc = False
     had_truncated_resolve = False
@@ -502,10 +503,7 @@ def _scan_agc_invocations(
     )
     ambig_resolution = False
     if not res_order_ok:
-        ordered_invs = sorted(
-            raw_invs,
-            key=lambda e: (str(e.get("session_id") or ""), int(e.get("seq") or 0), str(e.get("evidence_ref") or "")),
-        )
+        ordered_invs = sorted(raw_invs, key=event_sort_key)
         distinct_sigs = {
             _agc_payload_signature(inv["agc_payload"])
             for inv in ordered_invs
@@ -532,12 +530,13 @@ def _scan_agc_invocations(
                 final_reason = reason
         if status in {"RESOLVED", "LOADED"}:
             unrecovered_perm_ref = None
-            last_resolution_seq = int(inv["seq"])
+            inv_seq = opt_seq(inv.get("seq"))
+            last_resolution_seq = inv_seq
             if status == "RESOLVED":
                 last_resolve = payload
                 latest_kind = "resolve"
                 tid = payload.get("task_id")
-                resolve_history.append((int(inv["seq"]), str(tid) if tid else None))
+                resolve_history.append((inv_seq, str(tid) if tid else None))
             else:
                 last_load = payload
                 latest_kind = "load"
@@ -931,7 +930,7 @@ def _find_canonical_read_ordered(
     observed: dict[str, Any],
     canonical_path: str | None,
     *,
-    min_seq: int = 0,
+    min_seq: int | None = 0,
     boundary_event: dict[str, Any] | None = None,
     regressed_sessions: set[str] | None = None,
 ) -> tuple[dict[str, Any] | None, bool]:
@@ -952,8 +951,12 @@ def _find_canonical_read_ordered(
                 saw_unverifiable = True
             elif cmp_res < 0:
                 return f, True
-        elif int(f["seq"]) > min_seq:
-            return f, True
+        else:
+            f_seq = opt_seq(f.get("seq"))
+            if f_seq is None or min_seq is None:
+                saw_unverifiable = True
+            elif f_seq > min_seq:
+                return f, True
     return (None, not saw_unverifiable)
 
 
@@ -1100,7 +1103,7 @@ def _compute_read_boundary(
     observed: dict[str, Any] | None = None,
     *,
     regressed_sessions: set[str] | None = None,
-) -> tuple[int, bool, dict[str, Any] | None, bool]:
+) -> tuple[int | None, bool, dict[str, Any] | None, bool]:
     invs = (observed or {}).get("agc_invocations") or []
     ordered_invs, inv_order_ok = (
         order_cross_session_events(invs, regressed_sessions=regressed_sessions) if len(invs) > 1 else (invs, True)
@@ -1114,7 +1117,7 @@ def _compute_read_boundary(
 
     if res_invs:
         latest_inv = res_invs[-1]
-        latest_seq = int(latest_inv.get("seq") or 0)
+        latest_seq = opt_seq(latest_inv.get("seq"))
         cp_events = [
             ev for ev in list(trace.get("events") or [])
             if ev.get("event_type") == "system_note" and ev.get("raw_tool_name") == "CHECKPOINT"
@@ -1142,12 +1145,16 @@ def _compute_read_boundary(
                 same_epoch_invs.append(inv)
         if same_epoch_invs:
             boundary = same_epoch_invs[0]
-            b_seq = int(boundary.get("seq") or 0)
-            is_rec = cp_before_ev is not None or (b_seq == latest_seq and resolved.get("latest_resolution_kind") == "load")
+            b_seq = opt_seq(boundary.get("seq"))
+            is_rec = cp_before_ev is not None or (
+                boundary is latest_inv and resolved.get("latest_resolution_kind") == "load"
+            )
             return b_seq, is_rec, boundary, True
         return latest_seq, True, latest_inv, True
 
-    latest_seq = int(resolved.get("last_resolution_seq") or 0)
+    latest_seq = opt_seq(resolved.get("last_resolution_seq"))
+    if latest_seq is None:
+        return None, False, None, True
     if latest_seq == 0:
         return 0, False, None, True
     return latest_seq, False, None, True
@@ -1983,6 +1990,7 @@ def analyze_trace(
     governance_mode: str = "auto",
 ) -> dict[str, Any]:
     """Correlate Declared/Resolved/Observed truth and emit an agc-analytics-report/v1 report."""
+    trace = normalize_trace_ir(trace)
     eff_mode = _resolve_analytics_governance_mode(governance_mode, checks)
     session = trace.get("session") or {}
     declared_obj: dict[str, Any] = dict(declared) if declared else {"status": "unknown", "source": None, "catalog_schema": None, "profile_id": None}
@@ -2195,6 +2203,7 @@ def analyze_work_package(
     wp_id = (work_package_id or "").strip()
     if not wp_id:
         raise AgcBlockedError("MISSING_WORK_PACKAGE_ID", detail="work_package_id must be a non-empty string.")
+    traces = [normalize_trace_ir(tr) for tr in traces]
     eff_mode = _resolve_analytics_governance_mode(governance_mode, checks)
 
     primary_entries: list[tuple[str, dict[str, Any]]] = []

@@ -45,6 +45,18 @@ from .analytics import (
     load_review_records,
     render_markdown_report,
 )
+from .canonical_ir import (
+    IR_VERSION,
+    event_sort_key,
+    normalize_trace_ir,
+    opt_seq,
+)
+from .emit_redactor import (
+    redact_blocked_error,
+    redact_payload,
+    redact_text,
+    redact_trace_payload,
+)
 from .trace_adapter import (
     SUPPORTED_TRACE_FORMATS,
     TRACE_SCHEMA,
@@ -69,6 +81,7 @@ __all__ = [
     "ADVISORY_NOTE",
     "CHECKS_SCHEMA",
     "HARNESS_TOKENS",
+    "IR_VERSION",
     "LOCKFILE_SCHEMA",
     "REPORT_SCHEMA",
     "STATE_SCHEMA",
@@ -90,6 +103,7 @@ __all__ = [
     "detect_adapter",
     "discover_skills",
     "evaluate_agent_status",
+    "event_sort_key",
     "filter_independent_reviewers",
     "inspect_skill",
     "install_skill",
@@ -104,9 +118,15 @@ __all__ = [
     "load_verifications_store",
     "locate_adapter",
     "normalize_harness",
+    "normalize_trace_ir",
+    "opt_seq",
     "parse_source_roots",
     "preview_adapter",
     "public_preview_payload",
+    "redact_blocked_error",
+    "redact_payload",
+    "redact_text",
+    "redact_trace_payload",
     "render_adapter",
     "render_markdown_report",
     "resolve_task",
