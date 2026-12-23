@@ -484,6 +484,7 @@ def _scan_agc_invocations(
 ) -> dict[str, Any]:
     last_resolve: dict[str, Any] | None = None
     last_load: dict[str, Any] | None = None
+    last_terminal_payload: dict[str, Any] | None = None
     last_resolution_seq = 0
     latest_kind: str | None = None
     resolve_history: list[tuple[int, str | None]] = []
@@ -525,6 +526,7 @@ def _scan_agc_invocations(
         if status == "BLOCKED" and reason == "PERMISSION_DENIED":
             unrecovered_perm_ref = inv["evidence_ref"]
         else:
+            last_terminal_payload = payload
             final_status = status or final_status
             if reason:
                 final_reason = reason
@@ -543,6 +545,7 @@ def _scan_agc_invocations(
     return {
         "last_resolve": last_resolve,
         "last_load": last_load,
+        "last_terminal_payload": last_terminal_payload,
         "latest_kind": latest_kind,
         "last_resolution_seq": last_resolution_seq,
         "resolve_history": resolve_history,
@@ -706,14 +709,22 @@ def _build_resolved_status_fields(
     v_status, v_reason, v_error = _verified_state_overlay(state_load_stdout, state_verified, state_path)
     fallback = "LOADED" if state_verified else ("RESOLVED_FROM_RAW_SNAPSHOT" if snapshot_meta else "NONE")
     final_status = v_status if v_status in {"BLOCKED", "DRIFTED"} else (scan["final_status"] or v_status)
-    res_ok = bool((scan["last_load"] or scan["last_resolve"] or state_verified) and not scan["any_truncated_agc"] and v_error is None)
+    res_ok = bool(
+        (scan["last_load"] or scan["last_resolve"] or state_verified)
+        and not scan["any_truncated_agc"]
+        and v_error is None
+        and final_status not in {"BLOCKED", "DRIFTED"}
+    )
     return {
         "status": final_status or fallback,
         "final_agc_status": final_status,
         "final_agc_reason": v_reason or scan["final_reason"],
         "verified_state_error": v_error,
         "resolution_complete": res_ok,
-        "governance_current": _first_bool_field([state_load_stdout, scan["last_load"]], "governance_current"),
+        "governance_current": _first_bool_field(
+            [state_load_stdout, scan.get("last_terminal_payload"), scan["last_load"]],
+            "governance_current",
+        ),
     }
 
 
@@ -799,6 +810,8 @@ def _build_resolved(
 def _has_correlation_mismatch(declared: dict[str, Any], resolved: dict[str, Any]) -> bool:
     if isinstance(resolved.get("verified_state_error"), dict) or resolved.get("governance_current") is False:
         return True
+    if resolved.get("final_agc_status") == "DRIFTED":
+        return True
     if resolved.get("asset_hash_verification") == "mismatch":
         return True
     cat_mismatch = bool(declared.get("catalog_schema") and resolved.get("catalog_schema") and declared["catalog_schema"] != resolved["catalog_schema"])
@@ -881,6 +894,7 @@ def _assess_historical_correlation(
         resolved.get("asset_hash_verification") == "matched"
         and bool(resolved.get("policy_docs_known"))
         and profile_ok
+        and resolved.get("final_agc_status") not in {"BLOCKED", "DRIFTED"}
     )
     if has_hash_proof:
         return "aligned", _opp(

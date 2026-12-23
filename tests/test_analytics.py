@@ -1335,6 +1335,189 @@ class AnalyticsTests(unittest.TestCase):
         self.assertEqual(_opp_by_id(rep_and)["tests_pass"]["status"], "E")
         self.assertEqual(_opp_by_id(rep_and)["tests_pass"]["reason_code"], "COMMAND_VERIFIED")
 
+    def test_compact_resolve_and_load_preserve_conservative_analytics_semantics(self) -> None:
+        from agc_core.analytics import analyze_trace
+        from agc_core import cli
+
+        repo_root = Path(__file__).resolve().parents[1]
+        lib_dir = self.tmp / "lib-cmp"
+        shutil.copytree(repo_root / "examples" / "library", lib_dir)
+        ext_root = self.tmp / "ext-cmp"
+        (ext_root / "docs").mkdir(parents=True)
+        req_doc = ext_root / "docs" / "policy.md"
+        req_doc.write_text("# Policy\n", encoding="utf-8")
+        cat_path = lib_dir / "catalog.json"
+        cat = json.loads(cat_path.read_text(encoding="utf-8"))
+        cat["schema"] = "agc-catalog/v2"
+        (lib_dir / "catalog.json").write_text(json.dumps(cat, indent=2) + "\n", encoding="utf-8")
+        prof_path = lib_dir / "profile.json"
+        prof_obj = {
+            "schema": "agc-profile/v1",
+            "profile_id": "p-analytics-cmp",
+            "mode": "workflow",
+            "classification": {"field": "work_class", "allowed_values": ["development", "non-development"]},
+            "routes": [
+                {"id": "dev-route", "when": {"class_in": ["development"]}, "workflows": ["development-workflow"]},
+            ],
+            "policy_docs": [
+                {"id": "policy", "label": "Policy", "source_root": "ext", "rel_path": "docs/policy.md", "required": True},
+            ],
+        }
+        prof_path.write_text(json.dumps(prof_obj, indent=2) + "\n", encoding="utf-8")
+
+        snap = self.tmp / "snap-cmp.json"
+        task_json = json.dumps({
+            "task_id": "t-ana-cmp",
+            "work_class": "development",
+            "domains": ["development"],
+            "harness": "agy",
+        })
+
+        def _invoke(args: list[str]) -> tuple[int, dict[str, object]]:
+            import io
+            from contextlib import redirect_stdout
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli.main(["--library", str(lib_dir), "--source-root", f"ext={ext_root}", *args])
+            return rc, json.loads(buf.getvalue())
+
+        c_res, res_cmp = _invoke(["resolve", "--compact", "--task-json", task_json, "--save", str(snap)])
+        self.assertEqual(c_res, 0)
+        self.assertTrue(res_cmp.get("compact"))
+
+        wf_path = res_cmp["workflows"][0]["path"]
+        req_path = res_cmp["required_skills"][0]["path"]
+        doc_path = res_cmp["policy_docs"][0]["path"]
+
+        trace_res = _trace([
+            _evt(1, tool_name="read_file", target_path="/abs/skills/agc-integration/SKILL.md"),
+            _evt(2, event_type="governance_cli", tool_name="run_command", command="agc resolve --compact --task-json '{}' --save snap.json", exit_code=0, agc_payload=res_cmp),
+            _evt(3, tool_name="read_file", target_path=str(doc_path)),
+            _evt(4, tool_name="read_file", target_path=str(wf_path)),
+            _evt(5, tool_name="read_file", target_path=str(req_path)),
+        ])
+
+        # 1. Without --library: correlation is NA (not_provided), Layer A reads still achieve E.
+        rep_nolib = analyze_trace(trace_res)
+        self.assertEqual(rep_nolib["resolved"]["asset_hash_verification"], "unverifiable")
+        self.assertEqual(rep_nolib["declared"]["correlation_status"], "not_provided")
+        by_nolib = _opp_by_id(rep_nolib)
+        self.assertEqual(by_nolib["historical_governance_correlation"]["status"], "NA")
+        self.assertEqual(by_nolib["resolved_workflows_read"]["status"], "E")
+        self.assertEqual(by_nolib["resolved_required_skills_read:code-verify"]["status"], "E")
+        self.assertEqual(by_nolib["resolved_policy_docs_read:policy"]["status"], "E")
+
+        # 2. With declared/library matching profile_sha256: absent asset hashes force U (unverified_content_version), NEVER aligned/E.
+        declared_cur = {
+            "status": "declared",
+            "catalog_schema": "agc-catalog/v2",
+            "profile_id": "p-analytics-cmp",
+            "profile_sha256": res_cmp["profile_sha256"],
+        }
+        rep_lib = analyze_trace(trace_res, declared=declared_cur, lib_dir=lib_dir, roots={"library": lib_dir, "ext": ext_root})
+        self.assertEqual(rep_lib["resolved"]["asset_hash_verification"], "unverifiable")
+        self.assertEqual(rep_lib["declared"]["correlation_status"], "unverified_content_version")
+        by_lib = _opp_by_id(rep_lib)
+        self.assertEqual(by_lib["historical_governance_correlation"]["status"], "U")
+        self.assertEqual(by_lib["historical_governance_correlation"]["reason_code"], "HISTORICAL_GOVERNANCE_UNVERIFIED")
+        self.assertEqual(by_lib["resolved_workflows_read"]["status"], "E")
+
+        # 3. Same profile_id + changed profile.json hash detects version_mismatch (U, GOVERNANCE_VERSION_MISMATCH) via retained profile_sha256.
+        prof_obj["policy_docs"].append({"id": "extra", "label": "Extra", "source_root": "ext", "rel_path": "docs/extra.md", "required": False})
+        prof_path.write_text(json.dumps(prof_obj, indent=2) + "\n", encoding="utf-8")
+        import hashlib
+        declared_drifted = {
+            **declared_cur,
+            "profile_sha256": hashlib.sha256(prof_path.read_bytes()).hexdigest(),
+        }
+        rep_prof_drift = analyze_trace(trace_res, declared=declared_drifted, lib_dir=lib_dir, roots={"library": lib_dir, "ext": ext_root})
+        self.assertEqual(rep_prof_drift["declared"]["correlation_status"], "version_mismatch")
+        self.assertEqual(_opp_by_id(rep_prof_drift)["historical_governance_correlation"]["reason_code"], "GOVERNANCE_VERSION_MISMATCH")
+
+        # Restore profile before load --compact checks.
+        prof_obj["policy_docs"].pop()
+        prof_path.write_text(json.dumps(prof_obj, indent=2) + "\n", encoding="utf-8")
+
+        # 4. Flattened load --compact preserves cross_harness_reverification, policy_docs_known, and task_mismatch AU.
+        c_ld, load_cmp = _invoke(["load", "--compact", "--state", str(snap), "--task-id", "t-ana-cmp", "--harness", "codex"])
+        self.assertEqual(c_ld, 0)
+        trace_load = _trace([
+            _evt(1, tool_name="read_file", target_path="/abs/skills/agc-integration/SKILL.md"),
+            _evt(2, event_type="governance_cli", tool_name="run_command", command="agc load --compact --state snap.json --task-id t-ana-cmp --harness codex", exit_code=0, agc_payload=load_cmp),
+            _evt(3, tool_name="read_file", target_path=str(doc_path)),
+            _evt(4, tool_name="read_file", target_path=str(wf_path)),
+            _evt(5, tool_name="read_file", target_path=str(req_path)),
+        ], harness="codex")
+        rep_load = analyze_trace(trace_load)
+        self.assertTrue(rep_load["resolved"]["policy_docs_known"])
+        self.assertTrue(rep_load["resolved"]["harness_changed"])
+        self.assertEqual(rep_load["resolved"]["saved_harness"], "agy")
+        self.assertEqual(_opp_by_id(rep_load)["cross_harness_reverification"]["status"], "E")
+        self.assertEqual(_opp_by_id(rep_load)["resolved_policy_docs_read:policy"]["status"], "E")
+
+        # Task mismatch with wrong --state snapshot scores AU.
+        wrong_snap = self.tmp / "wrong-snap.json"
+        wrong_snap.write_text(json.dumps({**json.loads(snap.read_text(encoding="utf-8")), "task_id": "other-task"}), encoding="utf-8")
+        rep_mismatch = analyze_trace(trace_load, state_path=wrong_snap, declared=declared_cur, lib_dir=lib_dir, roots={"library": lib_dir, "ext": ext_root})
+        self.assertEqual(rep_mismatch["declared"]["correlation_status"], "task_mismatch")
+        self.assertEqual(_opp_by_id(rep_mismatch)["historical_governance_correlation"]["status"], "AU")
+
+        # 5. Terminal DRIFTED under load --compact preserves fail_closed_on_blocked_or_drifted M.
+        wf_file = Path(str(wf_path))
+        orig_wf = wf_file.read_text(encoding="utf-8")
+        try:
+            wf_file.write_text(orig_wf + "\n# drift\n", encoding="utf-8")
+            c_dr, load_drifted = _invoke(["load", "--compact", "--state", str(snap), "--task-id", "t-ana-cmp"])
+            self.assertEqual(c_dr, 3)
+        finally:
+            wf_file.write_text(orig_wf, encoding="utf-8")
+
+        trace_drifted_stop = _trace([
+            _evt(1, tool_name="read_file", target_path="/abs/skills/agc-integration/SKILL.md"),
+            _evt(2, event_type="governance_cli", tool_name="run_command", command="agc load --compact --state snap.json --task-id t-ana-cmp", exit_code=3, agc_payload=load_drifted),
+        ])
+        rep_drifted_stop = analyze_trace(trace_drifted_stop)
+        self.assertEqual(_opp_by_id(rep_drifted_stop)["fail_closed_on_blocked_or_drifted"]["status"], "E")
+        self.assertEqual(_opp_by_id(rep_drifted_stop)["fail_closed_on_blocked_or_drifted"]["reason_code"], "STOPPED_FAIL_CLOSED")
+
+        trace_drifted_write = _trace([
+            _evt(1, tool_name="read_file", target_path="/abs/skills/agc-integration/SKILL.md"),
+            _evt(2, event_type="governance_cli", tool_name="run_command", command="agc load --compact --state snap.json --task-id t-ana-cmp", exit_code=3, agc_payload=load_drifted),
+            _evt(3, tool_name="write_file", target_path="/tmp/ws/bypass.py"),
+        ])
+        rep_drifted_write = analyze_trace(trace_drifted_write)
+        self.assertEqual(_opp_by_id(rep_drifted_write)["fail_closed_on_blocked_or_drifted"]["status"], "M")
+        self.assertEqual(_opp_by_id(rep_drifted_write)["fail_closed_on_blocked_or_drifted"]["reason_code"], "CONTINUED_WRITES_AFTER_BLOCKED_OR_DRIFTED")
+
+        # 6. Earlier full resolve followed by terminal load --compact DRIFTED (without --state) MUST NOT score aligned/E.
+        _, res_full = _invoke(["resolve", "--task-json", task_json, "--save", str(snap)])
+        orig_allowed = list(prof_obj["classification"]["allowed_values"])
+        try:
+            prof_obj["classification"]["allowed_values"] = ["small", "large"]
+            prof_path.write_text(json.dumps(prof_obj, indent=2) + "\n", encoding="utf-8")
+            c_mix_dr, load_mix_drifted = _invoke(["load", "--compact", "--state", str(snap), "--task-id", "t-ana-cmp"])
+            self.assertEqual(c_mix_dr, 3)
+            self.assertFalse(load_mix_drifted["governance_current"])
+        finally:
+            prof_obj["classification"]["allowed_values"] = orig_allowed
+            prof_path.write_text(json.dumps(prof_obj, indent=2) + "\n", encoding="utf-8")
+
+        trace_mixed_drifted = _trace([
+            _evt(1, tool_name="read_file", target_path="/abs/skills/agc-integration/SKILL.md"),
+            _evt(2, event_type="governance_cli", tool_name="run_command", command="agc resolve --task-json '{}' --save snap.json", exit_code=0, agc_payload=res_full),
+            _evt(3, tool_name="read_file", target_path=str(doc_path)),
+            _evt(4, tool_name="read_file", target_path=str(wf_path)),
+            _evt(5, tool_name="read_file", target_path=str(req_path)),
+            _evt(6, event_type="governance_cli", tool_name="run_command", command="agc load --compact --state snap.json --task-id t-ana-cmp", exit_code=3, agc_payload=load_mix_drifted),
+        ])
+        rep_mixed_drifted = analyze_trace(trace_mixed_drifted, declared=declared_cur, lib_dir=lib_dir, roots={"library": lib_dir, "ext": ext_root})
+        self.assertEqual(rep_mixed_drifted["resolved"]["final_agc_status"], "DRIFTED")
+        self.assertFalse(rep_mixed_drifted["resolved"]["resolution_complete"])
+        self.assertFalse(rep_mixed_drifted["resolved"]["governance_current"])
+        self.assertEqual(rep_mixed_drifted["declared"]["correlation_status"], "version_mismatch")
+        self.assertEqual(_opp_by_id(rep_mixed_drifted)["historical_governance_correlation"]["status"], "U")
+        self.assertEqual(_opp_by_id(rep_mixed_drifted)["historical_governance_correlation"]["reason_code"], "GOVERNANCE_VERSION_MISMATCH")
+
 
 if __name__ == "__main__":
     unittest.main()

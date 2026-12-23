@@ -28,7 +28,17 @@ from .config_adapter import (
     restore_adapter,
     verify_adapter,
 )
-from .resolver import AgcBlockedError, discover_skills, load_catalog, load_state, normalize_harness, parse_source_roots, resolve_task
+from .resolver import (
+    AgcBlockedError,
+    compact_load_payload,
+    compact_resolve_payload,
+    discover_skills,
+    load_catalog,
+    load_state,
+    normalize_harness,
+    parse_source_roots,
+    resolve_task,
+)
 from .trace_adapter import load_trace, write_trace
 from .skills_manager import (
     adopt_skill,
@@ -43,8 +53,11 @@ from .skills_manager import (
 )
 
 
-def _emit(payload: dict[str, Any], code: int) -> int:
-    print(json.dumps(payload, indent=2))
+def _emit(payload: dict[str, Any], code: int, compact: bool = False) -> int:
+    if compact:
+        print(json.dumps(payload, separators=(",", ":")))
+    else:
+        print(json.dumps(payload, indent=2))
     return code
 
 
@@ -71,12 +84,14 @@ def _build_parser() -> argparse.ArgumentParser:
     p_res.add_argument("--task-file", type=Path, help="Path to task JSON file.")
     p_res.add_argument("--save", type=Path, help="Optional per-task advisory state output path.")
     p_res.add_argument("--harness", help="Optional target harness token applied when task JSON omits 'harness'.")
+    p_res.add_argument("--compact", action="store_true", help="Emit minified governance-preserving JSON output.")
 
     p_load = sub.add_parser("load", help="Restore and validate an advisory task snapshot against current catalog rules.")
     p_load.add_argument("--state", type=Path, required=True, help="Path to saved task snapshot JSON.")
     p_load.add_argument("--task-id", help="Expected task_id for scope verification.")
     p_load.add_argument("--workspace", help="Expected workspace identifier for scope verification.")
     p_load.add_argument("--harness", help="Receiving agent harness token to re-verify compatibility against.")
+    p_load.add_argument("--compact", action="store_true", help="Emit minified, flattened governance-preserving JSON output.")
 
     p_disc = sub.add_parser("discover", help="List metadata for available open-ended professional skills.")
     p_disc.add_argument("--domain", help="Filter by domain or tag.")
@@ -488,7 +503,9 @@ def main(argv: list[str] | None = None) -> int:
                                 task_harness=parsed_task["harness"],
                             )
             code, payload = resolve_task(lib_res, roots, raw_task, args.save, profile_path=args.profile)
-            return _emit(payload, code)
+            if args.compact and code == 0:
+                payload = compact_resolve_payload(payload)
+            return _emit(payload, code, compact=args.compact)
         if args.cmd == "load":
             code, payload = load_state(
                 lib_res,
@@ -499,10 +516,16 @@ def main(argv: list[str] | None = None) -> int:
                 profile_path=args.profile,
                 expected_harness=args.harness,
             )
-            return _emit(payload, code)
+            if args.compact and code in {0, 3}:
+                payload = compact_load_payload(payload)
+            return _emit(payload, code, compact=args.compact)
         if args.cmd == "skill":
             code, payload = _run_skill_cmd(args, lib_res, roots, profile_path=args.profile)
             return _emit(payload, code)
         return _emit(discover_skills(lib_res, roots, args.domain, args.harness, args.query), 0)
     except AgcBlockedError as exc:
-        return _emit({"status": "BLOCKED", "reason": exc.reason, "is_authorization_or_pass": False, **exc.extra}, exc.code)
+        return _emit(
+            {"status": "BLOCKED", "reason": exc.reason, "is_authorization_or_pass": False, **exc.extra},
+            exc.code,
+            compact=bool(getattr(args, "compact", False)),
+        )

@@ -1,6 +1,6 @@
 # AGC Governance Execution Observability & Analytics (E2-MVP — `WP-E2-1` + `WP-E2-2`)
 
-**Status:** E2-MVP Complete (`WP-E2-1` Merged PR `#15` @ `e6fa2600`; `WP-E2-2` Codex CLI Adapter & Cross-Harness Verification)
+**Status:** E2-MVP Historical Production Record (`v0.6-d4a8d47`: `WP-E2-1` Merged PR `#15` @ `e6fa2600`, `WP-E2-2` Merged PR `#16` @ `d4a8d47`); Phase 2A-R Candidate Merged on `main` (`PR #19` @ `a94719b`, Undeployed)
 **Accepted Plan Baseline:** [docs/E2_MVP_IMPLEMENTATION_PLAN.md](E2_MVP_IMPLEMENTATION_PLAN.md) (`E2MVP-PLAN L2 PASS 3/3/6`)  
 **Runtime Dependencies Added:** `0` (Python `>= 3.11` stdlib only)
 
@@ -158,12 +158,14 @@ Two compatibility axes are tracked independently across five states: **`verified
 
 ## 8. E2-MVP Consolidated Acceptance & Minimal Deployment Recommendations
 
-With `WP-E2-1` (Antigravity adapter & core analytics, PR `#15`) and `WP-E2-2` (Codex adapter & cross-harness verification), the `E2-MVP` track satisfies all plan requirements in [docs/E2_MVP_IMPLEMENTATION_PLAN.md](E2_MVP_IMPLEMENTATION_PLAN.md) (`Tasks 1–7`) while preserving `0` extra runtime dependencies, strict epistemic boundaries, and cross-harness reuse.
+With `WP-E2-1` (Antigravity adapter & core analytics, PR `#15`) and `WP-E2-2` (Codex adapter & cross-harness verification, PR `#16`), the `E2-MVP` track satisfied all plan requirements in [docs/E2_MVP_IMPLEMENTATION_PLAN.md](E2_MVP_IMPLEMENTATION_PLAN.md) (`Tasks 1–7`) while preserving `0` extra runtime dependencies, strict epistemic boundaries, and cross-harness reuse.
+
+> **Historical Production Record vs. Code Candidates:** `v0.6-d4a8d47` (`PR #15` + `PR #16` on `main @ d4a8d47`) is recorded as the historical deployed `E2-MVP` production baseline (preserving `v0.5.1-23d89fe` as rollback). Subsequent `Phase 2A-R` additions (`PR #19 @ a94719b`, Section 9 below) are merged on `main` as **undeployed code candidates**, and `WP-EFF-02A` (`--compact` CLI candidate) remains an **unmerged/undeployed code candidate**.
 
 ### Minimal Deployment Recommendations (Do Not Auto-Deploy Without Authorization)
 
-1. **Zero-Risk Immediate Offline Use (No Production Change Required):** Run `python3 -m agc_core trace` / `python3 -m agc_core analyze` directly from a tagged/merged checkout against explicit local traces — keeping production `v0.5.1-23d89fe` untouched.
-2. **Controlled Local Upgrade (When Explicitly Authorized):** After PR merge, cut a point release (e.g. `v0.6.0-<sha>`) preserving `v0.5.1-23d89fe` as rollback snapshot, keeping `Catalog v1`, central `skills-lock.json`, `GEMINI.md` / `AGENTS.md`, host permissions, and auth untouched.
+1. **Zero-Risk Immediate Offline Use (No Production Change Required):** Run `python3 -m agc_core trace` / `python3 -m agc_core analyze` directly from a tagged/merged checkout against explicit local traces — keeping the recorded production release (`v0.6-d4a8d47` / rollback `v0.5.1-23d89fe`) untouched.
+2. **Controlled Local Upgrade (When Explicitly Authorized):** After PR merge, cut a point release (e.g. `v0.6.x-<sha>`) preserving the prior release rollback snapshot, keeping `Catalog v1`, central `skills-lock.json`, `GEMINI.md` / `AGENTS.md`, host permissions, and auth untouched.
 3. **Future Separate Work Packages (Unstarted):** `omp` trace adapter, Governance Overhead Benchmark (Section 7.1), `D3`, and `E1/E3` remain out of `E2-MVP` scope and require dedicated future authorization.
 
 
