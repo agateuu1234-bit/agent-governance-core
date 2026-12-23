@@ -59,6 +59,11 @@ from .emit_redactor import (
     redact_text,
     redact_trace_payload,
 )
+from .scoped_eval import (
+    ScopeContext,
+    analyze_shell_command,
+    select_scope_context,
+)
 from .token_metering import (
     WindowBounds,
     aggregate_terminal_statuses,
@@ -98,6 +103,7 @@ __all__ = [
     "STATE_SCHEMA",
     "SUPPORTED_ADAPTERS",
     "SUPPORTED_TRACE_FORMATS",
+    "ScopeContext",
     "TRACE_SCHEMA",
     "WORK_CLASSES",
     "AgcBlockedError",
@@ -106,6 +112,7 @@ __all__ = [
     "adopt_skill",
     "aggregate_reports",
     "aggregate_terminal_statuses",
+    "analyze_shell_command",
     "analyze_trace",
     "analyze_work_package",
     "build_turn_alias_map",
@@ -153,6 +160,7 @@ __all__ = [
     "restore_adapter",
     "rollback_skill",
     "search_skills",
+    "select_scope_context",
     "uninstall_skill",
     "update_skill",
     "verify_adapter",

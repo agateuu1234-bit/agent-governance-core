@@ -9,6 +9,8 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
+import posixpath
 import re
 from typing import Any
 
@@ -60,15 +62,91 @@ _CANONICAL_USAGE_FIELDS = (
 )
 _DIRECT_USAGE_FIELDS = ("input_tokens", "output_tokens", "reasoning_output_tokens", "total_tokens")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_SAFE_CD_PATH_RE = re.compile(r"^[A-Za-z0-9_./:@+-]+$")
+_APPROVAL_DENIED_TOKENS = (
+    "rejected by user",
+    "approval denied",
+    "user denied",
+    "user rejected",
+    "declined by user",
+    "command rejected",
+    "not approved by user",
+)
 _PRE_REDACTED_DETAIL = (
     "Pre-redacted agc-trace/v1 inputs are unsupported for analysis; "
     "pass canonical raw inputs and apply --redact-paths on emit."
 )
 
 
+def is_approval_denied_text(lowered: str) -> bool:
+    """Return True when tool output/error text indicates interactive user approval denial."""
+    return any(tok in lowered for tok in _APPROVAL_DENIED_TOKENS)
+
+
+def _strip_heredoc_bodies(shell_cmd: str) -> str:
+    kept: list[str] = []
+    for line in shell_cmd.splitlines():
+        kept.append(line)
+        masked_line = re.sub(r"'[^']*'|\"(?:\\.|[^\"\\])*\"", '""', line)
+        if "<<" in masked_line:
+            break
+    return "\n".join(kept)
+
+
+def is_conditional_shell_command(shell_cmd: str) -> bool:
+    """Return True when shell_cmd uses conditional/pipeline/subshell/control-flow syntax."""
+    cleaned = _strip_heredoc_bodies(shell_cmd)
+    masked = re.sub(r"'[^']*'|\"(?:\\.|[^\"\\])*\"", '""', cleaned)
+    if "||" in masked or re.search(r"(?<!>)\|", masked) or any(ch in masked for ch in ("(", ")", "{", "}", "`")):
+        return True
+    if "&&" in masked and (";" in masked or "\n" in masked):
+        return True
+    return bool(re.search(r"\b(?:if|then|elif|else|fi|case|esac|for|while|until|return|exit)\b", masked))
+
+
+def normalize_posix_path_preserving_symlinks(joined: str) -> str:
+    """Normalize an absolute POSIX path without lexically collapsing symlink/.. traversals."""
+    lex = posixpath.normpath(joined)
+    if ".." in joined.split("/"):
+        try:
+            real_joined = posixpath.normpath(os.path.realpath(joined))
+            real_lex = posixpath.normpath(os.path.realpath(lex))
+            if real_joined != real_lex:
+                return real_joined
+        except OSError:
+            pass
+    return lex
+
+
 def opt_seq(value: Any) -> int | None:
     """Return integer sequence number or None; never coerce None or bool to int."""
     return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def strict_resolve_cd_target(tokens: list[str], cur_cwd: str | None) -> tuple[str | None, bool]:
+    """Strict positive allowlist for cd: only `cd <plain_safe_path>`, no flags, no `..`, no globs/metachars, no symlinks."""
+    if len(tokens) != 2:
+        return cur_cwd, True
+    raw_target = tokens[1]
+    if not raw_target or raw_target.startswith("-") or not _SAFE_CD_PATH_RE.fullmatch(raw_target):
+        return cur_cwd, True
+    if ".." in raw_target.split("/"):
+        return cur_cwd, True
+    if raw_target.startswith("/"):
+        joined = raw_target
+    elif isinstance(cur_cwd, str) and cur_cwd.strip().startswith("/"):
+        joined = posixpath.join(cur_cwd.strip(), raw_target)
+    else:
+        return cur_cwd, True
+    if ".." in joined.split("/"):
+        return cur_cwd, True
+    lex = posixpath.normpath(joined)
+    try:
+        if posixpath.normpath(os.path.realpath(lex)) != lex:
+            return cur_cwd, True
+    except OSError:
+        return cur_cwd, True
+    return lex, False
 
 
 def scrub_unobserved_result(ev: dict[str, Any]) -> dict[str, Any]:

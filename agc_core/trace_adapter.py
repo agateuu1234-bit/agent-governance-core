@@ -6,6 +6,7 @@ are stripped at ingest and never emitted into `agc-trace/v1`.
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import errno
 import hashlib
 import json
@@ -18,11 +19,17 @@ from typing import Any, Callable
 
 from .canonical_ir import (
     RECOGNIZED_USAGE_KEYS,
+    _strip_heredoc_bodies,
     build_lifecycle_event,
     build_token_record,
     check_not_pre_redacted,
+    is_approval_denied_text,
+    is_conditional_shell_command,
+    normalize_posix_path_preserving_symlinks,
     normalize_trace_ir,
     opt_seq,
+    scrub_unobserved_result,
+    strict_resolve_cd_target,
 )
 from .emit_redactor import redact_blocked_error, redact_trace_payload
 from .resolver import AgcBlockedError
@@ -31,6 +38,7 @@ from .token_metering import meter_trace, parse_window_bounds, project_workflow_w
 TRACE_SCHEMA = "agc-trace/v1"
 _PENDING_SESSION_ID = "__agc_pending_session__"
 _SHELL_WRAPPER_BINS = frozenset({"zsh", "bash", "sh", "dash", "ksh"})
+_ROLLOUT_CMD_NAMES = frozenset({"exec", "exec_command", "shell_command", "shell"})
 SUPPORTED_TRACE_FORMATS = ("agy_transcript", "agy_stream_json", "codex_rollout", "codex_exec_json")
 _FORMAT_HARNESS_MAP: dict[str, str] = {
     "agy_transcript": "antigravity",
@@ -187,22 +195,6 @@ def _extract_json_payload(content: str, *, truncated: bool) -> tuple[dict[str, A
     return obj, truncated
 
 
-_APPROVAL_DENIED_TOKENS = (
-    "rejected by user",
-    "approval denied",
-    "user denied",
-    "user rejected",
-    "declined by user",
-    "command rejected",
-    "not approved by user",
-)
-
-
-def is_approval_denied_text(lowered: str) -> bool:
-    """Return True when tool output/error text indicates interactive user approval denial."""
-    return any(tok in lowered for tok in _APPROVAL_DENIED_TOKENS)
-
-
 def _is_native_sandbox_text(lowered: str) -> bool:
     tokens = (
         "permission denied",
@@ -305,6 +297,8 @@ def _make_event(
     text_preview: str | None = None,
     actor_provenance: dict[str, Any] | None = None,
     observed_governance_version: str | None = None,
+    start_timestamp_observed: bool | None = None,
+    completion_only: bool = False,
 ) -> dict[str, Any]:
     eff_sid = session_id if session_id is not None else _PENDING_SESSION_ID
     ev: dict[str, Any] = {
@@ -338,6 +332,10 @@ def _make_event(
         ev["command_output_preview"] = command_output_preview
     if observed_governance_version is not None and result_observed:
         ev["observed_governance_version"] = observed_governance_version
+    if start_timestamp_observed is False:
+        ev["start_timestamp_observed"] = False
+    if completion_only:
+        ev["completion_only"] = True
     return ev
 
 
@@ -884,11 +882,20 @@ def _parse_agy_stream_json(
     }
 
 
+def _is_codex_login_shell_transport(tokens: list[str]) -> bool:
+    return (
+        len(tokens) == 3
+        and tokens[0].startswith("/")
+        and os.path.basename(tokens[0]) in _SHELL_WRAPPER_BINS
+        and tokens[1] == "-lc"
+    )
+
+
 def _unwrap_shell_command_with_argv(command: Any) -> tuple[str, list[str] | None]:
     if isinstance(command, list):
         parts = [str(item) for item in command]
-        if len(parts) >= 3 and os.path.basename(parts[0]) in _SHELL_WRAPPER_BINS and parts[-2] in {"-c", "-lc"}:
-            return parts[-1], None
+        if _is_codex_login_shell_transport(parts):
+            return parts[2], None
         return " ".join(parts), (parts if parts else None)
     if not isinstance(command, str):
         return "", None
@@ -897,8 +904,8 @@ def _unwrap_shell_command_with_argv(command: Any) -> tuple[str, list[str] | None
         tokens = shlex.split(stripped)
     except ValueError:
         return stripped, None
-    if len(tokens) >= 3 and tokens[-2] in {"-c", "-lc"} and os.path.basename(tokens[0]) in _SHELL_WRAPPER_BINS:
-        return tokens[-1], None
+    if _is_codex_login_shell_transport(tokens):
+        return tokens[2], None
     return stripped, None
 
 
@@ -906,103 +913,193 @@ def _unwrap_shell_command(command: Any) -> str:
     return _unwrap_shell_command_with_argv(command)[0]
 
 
-def _normalize_codex_path(raw_path: str | None, cwd: str | None) -> str | None:
+def _normalize_codex_path(raw_path: str | None, cwd: str | None, *, literal: bool = False) -> str | None:
     if not raw_path or not isinstance(raw_path, str):
         return None
-    cleaned = raw_path.strip().strip("'\"")
+    cleaned = raw_path if literal else raw_path.strip().strip("'\"")
     if not cleaned:
         return None
-    if cleaned.startswith("/") or cleaned.startswith("~"):
-        return posixpath.normpath(cleaned) if cleaned.startswith("/") else cleaned
+    if cleaned.startswith("/"):
+        return normalize_posix_path_preserving_symlinks(cleaned)
+    if not literal and cleaned.startswith("~"):
+        return cleaned
     if cwd and cwd.startswith("/"):
-        return posixpath.normpath(posixpath.join(cwd, cleaned))
+        return normalize_posix_path_preserving_symlinks(posixpath.join(cwd, cleaned))
+    if ".." in cleaned.split("/"):
+        return cleaned
     return posixpath.normpath(cleaned)
-
-
-def _strip_heredoc_bodies(shell_cmd: str) -> str:
-    kept: list[str] = []
-    for line in shell_cmd.splitlines():
-        kept.append(line)
-        masked_line = re.sub(r"'[^']*'|\"(?:\\.|[^\"\\])*\"", '""', line)
-        if "<<" in masked_line:
-            break
-    return "\n".join(kept)
-
-
-def is_conditional_shell_command(shell_cmd: str) -> bool:
-    cleaned = _strip_heredoc_bodies(shell_cmd)
-    masked = re.sub(r"'[^']*'|\"(?:\\.|[^\"\\])*\"", '""', cleaned)
-    if "||" in masked or any(ch in masked for ch in ("(", ")", "{", "}", "`")):
-        return True
-    if "&&" in masked and (";" in masked or "\n" in masked):
-        return True
-    return bool(re.search(r"\b(?:if|then|elif|else|fi|case|esac|for|while|until|return|exit)\b", masked))
 
 
 def _split_shell_segments(shell_cmd: str) -> list[str]:
     return [seg.strip() for seg in re.split(r"\s*(?:&&|\|\||;|\||\n)\s*", shell_cmd) if seg.strip()]
 
 
-def _extract_sed_or_head_targets(prog: str, args: list[str]) -> list[str]:
-    if prog == "sed":
-        candidates: list[str] = []
-        used_script_flag = False
-        skip_next = False
-        for arg in args:
-            if skip_next:
-                skip_next = False
-                continue
-            if arg in {"-e", "-f"}:
-                used_script_flag = True
-                skip_next = True
-                continue
-            if arg.startswith("-"):
-                continue
-            candidates.append(arg)
-        return candidates if used_script_flag else candidates[1:]
+def _extract_sed_targets(args: list[str], *, honor_dd: bool = False) -> list[str]:
+    candidates: list[str] = []
+    used_script_flag = False
     skip_next = False
+    after_dd = False
+    for arg in args:
+        if skip_next:
+            skip_next = False
+            continue
+        if honor_dd and not after_dd and arg == "--":
+            after_dd = True
+            continue
+        if not after_dd and arg in {"-e", "-f"}:
+            used_script_flag = True
+            skip_next = True
+            continue
+        if not after_dd and (arg.startswith("-e") or arg.startswith("-f")):
+            used_script_flag = True
+            continue
+        if not after_dd and arg.startswith("-"):
+            continue
+        candidates.append(arg)
+    return candidates if used_script_flag else candidates[1:]
+
+
+def _extract_sed_or_head_targets(prog: str, args: list[str], *, honor_dd: bool = False) -> list[str]:
+    if prog == "sed":
+        return _extract_sed_targets(args, honor_dd=honor_dd)
+    skip_next = False
+    after_dd = False
     paths: list[str] = []
     for arg in args:
         if skip_next:
             skip_next = False
             continue
-        if arg in {"-n", "-c", "-b"}:
+        if honor_dd and not after_dd and arg == "--":
+            after_dd = True
+            continue
+        if not after_dd and arg in {"-n", "-c", "-b"}:
             skip_next = True
             continue
-        if arg.startswith("-"):
+        if not after_dd and arg.startswith("-"):
             continue
         paths.append(arg)
     return paths
 
 
-def _extract_shell_reads_with_confidence(shell_cmd: str, cwd: str | None) -> tuple[list[str], bool]:
+def _step_quote_mode(ch: str, mode: str, esc: bool) -> tuple[str, bool, bool]:
+    if esc:
+        return mode, False, True
+    if mode:
+        if mode == '"' and ch == "\\":
+            return mode, True, True
+        return ("" if ch == mode else mode), False, True
+    if ch == "\\":
+        return "", True, True
+    if ch in {"'", '"'}:
+        return ch, False, True
+    return "", False, False
+
+
+def _split_shell_segments_with_delims(shell_cmd: str) -> list[tuple[str, str]]:
+    """Quote-aware top-level shell segment splitter (ignores delimiters inside quotes/comments)."""
+    out: list[tuple[str, str]] = []
+    buf: list[str] = []
+    mode, esc = "", False
+    i, n = 0, len(shell_cmd)
+    while i < n:
+        ch = shell_cmd[i]
+        mode, esc, consumed = _step_quote_mode(ch, mode, esc)
+        if consumed:
+            buf.append(ch); i += 1
+        elif ch == "#" and (i == 0 or shell_cmd[i - 1].isspace() or shell_cmd[i - 1] in ";\n\r|&"):
+            nl = shell_cmd.find("\n", i)
+            i = n if nl == -1 else nl
+        elif ch == "|" and i > 0 and shell_cmd[i - 1] == ">":
+            buf.append(ch); i += 1
+        else:
+            delim = next((d for d in ("&&", "||", ";", "|", "\n") if shell_cmd.startswith(d, i)), None)
+            if delim is not None:
+                seg = "".join(buf).strip()
+                if seg:
+                    out.append((seg, delim.strip()))
+                buf = []; i += len(delim)
+            else:
+                buf.append(ch); i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        out.append((tail, ""))
+    return out
+
+
+def _advance_shell_read_cwd(tokens: list[str], cur_cwd: str | None) -> tuple[str | None, bool]:
+    return strict_resolve_cd_target(tokens, cur_cwd)
+
+
+def _extract_shell_read_paths(prog: str, tokens: list[str], eff_cwd: str | None) -> list[str]:
+    if prog not in {"cat", "sed", "head", "tail", "nl"}:
+        return []
+    raw_args: list[str] = []
+    for tok in tokens[1:]:
+        if any(op in tok for op in (">", "<", "&")):
+            break
+        raw_args.append(tok)
+    targets = [a for a in raw_args if not a.startswith("-")] if prog == "cat" else _extract_sed_or_head_targets(prog, raw_args)
+    return [norm for t in targets for norm in [_normalize_codex_path(t, eff_cwd)] if norm]
+
+
+def _extract_direct_argv_read_paths(prog: str, tokens: list[str], eff_cwd: str | None) -> list[str]:
+    """Extract literal file operands from direct_argv without shell-splitting, stripping, or redir stopping."""
+    if prog not in {"cat", "sed", "head", "tail", "nl"}:
+        return []
+    args = tokens[1:]
+    if prog == "cat":
+        targets: list[str] = []
+        after_dd = False
+        for tok in args:
+            if not after_dd and tok == "--":
+                after_dd = True
+                continue
+            if not after_dd and tok.startswith("-"):
+                continue
+            targets.append(tok)
+    else:
+        targets = _extract_sed_or_head_targets(prog, args, honor_dd=True)
+    return [norm for t in targets for norm in [_normalize_codex_path(t, eff_cwd, literal=True)] if norm]
+
+
+def _extract_shell_reads_with_confidence(shell_cmd: str, cwd: str | None) -> tuple[list[tuple[str, str | None]], bool]:
     cleaned_cmd = _strip_heredoc_bodies(shell_cmd)
-    reads: list[str] = []
+    reads: list[tuple[str, str | None]] = []
     seen: set[str] = set()
-    for seg in _split_shell_segments(cleaned_cmd):
+    eff_cwd = cwd
+    cond = is_conditional_shell_command(cleaned_cmd)
+    pure_and = True
+    for seg, delim in _split_shell_segments_with_delims(cleaned_cmd):
+        if delim in {"|", "||", ";"}:
+            cond = True
         try:
             tokens = shlex.split(seg)
         except ValueError:
+            cond = True
             tokens = seg.split()
-        while tokens and tokens[0] in {"then", "else", "do"}:
+        while tokens and tokens[0] in {"!", "then", "else", "do"}:
+            if tokens[0] == "!":
+                cond = True
             tokens = tokens[1:]
-        if not tokens:
-            continue
-        prog = os.path.basename(tokens[0])
-        if prog not in {"cat", "sed", "head", "tail", "nl"}:
-            continue
-        raw_args: list[str] = []
-        for tok in tokens[1:]:
-            if any(op in tok for op in (">", "<", "&")):
-                break
-            raw_args.append(tok)
-        targets = [a for a in raw_args if not a.startswith("-")] if prog == "cat" else _extract_sed_or_head_targets(prog, raw_args)
-        for target in targets:
-            norm = _normalize_codex_path(target, cwd)
-            if norm and norm not in seen:
-                seen.add(norm)
-                reads.append(norm)
-    return reads, is_conditional_shell_command(cleaned_cmd)
+        if tokens:
+            prog = os.path.basename(tokens[0])
+            if prog == "cd":
+                if pure_and and delim in {"&&", ""}:
+                    eff_cwd, cd_bad = _advance_shell_read_cwd(tokens, eff_cwd)
+                    if cd_bad:
+                        eff_cwd = None
+                    cond = cond or cd_bad
+                else:
+                    eff_cwd = None
+                    cond = True
+            else:
+                for norm in _extract_shell_read_paths(prog, tokens, eff_cwd):
+                    if norm not in seen:
+                        seen.add(norm)
+                        reads.append((norm, eff_cwd))
+        if delim and delim != "&&":
+            pure_and = False
+    return reads, cond
 
 
 def _extract_apply_patch_paths_checked(patch_text: str, cwd: str | None) -> tuple[list[tuple[str, str]], bool]:
@@ -1034,8 +1131,24 @@ def _extract_apply_patch_paths(patch_text: str, cwd: str | None) -> list[tuple[s
     return _extract_apply_patch_paths_checked(patch_text, cwd)[0]
 
 
-def _collect_codex_command_reads(parsed_cmd: Any, cmd_str: str, cmd_cwd: str | None) -> list[tuple[str, str]]:
-    read_targets: list[tuple[str, str]] = []
+def _unwrap_direct_argv_shell_inner(direct_argv: list[str]) -> str | None:
+    if len(direct_argv) < 3 or os.path.basename(direct_argv[0]).lower() not in _SHELL_WRAPPER_BINS:
+        return None
+    if len(direct_argv) == 3 and direct_argv[1] in {"-c", "-lc"}:
+        return direct_argv[2]
+    if len(direct_argv) == 4 and direct_argv[1] == "-l" and direct_argv[2] == "-c":
+        return direct_argv[3]
+    return None
+
+
+def _collect_codex_command_reads(
+    parsed_cmd: Any,
+    cmd_str: str,
+    cmd_cwd: str | None,
+    *,
+    direct_argv: list[str] | None = None,
+) -> list[tuple[str, str, str | None]]:
+    read_targets: list[tuple[str, str, str | None]] = []
     seen_reads: set[str] = set()
     if isinstance(parsed_cmd, list):
         for entry in parsed_cmd:
@@ -1043,15 +1156,36 @@ def _collect_codex_command_reads(parsed_cmd: Any, cmd_str: str, cmd_cwd: str | N
                 norm = _normalize_codex_path(entry["path"], cmd_cwd)
                 if norm and norm not in seen_reads:
                     seen_reads.add(norm)
-                    read_targets.append((norm, "parsed_cmd_read"))
-    if not read_targets and cmd_str:
+                    read_targets.append((norm, "parsed_cmd_read", cmd_cwd))
+    if not read_targets and direct_argv:
+        inner = _unwrap_direct_argv_shell_inner(direct_argv)
+        if inner is not None:
+            shell_reads, _ = _extract_shell_reads_with_confidence(inner, cmd_cwd)
+            for norm, read_cwd in shell_reads:
+                if norm not in seen_reads:
+                    seen_reads.add(norm)
+                    read_targets.append((norm, "shell_read_unverified", read_cwd))
+        else:
+            prog = os.path.basename(direct_argv[0])
+            for norm in _extract_direct_argv_read_paths(prog, direct_argv, cmd_cwd):
+                if norm not in seen_reads:
+                    seen_reads.add(norm)
+                    read_targets.append((norm, "shell_read", cmd_cwd))
+    elif not read_targets and cmd_str:
         shell_reads, is_conditional_read = _extract_shell_reads_with_confidence(cmd_str, cmd_cwd)
         read_tag = "shell_read_unverified" if is_conditional_read else "shell_read"
-        for norm in shell_reads:
+        for norm, read_cwd in shell_reads:
             if norm not in seen_reads:
                 seen_reads.add(norm)
-                read_targets.append((norm, read_tag))
+                read_targets.append((norm, read_tag, read_cwd))
     return read_targets
+
+
+def _extract_dedup_full_verdict(output_text: str) -> str:
+    from .review_eval import extract_review_verdict
+
+    verdict, _ = extract_review_verdict(output_text)
+    return verdict
 
 
 def _emit_codex_command_events(
@@ -1073,6 +1207,8 @@ def _emit_codex_command_events(
     raw_failed: bool,
     result_observed: bool,
     ev_truncated: bool,
+    start_timestamp_observed: bool | None = None,
+    completion_only: bool = False,
 ) -> tuple[int, str | None]:
     cmd_str, direct_argv = _unwrap_shell_command_with_argv(raw_command)
     is_agc = _is_agc_command(cmd_str)
@@ -1088,7 +1224,7 @@ def _emit_codex_command_events(
         )
     eff_res_ts = result_ts if result_observed else None
     seq += 1
-    events.append(_make_event(
+    cmd_ev = _make_event(
         seq,
         source_label=source_label,
         session_id=session_id,
@@ -1111,20 +1247,25 @@ def _emit_codex_command_events(
         agc_payload=agc_payload,
         agc_payload_truncated=agc_trunc,
         result_observed=result_observed,
-        command_output_preview=_truncate_preview(output_text),
-    ))
+        command_output_preview=_truncate_preview(output_text) if result_observed else None,
+        start_timestamp_observed=start_timestamp_observed,
+        completion_only=completion_only,
+    )
+    if result_observed and output_text:
+        cmd_ev["_dedup_full_verdict"] = _extract_dedup_full_verdict(output_text)
+    events.append(cmd_ev)
 
-    read_targets = _collect_codex_command_reads(parsed_cmd, cmd_str, cmd_cwd)
+    read_targets = _collect_codex_command_reads(parsed_cmd, cmd_str, cmd_cwd, direct_argv=direct_argv)
 
     gov_ver: str | None = None
-    for idx, (rpath, rsrc) in enumerate(read_targets, 1):
+    for idx, (rpath, rsrc, read_cwd) in enumerate(read_targets, 1):
         unverified_shell = rsrc == "shell_read_unverified"
-        found = _maybe_extract_governance_version(rpath, output_text) if (not is_err and not unverified_shell) else None
+        read_obs = False if unverified_shell else result_observed
+        found = _maybe_extract_governance_version(rpath, output_text) if (read_obs and not is_err) else None
         if found:
             gov_ver = found
-        read_obs = False if unverified_shell else result_observed
         seq += 1
-        events.append(_make_event(
+        r_ev = _make_event(
             seq,
             source_label=source_label,
             session_id=session_id,
@@ -1133,7 +1274,7 @@ def _emit_codex_command_events(
             step_index=None,
             ts=ts,
             result_timestamp_utc=eff_res_ts if read_obs else None,
-            cwd=cmd_cwd,
+            cwd=read_cwd,
             event_type="tool_call",
             truncated=ev_truncated or unverified_shell,
             tool_name="read_file",
@@ -1144,7 +1285,10 @@ def _emit_codex_command_events(
             error_class=err_cls,
             result_observed=read_obs,
             observed_governance_version=found if read_obs else None,
-        ))
+        )
+        if found:
+            r_ev["_dedup_gov_ver"] = found
+        events.append(r_ev)
     return seq, gov_ver
 
 
@@ -1222,6 +1366,7 @@ def _emit_codex_file_change_events(
             result_timestamp_utc=eff_res_ts,
             cwd=cwd,
             event_type="tool_call",
+            truncated=not result_observed,
             tool_name=tool,
             raw_tool_name="file_change",
             call_id=f"{call_id}:fc:{idx}",
@@ -1271,6 +1416,95 @@ def _parse_exit_code_from_output(text: str) -> int | None:
     return int(match.group(1)) if match else None
 
 
+def _tag_rollout_cmd_dedup(
+    events: list[dict[str, Any]],
+    cmd_idx: int,
+    *,
+    turn_id: str | None,
+    op_key: str | None,
+    explicit_cwd: str | None,
+    from_eof_pending: bool,
+    concurrent_with_write: bool = False,
+) -> None:
+    events[cmd_idx]["_dedup_turn_id"] = turn_id
+    events[cmd_idx]["_dedup_op_key"] = op_key
+    events[cmd_idx]["_dedup_explicit_cwd"] = explicit_cwd
+    events[cmd_idx]["_from_eof_pending"] = from_eof_pending
+    if concurrent_with_write:
+        events[cmd_idx]["concurrent_with_write"] = True
+    for child_ev in events[cmd_idx + 1:]:
+        child_ev["_dedup_parent_op"] = op_key
+
+
+def _tag_rollout_fc_dedup(
+    events: list[dict[str, Any]],
+    start_idx: int,
+    *,
+    kind: str,
+    op_key: str | None,
+    call_id: str,
+    turn_id: str | None,
+    explicit_cwd: str | None,
+    from_eof_pending: bool,
+) -> None:
+    for ev in events[start_idx:]:
+        ev["_dedup_fc_kind"] = kind
+        ev["_dedup_op_key"] = op_key
+        ev["_dedup_fc_call_id"] = call_id
+        ev["_dedup_turn_id"] = turn_id
+        ev["_dedup_explicit_cwd"] = explicit_cwd
+        ev["_from_eof_pending"] = from_eof_pending
+
+
+def _emit_rollout_command_item(
+    events: list[dict[str, Any]],
+    seq: int,
+    *,
+    item: dict[str, Any],
+    source_label: str,
+    session_id: str,
+    line_no: int,
+    ts: str | None,
+    cwd: str | None,
+    turn_lifecycle: list[dict[str, Any]],
+    turn_index: int | None,
+    turn_id: str | None,
+    op_counter: list[int],
+) -> tuple[int, str | None]:
+    status_str = str(item.get("status", "")).lower()
+    ec = item.get("exit_code") if isinstance(item.get("exit_code"), int) else None
+    cid = str(item.get("id") or f"line-{line_no}")
+    item_cwd = _nonempty_str(item, "cwd")
+    ev_cwd = item_cwd or cwd
+    op_counter[0] += 1
+    op_key = f"ce-{op_counter[0]}"
+    cmd_idx = len(events)
+    item_start = _nonempty_str(item, "started_at")
+    ce_start_obs = bool(item_start and _parse_rollout_iso_utc(item_start) is not None)
+    seq, gov_ver = _emit_codex_command_events(
+        events, seq, source_label=source_label, session_id=session_id, line_no=line_no,
+        ts=item_start or ts, result_ts=ts, call_id=cid, raw_tool_name="CommandExecution",
+        raw_command=item.get("command"), cmd_cwd=ev_cwd, parsed_cmd=item.get("parsed_cmd"),
+        output_text=str(item.get("aggregated_output") or ""), exit_code=ec,
+        raw_failed=(status_str == "failed"), result_observed=True, ev_truncated=False,
+        start_timestamp_observed=ce_start_obs, completion_only=True,
+    )
+    _tag_rollout_cmd_dedup(events, cmd_idx, turn_id=turn_id, op_key=op_key, explicit_cwd=item_cwd, from_eof_pending=False)
+    lc_entry = build_lifecycle_event(
+        index=len(turn_lifecycle), line_number=line_no, seq=seq, session_id=session_id,
+        harness="codex", kind="tool_result", timestamp_utc=ts, turn_index=turn_index,
+        turn_id=turn_id, call_id=cid, status=_nonempty_str(item, "status"),
+    )
+    lc_entry["_dedup_origin"] = ("ce", op_key)
+    turn_lifecycle.append(lc_entry)
+    return seq, gov_ver
+
+
+def _cmd_has_potential_write(raw_cmd: Any) -> bool:
+    cmd_str, _ = _unwrap_shell_command_with_argv(raw_cmd)
+    return bool(cmd_str and (">" in cmd_str or re.search(r"\btee\b", cmd_str)))
+
+
 def _handle_rollout_item_completed(
     events: list[dict[str, Any]],
     seq: int,
@@ -1285,6 +1519,8 @@ def _handle_rollout_item_completed(
     turn_lifecycle: list[dict[str, Any]],
     turn_index: int | None,
     turn_id: str | None,
+    op_counter: list[int],
+    write_epoch: list[int],
 ) -> tuple[int, str | None, bool, bool]:
     itype = str(item.get("type", ""))
     gov_ver: str | None = None
@@ -1301,35 +1537,34 @@ def _handle_rollout_item_completed(
             seq += 1
             events.append(_make_event(seq, source_label=source_label, session_id=session_id, harness="codex", line_number=line_no, step_index=None, ts=ts, cwd=cwd, event_type="assistant_message", text_preview=_truncate_preview(text)))
     elif itype == "CommandExecution":
-        status_str = str(item.get("status", "")).lower()
-        ec = item.get("exit_code") if isinstance(item.get("exit_code"), int) else None
-        cid = str(item.get("id") or f"line-{line_no}")
-        ev_cwd = _nonempty_str(item, "cwd") or cwd
-        seq, gov_ver = _emit_codex_command_events(
-            events, seq, source_label=source_label, session_id=session_id, line_no=line_no,
-            ts=ts, result_ts=ts, call_id=cid, raw_tool_name="CommandExecution",
-            raw_command=item.get("command"), cmd_cwd=ev_cwd, parsed_cmd=item.get("parsed_cmd"),
-            output_text=str(item.get("aggregated_output") or ""), exit_code=ec,
-            raw_failed=(status_str == "failed"), result_observed=True, ev_truncated=False,
+        if _cmd_has_potential_write(item.get("command")):
+            write_epoch[0] += 1
+        seq, gov_ver = _emit_rollout_command_item(
+            events, seq, item=item, source_label=source_label, session_id=session_id,
+            line_no=line_no, ts=ts, cwd=cwd, turn_lifecycle=turn_lifecycle,
+            turn_index=turn_index, turn_id=turn_id, op_counter=op_counter,
         )
-        turn_lifecycle.append(build_lifecycle_event(
-            index=len(turn_lifecycle), line_number=line_no, seq=seq, session_id=session_id,
-            harness="codex", kind="tool_result", timestamp_utc=ts, turn_index=turn_index,
-            turn_id=turn_id, call_id=cid, status=_nonempty_str(item, "status"),
-        ))
     elif itype == "FileChange":
+        write_epoch[0] += 1
         cid = str(item.get("id") or f"line-{line_no}")
-        ev_cwd = _nonempty_str(item, "cwd") or cwd
+        item_cwd = _nonempty_str(item, "cwd")
+        ev_cwd = item_cwd or cwd
+        op_counter[0] += 1
+        fc_key = f"fc-{op_counter[0]}"
+        fc_start = len(events)
         seq, has_unknown_fc = _emit_codex_file_change_events(
             events, seq, source_label=source_label, session_id=session_id, line_no=line_no,
             ts=ts, result_ts=ts, call_id=cid, changes=item.get("changes"), cwd=ev_cwd,
             raw_failed=(str(item.get("status", "")).lower() == "failed"),
         )
-        turn_lifecycle.append(build_lifecycle_event(
+        _tag_rollout_fc_dedup(events, fc_start, kind="fc", op_key=fc_key, call_id=cid, turn_id=turn_id, explicit_cwd=item_cwd, from_eof_pending=False)
+        fc_lc = build_lifecycle_event(
             index=len(turn_lifecycle), line_number=line_no, seq=seq, session_id=session_id,
             harness="codex", kind="tool_result", timestamp_utc=ts, turn_index=turn_index,
             turn_id=turn_id, call_id=cid, status=_nonempty_str(item, "status"),
-        ))
+        )
+        fc_lc["_dedup_origin"] = ("fc", fc_key)
+        turn_lifecycle.append(fc_lc)
     elif itype == "ContextCompaction":
         saw_compaction = True
         seq += 1
@@ -1352,6 +1587,58 @@ def _handle_rollout_item_completed(
     return seq, gov_ver, has_unknown_fc, saw_compaction
 
 
+def _flush_rollout_apply_patch(
+    events: list[dict[str, Any]],
+    seq: int,
+    *,
+    call: dict[str, Any],
+    output_text: str,
+    result_observed: bool,
+    eff_res_ts: str | None,
+    source_label: str,
+    session_id: str,
+) -> tuple[int, str | None, bool]:
+    line_no, ts, call_id, args, call_cwd = call["line_no"], call["ts"], call["call_id"], call["args"], call.get("cwd")
+    ev_truncated = not result_observed
+    patch_text = str(args.get("patch") or call.get("raw_input") or "")
+    out_obj = None
+    if output_text.strip().startswith("{"):
+        try:
+            out_obj = json.loads(output_text)
+        except ValueError:
+            out_obj = None
+    ec = ((out_obj or {}).get("metadata") or {}).get("exit_code") if isinstance(out_obj, dict) else None
+    raw_failed = (isinstance(ec, int) and ec != 0)
+    ap_start = len(events)
+    changes, has_unknown = _extract_apply_patch_paths_checked(patch_text, call_cwd)
+    for tool, target in changes:
+        seq += 1
+        events.append(_make_event(
+            seq, source_label=source_label, session_id=session_id, harness="codex",
+            line_number=line_no, step_index=None, ts=ts, result_timestamp_utc=eff_res_ts,
+            cwd=call_cwd, event_type="tool_call", truncated=ev_truncated,
+            result_observed=result_observed, tool_name=tool, raw_tool_name="apply_patch",
+            call_id=call_id, target_path=target, is_error=raw_failed,
+            error_class="command_failed" if raw_failed else "none",
+        ))
+    if has_unknown:
+        seq += 1
+        events.append(_make_event(
+            seq, source_label=source_label, session_id=session_id, harness="codex",
+            line_number=line_no, step_index=None, ts=ts, result_timestamp_utc=None,
+            cwd=call_cwd, event_type="tool_call", truncated=True, result_observed=False,
+            tool_name="edit_file", raw_tool_name="apply_patch_unknown",
+            call_id=f"{call_id}:unknown", target_path=None, is_error=raw_failed,
+            error_class="command_failed" if raw_failed else "none",
+        ))
+    _tag_rollout_fc_dedup(
+        events, ap_start, kind="ap", op_key=call.get("op_key"), call_id=call_id,
+        turn_id=call.get("turn_id"), explicit_cwd=call.get("explicit_cwd"),
+        from_eof_pending=not result_observed,
+    )
+    return seq, None, has_unknown
+
+
 def _flush_rollout_call(
     events: list[dict[str, Any]],
     seq: int,
@@ -1362,6 +1649,7 @@ def _flush_rollout_call(
     result_ts: str | None,
     source_label: str,
     session_id: str,
+    concurrent_with_write: bool = False,
 ) -> tuple[int, str | None, bool]:
     name = call["name"]
     line_no = call["line_no"]
@@ -1371,49 +1659,30 @@ def _flush_rollout_call(
     call_cwd = call.get("cwd")
     ev_truncated = not result_observed
     eff_res_ts = result_ts if result_observed else None
-    if name in {"exec_command", "shell_command", "shell"}:
+    if name in _ROLLOUT_CMD_NAMES:
         ec = _parse_exit_code_from_output(output_text) if result_observed else None
         raw_cmd = args.get("cmd") or args.get("command") or ""
+        cmd_idx = len(events)
+        ec_start_obs = bool(ts is not None and _parse_rollout_iso_utc(ts) is not None)
         seq, gov_ver = _emit_codex_command_events(
             events, seq, source_label=source_label, session_id=session_id, line_no=line_no,
             ts=ts, result_ts=eff_res_ts, call_id=call_id, raw_tool_name=name,
             raw_command=raw_cmd, cmd_cwd=call_cwd, parsed_cmd=None, output_text=output_text,
             exit_code=ec, raw_failed=(ec is not None and ec != 0),
             result_observed=result_observed, ev_truncated=ev_truncated,
+            start_timestamp_observed=ec_start_obs,
+        )
+        _tag_rollout_cmd_dedup(
+            events, cmd_idx, turn_id=call.get("turn_id"), op_key=call.get("op_key"),
+            explicit_cwd=call.get("explicit_cwd"), from_eof_pending=not result_observed,
+            concurrent_with_write=concurrent_with_write,
         )
         return seq, gov_ver, False
     if name == "apply_patch":
-        patch_text = str(args.get("patch") or call.get("raw_input") or "")
-        out_obj = None
-        if output_text.strip().startswith("{"):
-            try:
-                out_obj = json.loads(output_text)
-            except ValueError:
-                out_obj = None
-        ec = ((out_obj or {}).get("metadata") or {}).get("exit_code") if isinstance(out_obj, dict) else None
-        raw_failed = (isinstance(ec, int) and ec != 0)
-        changes, has_unknown = _extract_apply_patch_paths_checked(patch_text, call_cwd)
-        for tool, target in changes:
-            seq += 1
-            events.append(_make_event(
-                seq, source_label=source_label, session_id=session_id, harness="codex",
-                line_number=line_no, step_index=None, ts=ts, result_timestamp_utc=eff_res_ts,
-                cwd=call_cwd, event_type="tool_call", truncated=ev_truncated,
-                result_observed=result_observed, tool_name=tool, raw_tool_name="apply_patch",
-                call_id=call_id, target_path=target, is_error=raw_failed,
-                error_class="command_failed" if raw_failed else "none",
-            ))
-        if has_unknown:
-            seq += 1
-            events.append(_make_event(
-                seq, source_label=source_label, session_id=session_id, harness="codex",
-                line_number=line_no, step_index=None, ts=ts, result_timestamp_utc=None,
-                cwd=call_cwd, event_type="tool_call", truncated=True, result_observed=False,
-                tool_name="edit_file", raw_tool_name="apply_patch_unknown",
-                call_id=f"{call_id}:unknown", target_path=None, is_error=raw_failed,
-                error_class="command_failed" if raw_failed else "none",
-            ))
-        return seq, None, has_unknown
+        return _flush_rollout_apply_patch(
+            events, seq, call=call, output_text=output_text, result_observed=result_observed,
+            eff_res_ts=eff_res_ts, source_label=source_label, session_id=session_id,
+        )
     if name in {"spawn_agent", "update_plan"}:
         tool = "subagent" if name == "spawn_agent" else "plan_control"
         seq += 1
@@ -1449,6 +1718,10 @@ def _parse_json_object_or_raw(raw_args: Any) -> Any:
     return raw_args
 
 
+def _is_rollout_call_write(name: str, args: dict[str, Any]) -> bool:
+    return name == "apply_patch" or (name in _ROLLOUT_CMD_NAMES and _cmd_has_potential_write(args.get("cmd") or args.get("command")))
+
+
 def _handle_rollout_response_item(
     events: list[dict[str, Any]],
     seq: int,
@@ -1464,6 +1737,8 @@ def _handle_rollout_response_item(
     turn_lifecycle: list[dict[str, Any]],
     turn_index: int | None,
     turn_id: str | None,
+    op_counter: list[int],
+    write_epoch: list[int],
 ) -> tuple[int, str | None, bool, bool]:
     sub = str(pl.get("type", ""))
     if sub == "compaction":
@@ -1472,12 +1747,22 @@ def _handle_rollout_response_item(
         return seq, None, False, True
     if sub in {"function_call", "custom_tool_call"}:
         name = str(pl.get("name", ""))
-        skip_cmd = "CommandExecution" in item_types and name in {"exec", "exec_command", "shell_command", "shell"}
-        if skip_cmd or ("FileChange" in item_types and name == "apply_patch") or ("SubAgentActivity" in item_types and name == "spawn_agent"):
+        if "SubAgentActivity" in item_types and name == "spawn_agent":
             return seq, None, False, False
         cid = str(pl.get("call_id") or f"line-{line_no}")
         parsed_args = _normalize_tool_args(_parse_json_object_or_raw(pl.get("arguments")))
-        call_cwd = _nonempty_str(parsed_args, "workdir") or cwd
+        explicit_cwd = _nonempty_str(parsed_args, "workdir")
+        call_cwd = explicit_cwd or cwd
+        op_key: str | None = None
+        origin_kind: str | None = None
+        if name in _ROLLOUT_CMD_NAMES:
+            op_counter[0] += 1
+            op_key, origin_kind = f"ec-{op_counter[0]}", "ec"
+        elif name == "apply_patch":
+            op_counter[0] += 1
+            op_key, origin_kind = f"ap-{op_counter[0]}", "ap"
+        if _is_rollout_call_write(name, parsed_args):
+            write_epoch[0] += 1
         pending_calls[cid] = {
             "name": name,
             "call_id": cid,
@@ -1486,25 +1771,40 @@ def _handle_rollout_response_item(
             "line_no": line_no,
             "ts": ts,
             "cwd": call_cwd,
+            "explicit_cwd": explicit_cwd,
+            "turn_id": turn_id,
+            "op_key": op_key,
+            "origin_kind": origin_kind,
+            "start_write_epoch": write_epoch[0],
         }
-        turn_lifecycle.append(build_lifecycle_event(
+        lc_call = build_lifecycle_event(
             index=len(turn_lifecycle), line_number=line_no, seq=None, session_id=session_id,
             harness="codex", kind="planner_tool_call", timestamp_utc=ts, turn_index=turn_index,
             turn_id=turn_id, call_id=cid,
-        ))
+        )
+        if op_key is not None and origin_kind is not None:
+            lc_call["_dedup_origin"] = (origin_kind, op_key)
+        turn_lifecycle.append(lc_call)
         return seq, None, False, False
     if sub in {"function_call_output", "custom_tool_call_output"}:
         call = pending_calls.pop(str(pl.get("call_id") or ""), None)
         if call is not None:
+            concurrent = call["name"] in _ROLLOUT_CMD_NAMES and write_epoch[0] != call.get("start_write_epoch", write_epoch[0])
+            if _is_rollout_call_write(call["name"], call["args"]):
+                write_epoch[0] += 1
             seq, found_ver, has_unk = _flush_rollout_call(
                 events, seq, call=call, output_text=str(pl.get("output") or ""),
                 result_observed=True, result_ts=ts, source_label=source_label, session_id=session_id,
+                concurrent_with_write=concurrent,
             )
-            turn_lifecycle.append(build_lifecycle_event(
+            lc_res = build_lifecycle_event(
                 index=len(turn_lifecycle), line_number=line_no, seq=seq if events else None,
                 session_id=session_id, harness="codex", kind="tool_result", timestamp_utc=ts,
-                turn_index=turn_index, turn_id=turn_id, call_id=call["call_id"],
-            ))
+                turn_index=turn_index, turn_id=call.get("turn_id") or turn_id, call_id=call["call_id"],
+            )
+            if call.get("op_key") is not None and call.get("origin_kind") is not None:
+                lc_res["_dedup_origin"] = (call["origin_kind"], call["op_key"])
+            turn_lifecycle.append(lc_res)
             return seq, found_ver, has_unk, False
     return seq, None, False, False
 
@@ -1619,6 +1919,8 @@ def _handle_rollout_event_msg(
     turns_started: int,
     current_turn_id: str | None,
     pending_tc_reset: bool,
+    op_counter: list[int],
+    write_epoch: list[int],
 ) -> tuple[int, str | None, int, str | None, str | None, bool, bool, bool]:
     sub = str(pl.get("type", ""))
     turn_id = _nonempty_str(pl, "turn_id") or current_turn_id
@@ -1632,7 +1934,8 @@ def _handle_rollout_event_msg(
         seq, found_ver, has_unk, saw_cp = _handle_rollout_item_completed(
             events, seq, item=pl["item"], source_label=source_label, session_id=session_id,
             line_no=line_no, ts=ts, cwd=cwd, seen_subagents=seen_subagents,
-            turn_lifecycle=turn_lifecycle, turn_index=turns_started or None, turn_id=turn_id,
+            turn_lifecycle=turn_lifecycle, turn_index=turns_started or None,
+            turn_id=turn_id, op_counter=op_counter, write_epoch=write_epoch,
         )
         return seq, found_ver, 0, None, current_turn_id, has_unk, saw_cp, pending_tc_reset
     turn_map = {
@@ -1711,6 +2014,7 @@ def _apply_rollout_event_and_resp(
             token_records=state["token_records"], turn_lifecycle=state["turn_lifecycle"],
             turns_started=state["turns_started"], current_turn_id=state["current_turn_id"],
             pending_tc_reset=state["pending_tc_reset"],
+            op_counter=state["op_counter"], write_epoch=state["write_epoch"],
         )
         state["seq"] = seq
         state["turns_started"] += dt
@@ -1728,12 +2032,608 @@ def _apply_rollout_event_and_resp(
             session_id=active_sid, cwd=state["current_cwd"], item_types=item_types,
             pending_calls=state["pending_calls"], turn_lifecycle=state["turn_lifecycle"],
             turn_index=state["turns_started"] or None, turn_id=state["current_turn_id"],
+            op_counter=state["op_counter"], write_epoch=state["write_epoch"],
         )
         state["seq"] = seq
         state["has_unknown_fc"] = state["has_unknown_fc"] or resp_unk
         if saw_cp:
             state["pending_thread_reset"] = state["pending_tc_reset"] = True
         state["gov_version"] = found_ver or state["gov_version"]
+
+
+def _parse_rollout_iso_utc(raw: Any) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    s = raw.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+        return dt.astimezone(timezone.utc) if dt.tzinfo is not None else None
+    except (ValueError, OverflowError):
+        return None
+
+
+def _pick_rollout_ts(a: Any, b: Any, *, earliest: bool) -> str | None:
+    da, db = _parse_rollout_iso_utc(a), _parse_rollout_iso_utc(b)
+    if da is not None and db is not None:
+        return (str(a) if da <= db else str(b)) if earliest else (str(a) if da >= db else str(b))
+    if da is not None:
+        return str(a)
+    if db is not None:
+        return str(b)
+    for raw in (a, b):
+        if isinstance(raw, str) and raw.strip():
+            return raw
+    return None
+
+
+def _norm_rollout_cmd(ev: dict[str, Any]) -> str:
+    argv = ev.get("direct_argv")
+    if isinstance(argv, list) and argv:
+        return " ".join(str(x) for x in argv).strip()
+    return str(ev.get("command") or "").strip()
+
+
+def _norm_explicit_cwd(raw: Any) -> str | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    s = raw.strip()
+    return normalize_posix_path_preserving_symlinks(s) if s.startswith("/") else s
+
+
+def _has_contradictory_cmd_identity(ce: dict[str, Any], ec: dict[str, Any]) -> bool:
+    ce_cmd, ec_cmd = _norm_rollout_cmd(ce), _norm_rollout_cmd(ec)
+    if ce_cmd and ec_cmd and ce_cmd != ec_cmd:
+        return True
+    ce_argv, ec_argv = ce.get("direct_argv"), ec.get("direct_argv")
+    if isinstance(ce_argv, list) and isinstance(ec_argv, list) and ce_argv != ec_argv:
+        return True
+    ce_tid, ec_tid = ce.get("_dedup_turn_id"), ec.get("_dedup_turn_id")
+    if ce_tid and ec_tid and ce_tid != ec_tid:
+        return True
+    ce_cwd, ec_cwd = _norm_explicit_cwd(ce.get("_dedup_explicit_cwd")), _norm_explicit_cwd(ec.get("_dedup_explicit_cwd"))
+    return bool(ce_cwd and ec_cwd and ce_cwd != ec_cwd)
+
+
+_EXPLICIT_REVIEW_VERDICTS = frozenset({"PASS", "CHANGES_REQUIRED", "BLOCKED", "INSUFFICIENT", "AMBIGUOUS"})
+
+
+def _effective_dedup_verdict(ev: dict[str, Any]) -> str:
+    obs_v = ev.get("_dedup_full_verdict")
+    if isinstance(obs_v, str):
+        return obs_v
+    prev = str(ev.get("command_output_preview") or "").strip()
+    if not prev:
+        return "UNKNOWN"
+    return _extract_dedup_full_verdict(prev)
+
+
+def _has_contradictory_review_verdict(ce: dict[str, Any], ec: dict[str, Any]) -> bool:
+    ce_v, ec_v = _effective_dedup_verdict(ce), _effective_dedup_verdict(ec)
+    return ce_v in _EXPLICIT_REVIEW_VERDICTS and ec_v in _EXPLICIT_REVIEW_VERDICTS and ce_v != ec_v
+
+
+def _has_inverted_rollout_interval(ev: dict[str, Any]) -> bool:
+    if ev.get("interval_inverted") is True:
+        return True
+    st = _parse_rollout_iso_utc(ev.get("timestamp_utc"))
+    rt = _parse_rollout_iso_utc(ev.get("result_timestamp_utc"))
+    return bool(st is not None and rt is not None and st > rt)
+
+
+def _is_contradictory_rollout_pair(ce: dict[str, Any], ec: dict[str, Any]) -> bool:
+    if _has_inverted_rollout_interval(ce) or _has_inverted_rollout_interval(ec):
+        return True
+    if _has_contradictory_cmd_identity(ce, ec) or _item_completed_before_call_start(ce, ec):
+        return True
+    ce_obs, ec_obs = bool(ce.get("result_observed")), bool(ec.get("result_observed"))
+    ce_err, ec_err = str(ce.get("error_class") or "none"), str(ec.get("error_class") or "none")
+    if ce_obs and ec_obs:
+        ce_code, ec_code = ce.get("exit_code"), ec.get("exit_code")
+        if ce_code is not None and ec_code is not None and ce_code != ec_code:
+            return True
+        if bool(ce.get("is_error")) != bool(ec.get("is_error")):
+            return True
+        if ce_err != "none" and ec_err != "none" and ce_err != ec_err:
+            return True
+        if _has_contradictory_review_verdict(ce, ec):
+            return True
+    elif not ce_obs and not ec_obs:
+        if ce_err != "none" and ec_err != "none" and ce_err != ec_err:
+            return True
+    return False
+
+
+def _match_unique_groups(
+    ce_idxs: list[int],
+    ec_idxs: list[int],
+    key_fn: Callable[[int], Any],
+) -> list[tuple[int, int]]:
+    ce_map: dict[Any, list[int]] = {}
+    ec_map: dict[Any, list[int]] = {}
+    for idx in ce_idxs:
+        k = key_fn(idx)
+        if k is not None:
+            ce_map.setdefault(k, []).append(idx)
+    for idx in ec_idxs:
+        k = key_fn(idx)
+        if k is not None:
+            ec_map.setdefault(k, []).append(idx)
+    return [
+        (ce_grp[0], ec_map[k][0])
+        for k, ce_grp in ce_map.items()
+        if len(ce_grp) == 1 and len(ec_map.get(k, ())) == 1
+    ]
+
+
+_WRITE_TOOL_NAMES = frozenset({"write_file", "edit_file"})
+_BARRIER_TOOL_NAMES = frozenset({"run_command", "write_file", "edit_file"})
+
+
+def _tool_prefix_counts(events: list[dict[str, Any]], tool_names: frozenset[str]) -> list[int]:
+    pref = [0] * (len(events) + 1)
+    for idx, ev in enumerate(events):
+        pref[idx + 1] = pref[idx] + int(ev.get("tool_name") in tool_names)
+    return pref
+
+
+def _has_intervening_tool_fast(
+    pref: list[int],
+    events: list[dict[str, Any]],
+    idxs_a: list[int],
+    idxs_b: list[int],
+    tool_names: frozenset[str],
+) -> bool:
+    span = set(idxs_a) | set(idxs_b)
+    lo, hi = min(span), max(span)
+    if hi <= lo + 1:
+        return False
+    total = pref[hi] - pref[lo + 1]
+    if total == 0:
+        return False
+    own = sum(1 for k in span if lo < k < hi and events[k].get("tool_name") in tool_names)
+    return total > own
+
+
+def _item_completed_before_call_start(completed_ev: dict[str, Any], call_ev: dict[str, Any]) -> bool:
+    c_dt = _parse_rollout_iso_utc(completed_ev.get("timestamp_utc"))
+    s_dt = _parse_rollout_iso_utc(call_ev.get("timestamp_utc"))
+    return bool(c_dt is not None and s_dt is not None and c_dt < s_dt)
+
+
+def _taint_conflicting_events(events: list[dict[str, Any]], idxs: list[int]) -> None:
+    tainted_ops = {str(events[i]["_dedup_op_key"]) for i in idxs if events[i].get("_dedup_op_key")}
+    cid_prefixes = tuple(f"{events[i]['call_id']}:read:" for i in idxs if isinstance(events[i].get("call_id"), str) and events[i]["call_id"])
+    all_idxs = set(idxs)
+    for j, ev in enumerate(events):
+        if ev.get("_dedup_parent_op") in tainted_ops:
+            all_idxs.add(j)
+        elif cid_prefixes and ev.get("tool_name") == "read_file" and str(ev.get("call_id") or "").startswith(cid_prefixes):
+            all_idxs.add(j)
+    for idx in all_idxs:
+        inverted = _has_inverted_rollout_interval(events[idx])
+        scrubbed = scrub_unobserved_result(events[idx])
+        scrubbed.pop("_dedup_gov_ver", None)
+        scrubbed.pop("_dedup_full_verdict", None)
+        if inverted:
+            scrubbed["interval_inverted"] = True
+        events[idx] = scrubbed
+
+
+def _find_rollout_dedup_pairs(
+    events: list[dict[str, Any]],
+    ce_idxs: list[int],
+    ec_idxs: list[int],
+    write_pref: list[int],
+) -> list[tuple[int, int]]:
+    def _cid_key(idx: int) -> str | None:
+        cid = events[idx].get("call_id")
+        return str(cid) if isinstance(cid, str) and cid and not cid.startswith("line-") else None
+
+    p1_raw = _match_unique_groups(ce_idxs, ec_idxs, _cid_key)
+    valid: list[tuple[int, int]] = []
+    used_ce: set[int] = set()
+    used_ec: set[int] = set()
+    for a, b in p1_raw:
+        used_ce.add(a)
+        used_ec.add(b)
+        has_barrier = _has_intervening_tool_fast(write_pref, events, [a], [b], _WRITE_TOOL_NAMES)
+        if has_barrier or _is_contradictory_rollout_pair(events[a], events[b]):
+            _taint_conflicting_events(events, [a, b])
+        else:
+            valid.append((a, b))
+    rem_ce = [i for i in ce_idxs if i not in used_ce]
+    rem_ec = [i for i in ec_idxs if i not in used_ec]
+
+    def _turn_cmd_key(idx: int) -> tuple[str, str] | None:
+        tid = events[idx].get("_dedup_turn_id")
+        cmd = _norm_rollout_cmd(events[idx])
+        return (str(tid), cmd) if (isinstance(tid, str) and tid and cmd) else None
+
+    for a, b in _match_unique_groups(rem_ce, rem_ec, _turn_cmd_key):
+        if events[b].get("_from_eof_pending") or not bool(events[b].get("result_observed")):
+            continue
+        if _item_completed_before_call_start(events[a], events[b]):
+            continue
+        if _has_intervening_tool_fast(write_pref, events, [a], [b], _WRITE_TOOL_NAMES):
+            continue
+        if not _is_contradictory_rollout_pair(events[a], events[b]):
+            valid.append((a, b))
+    return valid
+
+
+def _merge_rollout_agc_fields(ce: dict[str, Any], ec: dict[str, Any]) -> tuple[str, Any, bool]:
+    etype = "governance_cli" if ("governance_cli" in {ce.get("event_type"), ec.get("event_type")}) else "tool_call"
+    ce_pl, ec_pl = ce.get("agc_payload"), ec.get("agc_payload")
+    if ce_pl is not None and ec_pl is None:
+        return etype, ce_pl, bool(ce.get("agc_payload_truncated"))
+    if ec_pl is not None and ce_pl is None:
+        return etype, ec_pl, bool(ec.get("agc_payload_truncated"))
+    if ce_pl is not None and ec_pl is not None:
+        trunc = (bool(ce.get("agc_payload_truncated")) and bool(ec.get("agc_payload_truncated"))) if ce_pl == ec_pl else bool(ce.get("agc_payload_truncated"))
+        return etype, ce_pl, trunc
+    return etype, None, bool(ce.get("agc_payload_truncated")) or bool(ec.get("agc_payload_truncated"))
+
+
+def _merge_rollout_status_fields(ce: dict[str, Any], ec: dict[str, Any]) -> tuple[bool, int | None, bool, str, bool]:
+    ce_obs, ec_obs = bool(ce.get("result_observed")), bool(ec.get("result_observed"))
+    if ce_obs and not ec_obs:
+        return True, ce.get("exit_code"), bool(ce.get("is_error")), str(ce.get("error_class") or "none"), bool(ce.get("truncated"))
+    if ec_obs and not ce_obs:
+        return True, ec.get("exit_code"), bool(ec.get("is_error")), str(ec.get("error_class") or "none"), bool(ec.get("truncated"))
+    ce_err, ec_err = str(ce.get("error_class") or "none"), str(ec.get("error_class") or "none")
+    err_cls = ce_err if ce_err != "none" else ec_err
+    if ce_obs and ec_obs:
+        exit_code = ce.get("exit_code") if ce.get("exit_code") is not None else ec.get("exit_code")
+        is_err = bool(ce.get("is_error"))
+        return True, exit_code, is_err, (err_cls if is_err else "none"), bool(ce.get("truncated")) or bool(ec.get("truncated"))
+    return False, None, bool(ce.get("is_error")) or bool(ec.get("is_error")), err_cls, True
+
+
+def _has_observed_start_ts(ev: dict[str, Any]) -> bool:
+    return ev.get("start_timestamp_observed") is not False and _parse_rollout_iso_utc(ev.get("timestamp_utc")) is not None
+
+
+def _pick_merged_start_ts(ce: dict[str, Any], ec: dict[str, Any]) -> tuple[str | None, bool]:
+    ce_has, ec_has = _has_observed_start_ts(ce), _has_observed_start_ts(ec)
+    if ce_has and ec_has:
+        return _pick_rollout_ts(ce.get("timestamp_utc"), ec.get("timestamp_utc"), earliest=True), True
+    if ce_has:
+        return ce.get("timestamp_utc"), True
+    if ec_has:
+        return ec.get("timestamp_utc"), True
+    return _pick_rollout_ts(ce.get("timestamp_utc"), ec.get("timestamp_utc"), earliest=True), False
+
+
+def _merge_rollout_command_pair(ce: dict[str, Any], ec: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(ce)
+    res_obs, exit_code, is_err, err_cls, trunc = _merge_rollout_status_fields(ce, ec)
+    etype, agc_pl, agc_trunc = _merge_rollout_agc_fields(ce, ec)
+    ce_exp, ec_exp = ce.get("_dedup_explicit_cwd"), ec.get("_dedup_explicit_cwd")
+    merged_cwd = ce_exp if ce_exp is not None else (ec_exp if ec_exp is not None else (ce.get("cwd") if ce.get("cwd") is not None else ec.get("cwd")))
+    ce_prev, ec_prev = str(ce.get("command_output_preview") or ""), str(ec.get("command_output_preview") or "")
+    merged_prev = (ce_prev if len(ce_prev) >= len(ec_prev) else ec_prev) if res_obs else ""
+    start_ts, start_obs = _pick_merged_start_ts(ce, ec)
+    merged.update({
+        "event_type": etype,
+        "result_observed": res_obs,
+        "exit_code": exit_code,
+        "is_error": is_err,
+        "error_class": err_cls,
+        "truncated": trunc,
+        "agc_payload": agc_pl,
+        "agc_payload_truncated": agc_trunc,
+        "command_output_preview": merged_prev,
+        "timestamp_utc": start_ts,
+        "result_timestamp_utc": _pick_rollout_ts(ce.get("result_timestamp_utc"), ec.get("result_timestamp_utc"), earliest=False) if res_obs else None,
+        "direct_argv": ce.get("direct_argv") if ce.get("direct_argv") is not None else ec.get("direct_argv"),
+        "cwd": merged_cwd,
+        "_from_eof_pending": False,
+    })
+    if ce.get("concurrent_with_write") or ec.get("concurrent_with_write"):
+        merged["concurrent_with_write"] = True
+    if start_obs:
+        merged.pop("start_timestamp_observed", None)
+        merged.pop("completion_only", None)
+    else:
+        merged["start_timestamp_observed"] = False
+    return merged
+
+
+def _index_child_reads(events: list[dict[str, Any]]) -> dict[str, list[int]]:
+    by_parent: dict[str, list[int]] = {}
+    for i, ev in enumerate(events):
+        if ev.get("tool_name") == "read_file":
+            pop = ev.get("_dedup_parent_op")
+            if isinstance(pop, str) and pop:
+                by_parent.setdefault(pop, []).append(i)
+    return by_parent
+
+
+def _reconcile_rollout_lifecycle(
+    turn_lifecycle: list[dict[str, Any]],
+    fallback_origin_to_canon_cid: dict[tuple[str, str], str],
+    old_seq_to_new_seq: dict[int, int],
+) -> list[dict[str, Any]]:
+    rebuilt: list[dict[str, Any]] = []
+    for raw in turn_lifecycle:
+        entry = dict(raw)
+        origin = entry.pop("_dedup_origin", None)
+        if isinstance(origin, tuple) and len(origin) == 2 and origin in fallback_origin_to_canon_cid:
+            if entry.get("kind") == "tool_result":
+                continue
+            entry["call_id"] = fallback_origin_to_canon_cid[origin]
+        old_s = opt_seq(entry.get("seq"))
+        if old_s is not None and old_s in old_seq_to_new_seq:
+            entry["seq"] = old_seq_to_new_seq[old_s]
+        entry["index"] = len(rebuilt)
+        rebuilt.append(entry)
+    return rebuilt
+
+
+def _build_pair_bundle(
+    events: list[dict[str, Any]],
+    ce_i: int,
+    ec_i: int,
+    reads_by_parent: dict[str, list[int]],
+) -> tuple[list[tuple[dict[str, Any], list[int]]], set[int], str, str | None]:
+    ce_ev, ec_ev = events[ce_i], events[ec_i]
+    ce_cid = str(ce_ev.get("call_id") or "")
+    ce_op = str(ce_ev.get("_dedup_op_key") or "")
+    ec_op = str(ec_ev.get("_dedup_op_key") or "")
+    ce_reads = reads_by_parent.get(ce_op, []) if ce_op else []
+    ec_reads = reads_by_parent.get(ec_op, []) if ec_op else []
+    consumed = {ce_i, ec_i, *ce_reads, *ec_reads}
+    merged_cmd = _merge_rollout_command_pair(ce_ev, ec_ev)
+    cmd_seqs = [s for s in (opt_seq(ce_ev.get("seq")), opt_seq(ec_ev.get("seq"))) if s is not None]
+    bundle: list[tuple[dict[str, Any], list[int]]] = [(merged_cmd, cmd_seqs)]
+    seen_paths: set[str] = set()
+    for r_i in ce_reads:
+        r_ev = dict(events[r_i])
+        if r_ev.get("target_path"):
+            seen_paths.add(str(r_ev["target_path"]))
+        r_seq = opt_seq(r_ev.get("seq"))
+        bundle.append((r_ev, [r_seq] if r_seq is not None else []))
+    next_r = len(ce_reads) + 1
+    for r_i in ec_reads:
+        r_ev = dict(events[r_i])
+        r_seq = opt_seq(r_ev.get("seq"))
+        tp = str(r_ev.get("target_path") or "")
+        if tp and tp in seen_paths:
+            if r_seq is not None:
+                bundle[0][1].append(r_seq)
+            continue
+        if tp:
+            seen_paths.add(tp)
+        r_ev["call_id"] = f"{ce_cid}:read:{next_r}"
+        next_r += 1
+        bundle.append((r_ev, [r_seq] if r_seq is not None else []))
+    ec_op_val = str(ec_ev["_dedup_op_key"]) if ec_ev.get("_dedup_op_key") is not None else None
+    return bundle, consumed, ce_cid, ec_op_val
+
+
+_DEDUP_TEMP_KEYS = (
+    "_dedup_turn_id",
+    "_dedup_op_key",
+    "_dedup_parent_op",
+    "_dedup_explicit_cwd",
+    "_dedup_fc_kind",
+    "_dedup_fc_call_id",
+    "_dedup_full_verdict",
+    "_dedup_gov_ver",
+    "_from_eof_pending",
+)
+
+
+def _strip_dedup_markers(events: list[dict[str, Any]], turn_lifecycle: list[dict[str, Any]]) -> bool:
+    has_unp = any(bool(e.get("_from_eof_pending")) and not bool(e.get("result_observed")) for e in events)
+    for ev in events:
+        for k in _DEDUP_TEMP_KEYS:
+            ev.pop(k, None)
+    for lc in turn_lifecycle:
+        lc.pop("_dedup_origin", None)
+    return has_unp
+
+
+def _group_fc_ops(events: list[dict[str, Any]], kind: str) -> dict[str, list[int]]:
+    groups: dict[str, list[int]] = {}
+    for idx, ev in enumerate(events):
+        if ev.get("_dedup_fc_kind") == kind and isinstance(ev.get("_dedup_op_key"), str):
+            groups.setdefault(ev["_dedup_op_key"], []).append(idx)
+    return groups
+
+
+def _fc_group_paths_sig(events: list[dict[str, Any]], idxs: list[int]) -> tuple[tuple[str, str], ...] | None:
+    ops = [
+        (str(events[i].get("tool_name") or ""), str(events[i]["target_path"]))
+        for i in idxs
+        if events[i].get("target_path")
+    ]
+    if not ops or len(ops) != len(idxs):
+        return None
+    return tuple(sorted(set(ops)))
+
+
+def _is_contradictory_fc_pair(
+    events: list[dict[str, Any]],
+    fc_idxs: list[int],
+    ap_idxs: list[int],
+    barrier_pref: list[int] | None = None,
+) -> bool:
+    if any(_has_inverted_rollout_interval(events[i]) for i in fc_idxs + ap_idxs):
+        return True
+    fc0, ap0 = events[fc_idxs[0]], events[ap_idxs[0]]
+    if _item_completed_before_call_start(fc0, ap0):
+        return True
+    if barrier_pref is not None and max(fc_idxs) < min(ap_idxs):
+        if _has_intervening_tool_fast(barrier_pref, events, fc_idxs, ap_idxs, _BARRIER_TOOL_NAMES):
+            return True
+    fc_tid, ap_tid = fc0.get("_dedup_turn_id"), ap0.get("_dedup_turn_id")
+    if fc_tid and ap_tid and fc_tid != ap_tid:
+        return True
+    fc_cwd, ap_cwd = _norm_explicit_cwd(fc0.get("_dedup_explicit_cwd")), _norm_explicit_cwd(ap0.get("_dedup_explicit_cwd"))
+    if fc_cwd and ap_cwd and fc_cwd != ap_cwd:
+        return True
+    if bool(fc0.get("result_observed")) and bool(ap0.get("result_observed")) and bool(fc0.get("is_error")) != bool(ap0.get("is_error")):
+        return True
+    fc_sig, ap_sig = _fc_group_paths_sig(events, fc_idxs), _fc_group_paths_sig(events, ap_idxs)
+    if (fc_sig is None) != (ap_sig is None):
+        return True
+    return bool(fc_sig and ap_sig and fc_sig != ap_sig)
+
+
+def _match_unique_op_keys(
+    fc_keys: list[str],
+    ap_keys: list[str],
+    fc_fn: Callable[[str], Any],
+    ap_fn: Callable[[str], Any],
+) -> list[tuple[str, str]]:
+    f_map: dict[Any, list[str]] = {}
+    a_map: dict[Any, list[str]] = {}
+    for k in fc_keys:
+        v = fc_fn(k)
+        if v is not None:
+            f_map.setdefault(v, []).append(k)
+    for k in ap_keys:
+        v = ap_fn(k)
+        if v is not None:
+            a_map.setdefault(v, []).append(k)
+    return [(fg[0], a_map[v][0]) for v, fg in f_map.items() if len(fg) == 1 and len(a_map.get(v, ())) == 1]
+
+
+def _find_rollout_fc_pairs(
+    events: list[dict[str, Any]],
+    fc_groups: dict[str, list[int]],
+    ap_groups: dict[str, list[int]],
+    barrier_pref: list[int],
+) -> list[tuple[str, str]]:
+    def _cid(grp: dict[str, list[int]], k: str) -> str | None:
+        cid = events[grp[k][0]].get("_dedup_fc_call_id")
+        return str(cid) if isinstance(cid, str) and cid and not cid.startswith("line-") else None
+
+    p1_raw = _match_unique_op_keys(list(fc_groups), list(ap_groups), lambda k: _cid(fc_groups, k), lambda k: _cid(ap_groups, k))
+    valid: list[tuple[str, str]] = []
+    used_f: set[str] = set()
+    used_a: set[str] = set()
+    for fk, ak in p1_raw:
+        used_f.add(fk)
+        used_a.add(ak)
+        if _is_contradictory_fc_pair(events, fc_groups[fk], ap_groups[ak], barrier_pref=barrier_pref):
+            _taint_conflicting_events(events, fc_groups[fk] + ap_groups[ak])
+        else:
+            valid.append((fk, ak))
+    rem_f = [k for k in fc_groups if k not in used_f]
+    rem_a = [k for k in ap_groups if k not in used_a]
+
+    def _tpaths(grp: dict[str, list[int]], k: str) -> tuple[str, tuple[tuple[str, str], ...]] | None:
+        tid = events[grp[k][0]].get("_dedup_turn_id")
+        sig = _fc_group_paths_sig(events, grp[k])
+        return (str(tid), sig) if (isinstance(tid, str) and tid and sig) else None
+
+    for fk, ak in _match_unique_op_keys(rem_f, rem_a, lambda k: _tpaths(fc_groups, k), lambda k: _tpaths(ap_groups, k)):
+        f_idxs, a_idxs = fc_groups[fk], ap_groups[ak]
+        if any(events[i].get("_from_eof_pending") or not bool(events[i].get("result_observed")) for i in a_idxs):
+            continue
+        if _item_completed_before_call_start(events[f_idxs[0]], events[a_idxs[0]]):
+            continue
+        if _has_intervening_tool_fast(barrier_pref, events, f_idxs, a_idxs, _BARRIER_TOOL_NAMES):
+            continue
+        if not _is_contradictory_fc_pair(events, f_idxs, a_idxs):
+            valid.append((fk, ak))
+    return valid
+
+
+def _build_fc_pair_bundle(
+    events: list[dict[str, Any]],
+    fc_idxs: list[int],
+    ap_idxs: list[int],
+) -> tuple[list[tuple[dict[str, Any], list[int]]], set[int], str]:
+    fc0, ap0 = events[fc_idxs[0]], events[ap_idxs[0]]
+    fc_cid = str(fc0.get("_dedup_fc_call_id") or "")
+    ts_min = _pick_rollout_ts(fc0.get("timestamp_utc"), ap0.get("timestamp_utc"), earliest=True)
+    res_max = _pick_rollout_ts(fc0.get("result_timestamp_utc"), ap0.get("result_timestamp_utc"), earliest=False)
+    ap_seqs = [s for i in ap_idxs for s in (opt_seq(events[i].get("seq")),) if s is not None]
+    bundle: list[tuple[dict[str, Any], list[int]]] = []
+    for pos, fi in enumerate(fc_idxs):
+        item = dict(events[fi])
+        item["timestamp_utc"] = ts_min
+        if item.get("result_observed"):
+            item["result_timestamp_utc"] = res_max
+        item["_from_eof_pending"] = False
+        fseq = opt_seq(item.get("seq"))
+        old_seqs = ([fseq] if fseq is not None else []) + (ap_seqs if pos == len(fc_idxs) - 1 else [])
+        bundle.append((item, old_seqs))
+    return bundle, set(fc_idxs) | set(ap_idxs), fc_cid
+
+
+def _rebuild_deduped_events(
+    events: list[dict[str, Any]],
+    slot_bundles: dict[int, list[tuple[dict[str, Any], list[int]]]],
+    consumed: set[int],
+) -> tuple[list[dict[str, Any]], dict[int, int]]:
+    rebuilt: list[dict[str, Any]] = []
+    old_to_new: dict[int, int] = {}
+    for idx, ev in enumerate(events):
+        if idx in slot_bundles:
+            for item, old_seqs in slot_bundles[idx]:
+                rebuilt.append(item)
+                new_s = len(rebuilt)
+                for osq in old_seqs:
+                    old_to_new[osq] = new_s
+        elif idx not in consumed:
+            rebuilt.append(ev)
+            osq = opt_seq(ev.get("seq"))
+            if osq is not None:
+                old_to_new[osq] = len(rebuilt)
+    for new_s, ev in enumerate(rebuilt, 1):
+        ev["seq"] = new_s
+        ev["event_id"] = f"evt-{new_s:04d}"
+    return rebuilt, old_to_new
+
+
+def _collect_rollout_dedup_pairs(
+    events: list[dict[str, Any]],
+) -> tuple[list[tuple[int, int]], dict[str, list[int]], dict[str, list[int]], list[tuple[str, str]]]:
+    ce_idxs = [i for i, e in enumerate(events) if e.get("tool_name") == "run_command" and e.get("raw_tool_name") == "CommandExecution"]
+    ec_idxs = [i for i, e in enumerate(events) if e.get("tool_name") == "run_command" and e.get("raw_tool_name") in _ROLLOUT_CMD_NAMES]
+    cmd_pairs = _find_rollout_dedup_pairs(events, ce_idxs, ec_idxs, _tool_prefix_counts(events, _WRITE_TOOL_NAMES)) if (ce_idxs and ec_idxs) else []
+    fc_groups, ap_groups = _group_fc_ops(events, "fc"), _group_fc_ops(events, "ap")
+    fc_pairs = _find_rollout_fc_pairs(events, fc_groups, ap_groups, _tool_prefix_counts(events, _BARRIER_TOOL_NAMES)) if (fc_groups and ap_groups) else []
+    return cmd_pairs, fc_groups, ap_groups, fc_pairs
+
+
+def _dedup_rollout_events(
+    events: list[dict[str, Any]],
+    turn_lifecycle: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool, str]:
+    cmd_pairs, fc_groups, ap_groups, fc_pairs = _collect_rollout_dedup_pairs(events)
+    if not cmd_pairs and not fc_pairs:
+        gov_ver = next((str(e["_dedup_gov_ver"]) for e in reversed(events) if e.get("result_observed") and e.get("_dedup_gov_ver")), "unknown")
+        return events, turn_lifecycle, _strip_dedup_markers(events, turn_lifecycle), gov_ver
+
+    reads_by_parent = _index_child_reads(events)
+    slot_bundles: dict[int, list[tuple[dict[str, Any], list[int]]]] = {}
+    consumed: set[int] = set()
+    origin_to_cid: dict[tuple[str, str], str] = {}
+    for ce_i, ec_i in cmd_pairs:
+        bundle, pair_consumed, ce_cid, ec_op = _build_pair_bundle(events, ce_i, ec_i, reads_by_parent)
+        consumed.update(pair_consumed)
+        slot_bundles[min(ce_i, ec_i)] = bundle
+        if ec_op is not None:
+            origin_to_cid[("ec", ec_op)] = ce_cid
+    for fk, ak in fc_pairs:
+        f_idxs, a_idxs = fc_groups[fk], ap_groups[ak]
+        bundle, pair_consumed, fc_cid = _build_fc_pair_bundle(events, f_idxs, a_idxs)
+        consumed.update(pair_consumed)
+        slot_bundles[min(f_idxs[0], a_idxs[0])] = bundle
+        origin_to_cid[("ap", ak)] = fc_cid
+
+    rebuilt_events, old_seq_to_new_seq = _rebuild_deduped_events(events, slot_bundles, consumed)
+    gov_ver = next((str(e["_dedup_gov_ver"]) for e in reversed(rebuilt_events) if e.get("result_observed") and e.get("_dedup_gov_ver")), "unknown")
+    has_unp = _strip_dedup_markers(rebuilt_events, turn_lifecycle)
+    rebuilt_lc = _reconcile_rollout_lifecycle(turn_lifecycle, origin_to_cid, old_seq_to_new_seq)
+    return rebuilt_events, rebuilt_lc, has_unp, gov_ver
 
 
 def _dispatch_rollout_record(
@@ -1759,6 +2659,9 @@ def _dispatch_rollout_record(
         ))
     elif rtype == "turn_context":
         state["model_name"] = _nonempty_str(pl, "model") or state["model_name"]
+        tc_tid = _nonempty_str(pl, "turn_id")
+        if tc_tid is not None:
+            state["current_turn_id"] = tc_tid
         if "cwd" in pl:
             tc_cwd = _nonempty_str(pl, "cwd")
             state["current_cwd"] = tc_cwd
@@ -1788,6 +2691,7 @@ def _parse_codex_rollout(
         "last_turn_state": None, "aborted_turns_count": 0, "session_role_hint": None,
         "parent_session_id": None, "forked_from_id": None,
         "pending_thread_reset": False, "pending_tc_reset": False, "has_unknown_fc": False,
+        "op_counter": [0], "write_epoch": [0],
     }
     item_types = _scan_rollout_item_types(records)
     for line_no, rec in records:
@@ -1799,14 +2703,25 @@ def _parse_codex_rollout(
                 ts=rec.get("timestamp"), source_label=source_label, item_types=item_types,
             )
 
-    has_unpaired = len(state["pending_calls"]) > 0
+    has_unpaired_other = any(c["name"] not in (_ROLLOUT_CMD_NAMES | {"apply_patch"}) for c in state["pending_calls"].values())
     for call in state["pending_calls"].values():
+        concurrent = call["name"] in _ROLLOUT_CMD_NAMES and state["write_epoch"][0] != call.get("start_write_epoch", state["write_epoch"][0])
         state["seq"], _, flush_unk = _flush_rollout_call(
             state["events"], state["seq"], call=call, output_text="", result_observed=False,
             result_ts=None, source_label=source_label,
             session_id=state["native_session_id"] or _PENDING_SESSION_ID,
+            concurrent_with_write=concurrent,
         )
         state["has_unknown_fc"] = state["has_unknown_fc"] or flush_unk
+
+    state["events"], state["turn_lifecycle"], has_unpaired_dedup, surviving_gov_ver = _dedup_rollout_events(
+        state["events"], state["turn_lifecycle"]
+    )
+    has_unpaired = has_unpaired_other or has_unpaired_dedup
+    has_unknown_fc = any(
+        e.get("tool_name") in {"write_file", "edit_file"} and e.get("target_path") is None
+        for e in state["events"]
+    )
 
     session: dict[str, Any] = {
         "session_id": state["native_session_id"] or _PENDING_SESSION_ID,
@@ -1817,9 +2732,9 @@ def _parse_codex_rollout(
         ),
         "aborted_turns_count": state["aborted_turns_count"],
         "model": state["model_name"],
-        "governance_version": state["gov_version"],
-        "has_truncated_output": state["has_unknown_fc"] or any(e["truncated"] for e in state["events"]),
-        "has_unknown_file_change": state["has_unknown_fc"],
+        "governance_version": surviving_gov_ver,
+        "has_truncated_output": has_unknown_fc or any(e["truncated"] for e in state["events"]),
+        "has_unknown_file_change": has_unknown_fc,
         "token_usage": {"status": "unknown"},
     }
     for opt_k in ("session_role_hint", "parent_session_id", "forked_from_id"):
@@ -1832,6 +2747,28 @@ def _parse_codex_rollout(
     }
 
 
+def _append_exec_tool_result_lc(
+    turn_lifecycle: list[dict[str, Any]],
+    *,
+    result_observed: bool,
+    line_no: int,
+    seq: int,
+    session_id: str,
+    ts: str | None,
+    turn_index: int | None,
+    turn_id: str | None,
+    call_id: str,
+    status: str | None,
+) -> None:
+    if not result_observed:
+        return
+    turn_lifecycle.append(build_lifecycle_event(
+        index=len(turn_lifecycle), line_number=line_no, seq=seq, session_id=session_id,
+        harness="codex", kind="tool_result", timestamp_utc=ts, turn_index=turn_index,
+        turn_id=turn_id, call_id=call_id, status=status,
+    ))
+
+
 def _handle_exec_item_completed(
     events: list[dict[str, Any]],
     seq: int,
@@ -1840,63 +2777,75 @@ def _handle_exec_item_completed(
     source_label: str,
     session_id: str,
     line_no: int,
-    ts: str | None,
+    start_ts: str | None,
+    result_ts: str | None,
     ev_cwd: str | None,
     turn_lifecycle: list[dict[str, Any]],
     turn_index: int | None,
     turn_id: str | None,
+    result_observed: bool = True,
 ) -> tuple[int, str | None, bool]:
     itype = str(item.get("type", ""))
     cid = str(item.get("id") or f"line-{line_no}")
+    eff_start = start_ts if start_ts is not None else result_ts
+    start_obs = bool(start_ts is not None and _parse_rollout_iso_utc(start_ts) is not None)
+    eff_res = result_ts if result_observed else None
+    ev_trunc = not result_observed
+    raw_failed = result_observed and str(item.get("status", "")).lower() == "failed"
     if itype == "command_execution":
-        ec = item.get("exit_code") if isinstance(item.get("exit_code"), int) else None
+        ec = item.get("exit_code") if (result_observed and isinstance(item.get("exit_code"), int)) else None
         seq, found_ver = _emit_codex_command_events(
             events, seq, source_label=source_label, session_id=session_id, line_no=line_no,
-            ts=ts, result_ts=ts, call_id=cid, raw_tool_name="command_execution",
+            ts=eff_start, result_ts=eff_res, call_id=cid, raw_tool_name="command_execution",
             raw_command=item.get("command"), cmd_cwd=ev_cwd, parsed_cmd=item.get("parsed_cmd"),
-            output_text=str(item.get("aggregated_output") or ""), exit_code=ec,
-            raw_failed=(str(item.get("status", "")).lower() == "failed"), result_observed=True, ev_truncated=False,
+            output_text=str(item.get("aggregated_output") or "") if result_observed else "", exit_code=ec,
+            raw_failed=raw_failed, result_observed=result_observed, ev_truncated=ev_trunc,
+            start_timestamp_observed=start_obs,
         )
-        turn_lifecycle.append(build_lifecycle_event(
-            index=len(turn_lifecycle), line_number=line_no, seq=seq, session_id=session_id,
-            harness="codex", kind="tool_result", timestamp_utc=ts, turn_index=turn_index,
-            turn_id=turn_id, call_id=cid, status=_nonempty_str(item, "status"),
-        ))
+        _append_exec_tool_result_lc(
+            turn_lifecycle, result_observed=result_observed, line_no=line_no, seq=seq,
+            session_id=session_id, ts=eff_res, turn_index=turn_index, turn_id=turn_id,
+            call_id=cid, status=_nonempty_str(item, "status"),
+        )
         return seq, found_ver, False
     if itype == "file_change":
         seq, has_unk = _emit_codex_file_change_events(
             events, seq, source_label=source_label, session_id=session_id, line_no=line_no,
-            ts=ts, result_ts=ts, call_id=cid, changes=item.get("changes"), cwd=ev_cwd,
-            raw_failed=(str(item.get("status", "")).lower() == "failed"),
+            ts=eff_start, result_ts=eff_res, call_id=cid, changes=item.get("changes"), cwd=ev_cwd,
+            raw_failed=raw_failed, result_observed=result_observed,
         )
-        turn_lifecycle.append(build_lifecycle_event(
-            index=len(turn_lifecycle), line_number=line_no, seq=seq, session_id=session_id,
-            harness="codex", kind="tool_result", timestamp_utc=ts, turn_index=turn_index,
-            turn_id=turn_id, call_id=cid, status=_nonempty_str(item, "status"),
-        ))
+        _append_exec_tool_result_lc(
+            turn_lifecycle, result_observed=result_observed, line_no=line_no, seq=seq,
+            session_id=session_id, ts=eff_res, turn_index=turn_index, turn_id=turn_id,
+            call_id=cid, status=_nonempty_str(item, "status"),
+        )
         return seq, None, has_unk
-    if itype == "agent_message":
+    if itype == "agent_message" and result_observed:
         text = _extract_codex_message_text(item)
         if text:
             seq += 1
-            events.append(_make_event(seq, source_label=source_label, session_id=session_id, harness="codex", line_number=line_no, step_index=None, ts=ts, cwd=ev_cwd, event_type="assistant_message", text_preview=_truncate_preview(text)))
+            events.append(_make_event(seq, source_label=source_label, session_id=session_id, harness="codex", line_number=line_no, step_index=None, ts=eff_start, cwd=ev_cwd, event_type="assistant_message", text_preview=_truncate_preview(text)))
     elif itype == "collab_tool_call":
         seq += 1
-        events.append(_make_event(seq, source_label=source_label, session_id=session_id, harness="codex", line_number=line_no, step_index=None, ts=ts, result_timestamp_utc=ts, cwd=ev_cwd, event_type="tool_call", tool_name="subagent", raw_tool_name="collab_tool_call", call_id=cid, actor_provenance=_actor_provenance("subagent", cid)))
-        turn_lifecycle.append(build_lifecycle_event(
-            index=len(turn_lifecycle), line_number=line_no, seq=seq, session_id=session_id,
-            harness="codex", kind="tool_result", timestamp_utc=ts, turn_index=turn_index,
-            turn_id=turn_id, call_id=cid, status=_nonempty_str(item, "status"),
-        ))
-    elif itype == "error":
+        events.append(_make_event(seq, source_label=source_label, session_id=session_id, harness="codex", line_number=line_no, step_index=None, ts=eff_start, result_timestamp_utc=eff_res, cwd=ev_cwd, event_type="tool_call", truncated=ev_trunc, result_observed=result_observed, tool_name="subagent", raw_tool_name="collab_tool_call", call_id=cid, actor_provenance=_actor_provenance("subagent", cid)))
+        _append_exec_tool_result_lc(
+            turn_lifecycle, result_observed=result_observed, line_no=line_no, seq=seq,
+            session_id=session_id, ts=eff_res, turn_index=turn_index, turn_id=turn_id,
+            call_id=cid, status=_nonempty_str(item, "status"),
+        )
+    elif itype == "error" and result_observed:
         msg = str(item.get("message") or item.get("text") or "item error")
         is_err, err_cls = _classify_error(is_error=True, exit_code=None, content=msg, agc_payload=None)
         seq += 1
-        events.append(_make_event(seq, source_label=source_label, session_id=session_id, harness="codex", line_number=line_no, step_index=None, ts=ts, cwd=ev_cwd, event_type="system_note", is_error=is_err, error_class=err_cls, text_preview=_truncate_preview(msg)))
+        events.append(_make_event(seq, source_label=source_label, session_id=session_id, harness="codex", line_number=line_no, step_index=None, ts=eff_start, cwd=ev_cwd, event_type="system_note", is_error=is_err, error_class=err_cls, text_preview=_truncate_preview(msg)))
     return seq, None, False
 
 
-def _exec_terminal_status(last_turn_state: str | None, saw_failed: bool, turns_started: int) -> str:
+def _exec_terminal_status(
+    last_turn_state: str | None, saw_failed: bool, turns_started: int, *, has_unpaired: bool = False
+) -> str:
+    if has_unpaired:
+        return "incomplete"
     if last_turn_state == "failed" or (saw_failed and last_turn_state != "started"):
         return "failed"
     if last_turn_state == "started":
@@ -1964,6 +2913,78 @@ def _handle_exec_turn_event(
         state["current_turn_id"] = None
 
 
+
+def _is_exec_item_write(item_obj: dict[str, Any]) -> bool:
+    itype = str(item_obj.get("type", ""))
+    return itype == "file_change" or (itype == "command_execution" and _cmd_has_potential_write(item_obj.get("command")))
+
+
+def _record_exec_item_started(state: dict[str, Any], rec: dict[str, Any], line_no: int, ts: str | None) -> None:
+    item_obj = rec["item"]
+    if _is_exec_item_write(item_obj):
+        state["write_epoch"] += 1
+    cid = _nonempty_str(item_obj, "id")
+    if cid and cid not in state["started_items"]:
+        state["started_items"][cid] = {
+            "ts": ts,
+            "cwd": _nonempty_str(item_obj, "cwd") or _nonempty_str(rec, "cwd"),
+            "item": item_obj,
+            "line_no": line_no,
+            "turn_index": state["turns_started"] or None,
+            "turn_id": _nonempty_str(rec, "turn_id") or state["current_turn_id"],
+            "start_write_epoch": state["write_epoch"],
+        }
+
+
+def _apply_exec_item_completed(
+    state: dict[str, Any], rec: dict[str, Any], *, source_label: str, line_no: int, ts: str | None
+) -> None:
+    item_obj = rec["item"]
+    cid = _nonempty_str(item_obj, "id")
+    started = state["started_items"].pop(cid, None) if cid else None
+    concurrent = (
+        str(item_obj.get("type", "")) == "command_execution"
+        and isinstance(started, dict)
+        and state["write_epoch"] != started.get("start_write_epoch", state["write_epoch"])
+    )
+    if _is_exec_item_write(item_obj):
+        state["write_epoch"] += 1
+    start_ts = (started.get("ts") if isinstance(started, dict) and started.get("ts") is not None else _nonempty_str(item_obj, "started_at"))
+    ev_cwd = _nonempty_str(item_obj, "cwd") or (started.get("cwd") if isinstance(started, dict) else None) or _nonempty_str(rec, "cwd")
+    ev_start_idx = len(state["events"])
+    state["seq"], found_ver, item_unk = _handle_exec_item_completed(
+        state["events"], state["seq"], item=item_obj, source_label=source_label,
+        session_id=state["native_session_id"] or _PENDING_SESSION_ID, line_no=line_no,
+        start_ts=start_ts, result_ts=ts, ev_cwd=ev_cwd, turn_lifecycle=state["turn_lifecycle"],
+        turn_index=state["turns_started"] or None,
+        turn_id=_nonempty_str(rec, "turn_id") or state["current_turn_id"],
+    )
+    if ev_start_idx < len(state["events"]):
+        if concurrent:
+            state["events"][ev_start_idx]["concurrent_with_write"] = True
+        if str(item_obj.get("type", "")) == "command_execution" and started is None:
+            state["events"][ev_start_idx]["completion_only"] = True
+    state["has_unknown_fc"] = state["has_unknown_fc"] or item_unk
+    state["gov_version"] = found_ver or state["gov_version"]
+
+
+def _flush_exec_started_items(state: dict[str, Any], *, source_label: str) -> bool:
+    has_unpaired = False
+    for pending in state["started_items"].values():
+        p_item = pending["item"]
+        if str(p_item.get("type", "")) in {"command_execution", "file_change", "collab_tool_call"}:
+            has_unpaired = True
+            state["seq"], _, item_unk = _handle_exec_item_completed(
+                state["events"], state["seq"], item=p_item, source_label=source_label,
+                session_id=state["native_session_id"] or _PENDING_SESSION_ID, line_no=pending["line_no"],
+                start_ts=pending["ts"], result_ts=None, ev_cwd=pending["cwd"],
+                turn_lifecycle=state["turn_lifecycle"], turn_index=pending["turn_index"],
+                turn_id=pending["turn_id"], result_observed=False,
+            )
+            state["has_unknown_fc"] = state["has_unknown_fc"] or item_unk
+    return has_unpaired
+
+
 def _parse_codex_exec_json(
     records: list[tuple[int, dict[str, Any]]],
     source_label: str,
@@ -1973,6 +2994,7 @@ def _parse_codex_exec_json(
         "native_session_id": None, "session_cwd": None, "gov_version": "unknown",
         "turns_started": 0, "current_turn_id": None,
         "last_turn_state": None, "saw_failed": False, "has_unknown_fc": False,
+        "started_items": {}, "write_epoch": 0,
     }
 
     for line_no, rec in records:
@@ -1991,25 +3013,22 @@ def _parse_codex_exec_json(
                 index=len(state["turn_lifecycle"]), line_number=line_no, seq=state["seq"],
                 session_id=active_sid, harness="codex", kind="session_init", timestamp_utc=ts,
             ))
+        elif rtype == "item.started" and isinstance(rec.get("item"), dict):
+            _record_exec_item_started(state, rec, line_no, ts)
         elif rtype == "item.completed" and isinstance(rec.get("item"), dict):
-            ev_cwd = _nonempty_str(rec["item"], "cwd") or _nonempty_str(rec, "cwd")
-            state["seq"], found_ver, item_unk = _handle_exec_item_completed(
-                state["events"], state["seq"], item=rec["item"], source_label=source_label,
-                session_id=state["native_session_id"] or _PENDING_SESSION_ID, line_no=line_no,
-                ts=ts, ev_cwd=ev_cwd, turn_lifecycle=state["turn_lifecycle"],
-                turn_index=state["turns_started"] or None,
-                turn_id=_nonempty_str(rec, "turn_id") or state["current_turn_id"],
-            )
-            state["has_unknown_fc"] = state["has_unknown_fc"] or item_unk
-            state["gov_version"] = found_ver or state["gov_version"]
+            _apply_exec_item_completed(state, rec, source_label=source_label, line_no=line_no, ts=ts)
         else:
             _handle_exec_turn_event(state, rtype=rtype, rec=rec, line_no=line_no, ts=ts, source_label=source_label)
 
+    has_unpaired = _flush_exec_started_items(state, source_label=source_label)
+    _strip_dedup_markers(state["events"], state["turn_lifecycle"])
     session = {
         "session_id": state["native_session_id"] or _PENDING_SESSION_ID,
         "harness": "codex",
         "cwd": state["session_cwd"],
-        "terminal_status": _exec_terminal_status(state["last_turn_state"], state["saw_failed"], state["turns_started"]),
+        "terminal_status": _exec_terminal_status(
+            state["last_turn_state"], state["saw_failed"], state["turns_started"], has_unpaired=has_unpaired,
+        ),
         "model": None,
         "governance_version": state["gov_version"],
         "has_truncated_output": state["has_unknown_fc"] or any(e["truncated"] for e in state["events"]),
