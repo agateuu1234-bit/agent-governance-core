@@ -16,12 +16,24 @@ from .resolver import AgcBlockedError
 _HOME_PREFIX_RE = re.compile(
     r"(?<![A-Za-z0-9_])(?:/private)?(?:/Users|/home)/[^/\s\"'`,;:\]\)\}>\\]+"
 )
-_BOUNDARY_LOOKAHEAD = r"(?=$|[/\\:\s\"'`,;\]\)\}>])"
+_BOUNDARY_LOOKAHEAD = r"(?=$|[/\\:\s\"'`,;\]\)\}>]|[.!?](?=$|[\s\"'`,;:\]\)\}>]))"
+
+
+def _resolve_active_home(active_home: str | None) -> str:
+    if active_home is not None:
+        return active_home
+    env_home = os.environ.get("HOME")
+    if env_home:
+        return env_home
+    try:
+        return str(Path.home())
+    except (RuntimeError, OSError):
+        return ""
 
 
 def collect_home_prefixes(active_home: str | None = None) -> tuple[str, ...]:
     """Return deduplicated non-root active home prefixes sorted longest-first."""
-    raw = active_home if active_home is not None else (os.environ.get("HOME") or str(Path.home()))
+    raw = _resolve_active_home(active_home)
     candidates: set[str] = set()
     if isinstance(raw, str):
         cleaned = raw.strip().rstrip("/")

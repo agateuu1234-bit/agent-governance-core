@@ -304,6 +304,7 @@ def _make_event(
     command_output_preview: str | None = None,
     text_preview: str | None = None,
     actor_provenance: dict[str, Any] | None = None,
+    observed_governance_version: str | None = None,
 ) -> dict[str, Any]:
     eff_sid = session_id if session_id is not None else _PENDING_SESSION_ID
     ev: dict[str, Any] = {
@@ -335,6 +336,8 @@ def _make_event(
     }
     if command_output_preview is not None or tool_name == "run_command":
         ev["command_output_preview"] = command_output_preview
+    if observed_governance_version is not None and result_observed:
+        ev["observed_governance_version"] = observed_governance_version
     return ev
 
 
@@ -457,6 +460,7 @@ def _build_tool_event(
         agc_payload_truncated=agc_trunc if is_agc else False,
         command_output_preview=_truncate_preview(content) if tool_name == "run_command" else None,
         actor_provenance=_actor_provenance(tool_name, call_id),
+        observed_governance_version=gov_ver,
     )
     return ev, gov_ver
 
@@ -504,6 +508,7 @@ def _build_transcript_tool_event(
         ev["result_observed"] = False
         ev["truncated"] = True
         ev["result_timestamp_utc"] = None
+        ev.pop("observed_governance_version", None)
     return ev, gov_ver, (gen_line if has_pair else None)
 
 
@@ -1138,6 +1143,7 @@ def _emit_codex_command_events(
             is_error=is_err,
             error_class=err_cls,
             result_observed=read_obs,
+            observed_governance_version=found if read_obs else None,
         ))
     return seq, gov_ver
 

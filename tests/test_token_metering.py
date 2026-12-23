@@ -1027,6 +1027,164 @@ class TokenMeteringTests(unittest.TestCase):
         self.assertEqual(agg_eq["workflow_event_window"]["window_end"], "2026-12-18T10:05:00Z")
         self.assertEqual(agg_eq["workflow_event_window"]["windowed_terminal_status"], "completed")
 
+    def test_carried_forward_cyclic_lineage_self_loop_external_cycle_and_deep_chain(self) -> None:
+        # 1. Self-loop (B -> {A, B}) must be excluded as unproven
+        t_a = _make_ir_trace(
+            sid="s-root", sha="1" * 64,
+            token_records=[_pc_rec(100, 10, rid="rid-self", tid="t1")],
+            turn_lifecycle=[_lc("turn_completed", tid="t1")],
+        )
+        t_b = _make_ir_trace(
+            sid="s-self", sha="2" * 64,
+            session_extra={"parent_session_id": "s-root", "forked_from_id": "s-self"},
+            token_records=[_pc_rec(100, 10, rid="rid-self", tid="t1")],
+            turn_lifecycle=[_lc("turn_completed", tid="t1")],
+        )
+        wp_self = meter_work_package([t_a, t_b])["observed_token_usage"]
+        self.assertEqual(wp_self["status"], "unknown")
+        self.assertIn("unproven_cross_session_response_id_overlap", wp_self["reasons"])
+        self.assertTrue(any("rid-self" in w for w in wp_self["overlap_warnings"]))
+
+        # 2. External cycle (B -> {A, C}, C -> {B}) where C is not in rid-ext group must be excluded as unproven
+        t_ext_a = _make_ir_trace(
+            sid="s-ext-a", sha="3" * 64,
+            token_records=[_pc_rec(120, 12, rid="rid-ext", tid="t1")],
+            turn_lifecycle=[_lc("turn_completed", tid="t1")],
+        )
+        t_ext_b = _make_ir_trace(
+            sid="s-ext-b", sha="4" * 64,
+            session_extra={"parent_session_id": "s-ext-a"},
+            token_records=[_pc_rec(120, 12, rid="rid-ext", tid="t1", extra={"inherited_from_session_id": "s-ext-c"})],
+            turn_lifecycle=[_lc("turn_completed", tid="t1")],
+        )
+        t_ext_c = _make_ir_trace(
+            sid="s-ext-c", sha="5" * 64,
+            session_extra={"parent_session_id": "s-ext-b"},
+            token_records=[_pc_rec(50, 5, rid="rid-other", tid="t1")],
+            turn_lifecycle=[_lc("turn_completed", tid="t1")],
+        )
+        wp_ext = meter_work_package([t_ext_a, t_ext_b, t_ext_c])["observed_token_usage"]
+        self.assertEqual(wp_ext["status"], "partial")
+        self.assertEqual(wp_ext["input_tokens"], 50)
+        self.assertIn("unproven_cross_session_response_id_overlap", wp_ext["reasons"])
+        self.assertTrue(any("rid-ext" in w for w in wp_ext["overlap_warnings"]))
+
+        # 3. Deep acyclic chain (>= 1500 nodes) succeeds without RecursionError; deep cycle at end is rejected
+        from agc_core.token_metering import _is_lineage_proven
+        depth = 1600
+        deep_edges: dict[str, set[str]] = {f"n{i}": {f"n{i - 1}"} for i in range(1, depth)}
+        deep_edges["child"] = {f"n{depth - 1}"}
+        self.assertEqual(_is_lineage_proven({f"n{depth - 1}", "child"}, deep_edges), f"n{depth - 1}")
+
+        # Full end-to-end meter_work_package with 1550-node acyclic parent chain
+        chain_traces = [
+            _make_ir_trace(
+                sid=f"c{i}", sha=f"{i:064x}",
+                session_extra=({"parent_session_id": f"c{i - 1}"} if i > 0 else {}),
+                token_records=[
+                    _pc_rec(100, 10, rid="rid-deep", tid="t1")
+                    if i in {1548, 1549}
+                    else _pc_rec(1, 0, rid=f"rid-chain-{i}", tid="t1")
+                ],
+                turn_lifecycle=[_lc("turn_completed", tid="t1")],
+            )
+            for i in range(1550)
+        ]
+        wp_deep_ok = meter_work_package(chain_traces)["observed_token_usage"]
+        self.assertEqual(wp_deep_ok["status"], "observed")
+        self.assertEqual(wp_deep_ok["input_tokens"], 1548 + 100)
+        self.assertNotIn("unproven_cross_session_response_id_overlap", wp_deep_ok["reasons"])
+
+        # Adding a cycle at the deep end (c0 -> c1) must be detected iteratively without RecursionError
+        chain_traces[0]["session"]["parent_session_id"] = "c1"
+        wp_deep_cyc = meter_work_package(chain_traces)["observed_token_usage"]
+        self.assertEqual(wp_deep_cyc["status"], "partial")
+        self.assertEqual(wp_deep_cyc["input_tokens"], 1548)
+        self.assertIn("unproven_cross_session_response_id_overlap", wp_deep_cyc["reasons"])
+
+    def test_carried_forward_year_0001_utc_overflow_fails_closed(self) -> None:
+        from agc_core.canonical_ir import classify_timestamp
+        from agc_core.review_eval import parse_iso_utc
+        from agc_core.token_metering import parse_utc_timestamp
+
+        extreme_low = "0001-01-01T00:00:00+08:00"
+        extreme_high = "9999-12-31T23:59:59-08:00"
+        for ts in (extreme_low, extreme_high):
+            self.assertIsNone(parse_utc_timestamp(ts))
+            self.assertEqual(classify_timestamp(ts), (None, "invalid"))
+            self.assertIsNone(parse_iso_utc(ts))
+            with self.assertRaises(AgcBlockedError) as cm:
+                parse_window_bounds(window_start=ts)
+            self.assertEqual(cm.exception.reason, "INVALID_WINDOW_BOUNDARY")
+
+        tr_overflow = _make_ir_trace(
+            sid="s-ovf", sha="6" * 64,
+            token_records=[_pc_rec(100, 10, ts=extreme_low, rid="r-ovf", tid="t1")],
+            turn_lifecycle=[_lc("turn_completed", ts="2026-12-18T10:01:00Z", tid="t1")],
+        )
+        norm = normalize_trace_ir(tr_overflow)
+        self.assertEqual(norm["token_records"][0]["timestamp_status"], "invalid")
+        self.assertIsNone(norm["token_records"][0]["timestamp_utc"])
+        rep = analyze_trace(
+            tr_overflow, governance_mode="native_md",
+            window_start="2026-12-18T10:00:00Z", window_end="2026-12-18T10:05:00Z",
+        )
+        self.assertEqual(rep["observed"]["token_usage"]["status"], "unknown")
+        self.assertIn("missing_or_invalid_token_timestamp", rep["observed"]["token_usage"]["reasons"])
+
+    def test_carried_forward_windowed_governance_version_and_unknown_file_change(self) -> None:
+        # 1. Native agy_transcript: SKILL.md read happens AFTER window_end -> earlier window yields "unknown"
+        skill_content = "---\nname: agc-integration\nversion: 0.3.1\n---\n"
+        tr_path = self.tmp / "late_gov_read.jsonl"
+        _write_jsonl(tr_path, [
+            {
+                "type": "PLANNER_RESPONSE", "step_index": 1, "created_at": "2026-12-18T10:01:00Z", "status": "DONE",
+                "tool_calls": [{"id": "c1", "name": "read_file", "args": {"Path": "/tmp/ws/README.md"}}],
+            },
+            {"type": "GENERIC", "step_index": 2, "created_at": "2026-12-18T10:01:05Z", "status": "DONE", "content": "hello"},
+            {
+                "type": "PLANNER_RESPONSE", "step_index": 3, "created_at": "2026-12-18T10:04:00Z", "status": "DONE",
+                "tool_calls": [{"id": "c2", "name": "read_file", "args": {"Path": "/tmp/ws/agc-integration/SKILL.md"}}],
+            },
+            {"type": "GENERIC", "step_index": 4, "created_at": "2026-12-18T10:06:00Z", "status": "DONE", "content": skill_content},
+        ])
+        tr = load_trace(tr_path)
+        self.assertEqual(tr["session"]["governance_version"], "0.3.1")
+        # Window before SKILL.md call
+        proj_early, _ = project_workflow_window(tr, parse_window_bounds("2026-12-18T10:00:00Z", "2026-12-18T10:03:00Z"))
+        self.assertEqual(proj_early["session"]["governance_version"], "unknown")
+        # Window including SKILL.md call start (10:04) but BEFORE result completes (10:06) -> result scrubbed, still "unknown"
+        proj_mid, meta_mid = project_workflow_window(tr, parse_window_bounds("2026-12-18T10:00:00Z", "2026-12-18T10:05:00Z"))
+        self.assertEqual(meta_mid["late_results_scrubbed"], 1)
+        self.assertEqual(proj_mid["session"]["governance_version"], "unknown")
+        # Window including completed SKILL.md read (10:06) -> "0.3.1"
+        proj_full, _ = project_workflow_window(tr, parse_window_bounds("2026-12-18T10:00:00Z", "2026-12-18T10:10:00Z"))
+        self.assertEqual(proj_full["session"]["governance_version"], "0.3.1")
+
+        # 2. Legacy canonical agc-trace/v1 with session.governance_version="9.9.9" & no observed_governance_version -> "unknown" in window
+        legacy_gov = _make_ir_trace(
+            sid="s-leg-gov", sha="7" * 64,
+            events=[
+                {
+                    "event_id": "e1", "seq": 1, "session_id": "s-leg-gov", "harness": "codex",
+                    "timestamp_utc": "2026-12-18T10:01:00Z", "event_type": "tool_call",
+                    "tool_name": "read_file", "target_path": "/repo/a.py", "result_observed": True,
+                },
+                {
+                    "event_id": "e2", "seq": 2, "session_id": "s-leg-gov", "harness": "codex",
+                    "timestamp_utc": "2026-12-18T10:08:00Z", "event_type": "tool_call",
+                    "tool_name": "write_file", "target_path": None, "result_observed": True,
+                },
+            ],
+            turn_lifecycle=[_lc("turn_completed", ts="2026-12-18T10:02:00Z", tid="t1")],
+        )
+        legacy_gov["session"]["governance_version"] = "9.9.9"
+        proj_leg, _ = project_workflow_window(legacy_gov, parse_window_bounds("2026-12-18T10:00:00Z", "2026-12-18T10:05:00Z"))
+        self.assertEqual(proj_leg["session"]["governance_version"], "unknown")
+        self.assertFalse(proj_leg["session"]["has_unknown_file_change"])
+        proj_leg_late, _ = project_workflow_window(legacy_gov, parse_window_bounds("2026-12-18T10:00:00Z", "2026-12-18T10:10:00Z"))
+        self.assertTrue(proj_leg_late["session"]["has_unknown_file_change"])
+
 
 if __name__ == "__main__":
     unittest.main()

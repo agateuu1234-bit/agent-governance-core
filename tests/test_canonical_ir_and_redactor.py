@@ -968,6 +968,37 @@ class CanonicalIRAndRedactorTests(unittest.TestCase):
         loaded_auto = load_trace(missing_meta, fmt="auto", harness=None)
         self.assertEqual(loaded_auto["session"]["raw_session_id"], "s-meta")
 
+    def test_redactor_trailing_punctuation_and_abbreviated_cli_flag_error_paths(self) -> None:
+        import subprocess
+        import sys
+        from agc_core.emit_redactor import collect_home_prefixes
+
+        repo_root = Path(__file__).resolve().parent.parent
+        fake_home = str(self.tmp / "custom_home")
+        # 1. Trailing sentence punctuation after HOME is redacted without over-redacting sibling dot-suffixes
+        self.assertEqual(redact_text(f"Error inside {fake_home}.", active_home=fake_home), "Error inside <HOME>.")
+        self.assertEqual(redact_text(f"Check {fake_home}!", active_home=fake_home), "Check <HOME>!")
+        self.assertEqual(redact_text(f"Found {fake_home}? Done.", active_home=fake_home), "Found <HOME>? Done.")
+        self.assertEqual(redact_text(f"Sibling {fake_home}.bak stays", active_home=fake_home), f"Sibling {fake_home}.bak stays")
+
+        # 2. Abbreviated --redact-paths flags (--red, --reda, --redac, --redact, --redact-p) redact argparse errors
+        env = {**os.environ, "HOME": fake_home}
+        env.pop("AGC_HOME", None)
+        env.pop("CODEX_HOME", None)
+        for abbrev in ("--red", "--reda", "--redac", "--redact", "--redact-p"):
+            proc = subprocess.run(
+                [sys.executable, "-m", "agc_core", "analyze", abbrev, "--input", f"{fake_home}/trace.jsonl", "--output-format", "bogus"],
+                cwd=str(repo_root), env=env, capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertNotIn(fake_home, proc.stdout + proc.stderr, msg=f"Leaked HOME for {abbrev}: {proc.stderr}")
+
+        # 3. collect_home_prefixes degrades cleanly if HOME is unset and Path.home() raises RuntimeError
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("HOME", None)
+            with patch("agc_core.emit_redactor.Path.home", side_effect=RuntimeError("no home")):
+                self.assertEqual(collect_home_prefixes(), ())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -71,6 +71,23 @@ def opt_seq(value: Any) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
+def scrub_unobserved_result(ev: dict[str, Any]) -> dict[str, Any]:
+    """Return a clean copy of ev with all result/output fields scrubbed fail-closed."""
+    return {
+        **ev,
+        "result_observed": False,
+        "truncated": True,
+        "result_timestamp_utc": None,
+        "exit_code": None,
+        "is_error": False,
+        "error_class": "none",
+        "agc_payload": None,
+        "agc_payload_truncated": False,
+        "command_output_preview": None,
+        "observed_governance_version": None,
+    }
+
+
 def event_sort_key(ev: dict[str, Any]) -> tuple[str, int, int, str]:
     """Deterministic event sort key ordering integer seqs ascending before None."""
     seq = opt_seq(ev.get("seq"))
@@ -144,11 +161,11 @@ def classify_timestamp(raw: Any, *, prior_status: str | None = None) -> tuple[st
     parse_str = stripped[:-1] + "+00:00" if stripped.endswith("Z") else stripped
     try:
         dt = datetime.fromisoformat(parse_str)
-    except ValueError:
+        if dt.tzinfo is None:
+            return None, "invalid"
+        dt.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
         return None, "invalid"
-    if dt.tzinfo is None:
-        return None, "invalid"
-    dt.astimezone(timezone.utc)
     return stripped, "observed"
 
 
@@ -377,6 +394,8 @@ def _normalize_event(ev: dict[str, Any], eff_sid: str, harness: str) -> dict[str
     ref = ev.get("evidence_ref")
     if isinstance(ref, dict):
         out["evidence_ref"] = {**ref, "session_id": eff_sid}
+    if not bool(out.get("result_observed", True)) and "observed_governance_version" in out:
+        out["observed_governance_version"] = None
     return out
 
 

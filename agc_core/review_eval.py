@@ -443,11 +443,11 @@ def parse_iso_utc(ts: Any) -> datetime | None:
         raw = raw[:-1] + "+00:00"
     try:
         dt = datetime.fromisoformat(raw)
-    except ValueError:
+        if dt.tzinfo is None:
+            return None
+        return dt.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
         return None
-    if dt.tzinfo is None:
-        return None
-    return dt.astimezone(timezone.utc)
 
 
 def find_clock_regressed_sessions(events: list[dict[str, Any]]) -> set[str]:

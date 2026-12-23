@@ -493,12 +493,22 @@ def _run_analyze_cmd(
     return 0
 
 
+def _has_redact_paths_flag(raw_argv: list[str]) -> bool:
+    for tok in raw_argv:
+        if tok == "--":
+            break
+        if len(tok) >= 3 and "--redact-paths".startswith(tok):
+            return True
+    return False
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint."""
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    redact_requested = "--redact-paths" in raw_argv
+    redact_requested = _has_redact_paths_flag(raw_argv)
     parser = _build_parser(redact_paths=redact_requested)
     args = parser.parse_args(raw_argv)
+    redact_requested = bool(getattr(args, "redact_paths", False))
     if args.cmd not in {"adapter", "trace", "analyze"} and args.library is None:
         parser.error("the following arguments are required: --library")
     try:

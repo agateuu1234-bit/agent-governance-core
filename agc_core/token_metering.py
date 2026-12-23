@@ -17,6 +17,7 @@ from .canonical_ir import (
     canonicalize_turn_key_str,
     normalize_trace_ir,
     opt_seq,
+    scrub_unobserved_result,
 )
 from .resolver import AgcBlockedError
 
@@ -46,9 +47,9 @@ def parse_utc_timestamp(raw: Any) -> datetime | None:
     s = raw.strip()
     try:
         dt = datetime.fromisoformat(s[:-1] + "+00:00" if s.endswith("Z") else s)
-    except ValueError:
+        return dt.astimezone(timezone.utc) if dt.tzinfo is not None else None
+    except (ValueError, OverflowError):
         return None
-    return dt.astimezone(timezone.utc) if dt.tzinfo is not None else None
 
 
 def _parse_bound_arg(raw: str | None, name: str) -> tuple[datetime | None, str | None]:
@@ -103,12 +104,7 @@ def _scrub_late_tool_result(ev: dict[str, Any], bounds: WindowBounds) -> tuple[d
     res_dt = parse_utc_timestamp(ev.get("result_timestamp_utc"))
     if res_dt is not None and res_dt < bounds.end_dt:
         return dict(ev), False
-    return {
-        **ev,
-        "result_observed": False, "truncated": True, "result_timestamp_utc": None,
-        "exit_code": None, "is_error": False, "error_class": "none",
-        "agc_payload": None, "agc_payload_truncated": False, "command_output_preview": None,
-    }, True
+    return scrub_unobserved_result(ev), True
 
 
 def _apply_planner_step(state: dict[str, Any], kind: str, st: str, is_agy_tr: bool) -> None:
@@ -178,6 +174,22 @@ def _eval_chronological_terminal_status(
     return "completed"
 
 
+def _is_targetless_write_event(ev: dict[str, Any]) -> bool:
+    return ev.get("tool_name") in {"write_file", "edit_file"} and ev.get("target_path") is None
+
+
+def _compute_projected_unknown_file_change(
+    ir: dict[str, Any],
+    raw_events: list[dict[str, Any]],
+    undated_events: list[dict[str, Any]],
+    projected_events: list[dict[str, Any]],
+) -> bool:
+    orig = bool(ir["session"].get("has_unknown_file_change"))
+    any_raw = any(_is_targetless_write_event(ev) for ev in raw_events)
+    unattributed = (orig and not any_raw) or (orig and bool(undated_events))
+    return bool(unattributed or any(_is_targetless_write_event(ev) for ev in projected_events))
+
+
 def _compute_projected_truncation(
     ir: dict[str, Any],
     raw_events: list[dict[str, Any]],
@@ -204,6 +216,44 @@ def _project_window_events(dated_ev: list[dict[str, Any]], bounds: WindowBounds)
         for e in projected
     )
     return projected, late_scrubbed, has_unpaired
+
+
+def _compute_projected_governance_version(projected_events: list[dict[str, Any]]) -> str:
+    """Derive windowed governance_version strictly from in-window observed reads."""
+    for ev in reversed(projected_events):
+        if bool(ev.get("result_observed", True)) and ev.get("observed_governance_version"):
+            return str(ev["observed_governance_version"])
+    return "unknown"
+
+
+def _count_windowed_aborted_turns(dated_lc: list[dict[str, Any]], bounds: WindowBounds) -> int:
+    return sum(
+        1 for lc in dated_lc
+        if lc.get("kind") == "turn_aborted" and in_window(parse_utc_timestamp(lc.get("timestamp_utc")), bounds)
+    )
+
+
+def _build_projected_session(
+    ir: dict[str, Any],
+    *,
+    raw_events: list[dict[str, Any]],
+    undated_ev: list[dict[str, Any]],
+    dated_lc: list[dict[str, Any]],
+    projected_events: list[dict[str, Any]],
+    bounds: WindowBounds,
+    win_term: str,
+    late_scrubbed: int,
+) -> dict[str, Any]:
+    proj_sess: dict[str, Any] = {
+        **ir["session"],
+        "terminal_status": win_term,
+        "has_truncated_output": _compute_projected_truncation(ir, raw_events, undated_ev, projected_events, late_scrubbed),
+        "has_unknown_file_change": _compute_projected_unknown_file_change(ir, raw_events, undated_ev, projected_events),
+        "governance_version": _compute_projected_governance_version(projected_events),
+    }
+    if "aborted_turns_count" in proj_sess:
+        proj_sess["aborted_turns_count"] = _count_windowed_aborted_turns(dated_lc, bounds)
+    return proj_sess
 
 
 def project_workflow_window(
@@ -235,10 +285,19 @@ def project_workflow_window(
         is_agy_transcript=is_agy_tr, has_unpaired_in_window=has_unpaired,
         has_undated_workflow=bool(undated_ev or undated_lc),
     )
-    proj_trunc = _compute_projected_truncation(ir, raw_events, undated_ev, projected_events, late_scrubbed)
+    proj_sess = _build_projected_session(
+        ir,
+        raw_events=raw_events,
+        undated_ev=undated_ev,
+        dated_lc=dated_lc,
+        projected_events=projected_events,
+        bounds=bounds,
+        win_term=win_term,
+        late_scrubbed=late_scrubbed,
+    )
     projected_trace = {
         **ir,
-        "session": {**ir["session"], "terminal_status": win_term, "has_truncated_output": proj_trunc},
+        "session": proj_sess,
         "events": projected_events,
     }
     meta = {
@@ -511,20 +570,52 @@ def _dedup_keyed_within_session(
     return occ_list[0], reasons, warnings
 
 
+def _has_cycle_in_subgraph(start_nodes: set[str], edges: dict[str, set[str]]) -> bool:
+    """Iterative 3-color DFS detecting any cycle (including self-loops) across the full reachable parent subgraph."""
+    color: dict[str, int] = {}
+    for root in sorted(start_nodes):
+        if color.get(root, 0) != 0:
+            continue
+        stack: list[tuple[str, Any]] = [(root, iter(sorted(edges.get(root, ()))))]
+        color[root] = 1
+        while stack:
+            u, it = stack[-1]
+            nxt = next(it, None)
+            if nxt is None:
+                color[u] = 2
+                stack.pop()
+                continue
+            st = color.get(nxt, 0)
+            if st == 1:
+                return True
+            if st == 0:
+                color[nxt] = 1
+                stack.append((nxt, iter(sorted(edges.get(nxt, ())))))
+    return False
+
+
+def _reaches_root_in_sids(sid: str, root: str, sids: set[str], edges: dict[str, set[str]]) -> bool:
+    seen = {sid}
+    stack = [sid]
+    while stack:
+        cur = stack.pop()
+        if cur == root:
+            return True
+        for nxt in edges.get(cur, ()):
+            if nxt in sids and nxt not in seen:
+                seen.add(nxt)
+                stack.append(nxt)
+    return False
+
+
 def _is_lineage_proven(sids: set[str], parent_edges: dict[str, set[str]]) -> str | None:
-    roots = [sid for sid in sorted(sids) if not (parent_edges.get(sid, set()) & (sids - {sid}))]
+    if _has_cycle_in_subgraph(sids, parent_edges):
+        return None
+    roots = [sid for sid in sorted(sids) if not (parent_edges.get(sid, set()) & sids)]
     if len(roots) != 1:
         return None
     root = roots[0]
-    for sid in sids:
-        cur, visited = sid, {sid}
-        while cur != root:
-            cands = parent_edges.get(cur, set()) & (sids - visited)
-            if not cands:
-                return None
-            cur = sorted(cands)[0]
-            visited.add(cur)
-    return root
+    return root if all(_reaches_root_in_sids(sid, root, sids, parent_edges) for sid in sids) else None
 
 
 def _cross_session_matches(sid_map: dict[str, list[tuple[int, dict[str, Any]]]], bounds: WindowBounds) -> bool:
@@ -548,9 +639,14 @@ def _resolve_cross_session_rids(
         if len(sid_map) < 2:
             continue
         sids = set(sid_map)
-        edges = {sid: set(session_parents.get(sid, set())) for sid in sids}
+        edges: dict[str, set[str]] = {k: set(v) for k, v in session_parents.items()}
         for sid, occs in sid_map.items():
-            edges[sid].update(r["inherited_from_session_id"] for _, r in occs if isinstance(r.get("inherited_from_session_id"), str) and r["inherited_from_session_id"])
+            pset = edges.setdefault(sid, set())
+            pset.update(
+                r["inherited_from_session_id"]
+                for _, r in occs
+                if isinstance(r.get("inherited_from_session_id"), str) and r["inherited_from_session_id"]
+            )
         clean = (not any((sid, rid) in within_conflicted for sid in sids)) and _cross_session_matches(sid_map, bounds)
         root = _is_lineage_proven(sids, edges) if clean else None
         if root is not None and (root, rid) in within_clean:
