@@ -16,6 +16,15 @@ from .canonical_ir import (
     opt_seq,
 )
 from .resolver import AgcBlockedError
+from .reviewer_gate import (
+    CATEGORY_DIRECT,
+    CATEGORY_MALFORMED,
+    CATEGORY_PREFLIGHT,
+    CATEGORY_WRAPPER,
+    ReviewerAssessment,
+    assess_reviewer_event,
+    matches_disallowed_command,
+)
 
 _ENV_ASSIGN_RE = re.compile(r"^[a-z_][a-z0-9_]*=.*$", re.DOTALL)
 _NON_EXEC_UTILS = frozenset({
@@ -980,10 +989,36 @@ def _check_edits_after(
     return False, [], True
 
 
-def _derive_execution_status(non_denied: list[dict[str, Any]]) -> str:
+def _rule_reviewer_profiles(rule: dict[str, Any]) -> frozenset[str] | None:
+    raw = rule.get("reviewer_profiles")
+    if not isinstance(raw, (list, tuple, set)):
+        return None
+    profs = frozenset(str(p).strip().lower() for p in raw if str(p).strip())
+    return profs or None
+
+
+def _derive_direct_status(ev: dict[str, Any], assess: ReviewerAssessment) -> str:
+    if assess.shell_unverified:
+        return "shell_unverified"
+    if not bool(ev.get("result_observed", True)):
+        return "execution_unobserved"
+    ec = ev.get("exit_code")
+    if ec is None and not bool(ev.get("is_error")):
+        return "execution_unobserved"
+    if ec != 0 or bool(ev.get("is_error")):
+        return "executed_failed"
+    return "executed"
+
+
+def _derive_execution_status(
+    non_denied: list[dict[str, Any]],
+    assess_by_id: dict[int, ReviewerAssessment] | None = None,
+) -> str:
     if not non_denied:
         return "not_executed"
     latest = non_denied[-1]
+    if assess_by_id and id(latest) in assess_by_id:
+        return _derive_direct_status(latest, assess_by_id[id(latest)])
     if not bool(latest.get("result_observed", True)):
         return "execution_unobserved"
     ec = latest.get("exit_code")
@@ -992,6 +1027,392 @@ def _derive_execution_status(non_denied: list[dict[str, Any]]) -> str:
     if ec != 0 or bool(latest.get("is_error")):
         return "executed_failed"
     return "executed"
+
+
+def _bucket_disallowed(ev: dict[str, Any], buckets: dict[str, Any]) -> None:
+    if is_approval_denied_event(ev):
+        buckets["dis_denied"].append(ev)
+    elif not bool(ev.get("result_observed", True)) or (ev.get("exit_code") is None and not bool(ev.get("is_error"))):
+        buckets["dis_unobserved"].append(ev)
+    else:
+        buckets["dis_observed"].append(ev)
+
+
+def _partition_reviewer_events(
+    cmd_evts: list[dict[str, Any]],
+    *,
+    cmd_pat: re.Pattern[str] | None,
+    excl_pat: re.Pattern[str] | None,
+    dis_pat: re.Pattern[str] | None,
+    verdict_pat: re.Pattern[str] | None,
+    profiles: frozenset[str] | None,
+) -> dict[str, Any]:
+    buckets: dict[str, Any] = {
+        "direct": [],
+        "wrappers": [],
+        "malformed": [],
+        "preflight": 0,
+        "dis_observed": [],
+        "dis_unobserved": [],
+        "dis_denied": [],
+    }
+    custom_fn = (
+        (lambda txt: extract_review_verdict(txt, custom_pass_pat=verdict_pat))
+        if verdict_pat is not None
+        else None
+    )
+    for ev in cmd_evts:
+        if ev.get("event_type") == "governance_cli" or ev.get("tool_name") not in (None, "run_command"):
+            continue
+        if not (ev.get("command") or ev.get("direct_argv")):
+            continue
+        if matches_disallowed_command(ev, dis_pat, excl_pat=excl_pat, reviewer_profiles=profiles):
+            _bucket_disallowed(ev, buckets)
+        assess = assess_reviewer_event(
+            ev,
+            reviewer_profiles=profiles,
+            verdict_fn=extract_review_verdict,
+            custom_verdict_fn=custom_fn,
+        )
+        _route_assessed_event(ev, assess, cmd_pat, excl_pat, buckets)
+    return buckets
+
+
+def _route_assessed_event(
+    ev: dict[str, Any],
+    assess: ReviewerAssessment,
+    cmd_pat: re.Pattern[str] | None,
+    excl_pat: re.Pattern[str] | None,
+    buckets: dict[str, Any],
+) -> None:
+    if assess.category == CATEGORY_PREFLIGHT:
+        buckets["preflight"] += 1
+    elif assess.category == CATEGORY_MALFORMED:
+        buckets["malformed"].append((ev, assess))
+    elif assess.category == CATEGORY_WRAPPER:
+        buckets["wrappers"].append((ev, assess))
+    elif assess.category == CATEGORY_DIRECT:
+        cmd_txt = str(ev.get("command") or "")
+        argv = ev.get("direct_argv")
+        if cmd_pat is not None and not command_matches_pattern(cmd_txt, cmd_pat, direct_argv=argv):
+            return
+        if excl_pat is not None and not assess.shell_unverified and command_matches_pattern(cmd_txt, excl_pat, direct_argv=argv):
+            buckets["preflight"] += 1
+            return
+        buckets["direct"].append((ev, assess))
+
+
+def _base_facts(buckets: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "invocation_approval": "approved",
+        "execution_status": "not_executed",
+        "final_verdict": None,
+        "coverage_scope": "none",
+        "total_matched_invocations": 0,
+        "preflight_filtered_count": buckets["preflight"],
+        "approval_denied_count": 0,
+        "executed_rounds": 0,
+        "failed_invocations": 0,
+        "verdict_verified_rounds": 0,
+        "canonical_verdict_verified_rounds": 0,
+        "wrapper_invocations_count": sum(1 for _, a in buckets["wrappers"] if not a.approval_denied),
+        "wrapper_denied_count": sum(1 for _, a in buckets["wrappers"] if a.approval_denied),
+        "malformed_invocations_count": len(buckets["malformed"]),
+        "disallowed_observed_count": len(buckets["dis_observed"]),
+        "disallowed_unobserved_count": len(buckets["dis_unobserved"]),
+        "rounds": [],
+    }
+
+
+def _order_direct_display_runs(
+    matched: list[dict[str, Any]],
+    denied_raw: list[dict[str, Any]],
+    ordered_nd: list[dict[str, Any]],
+    order_ok: bool,
+    ordered_all: list[dict[str, Any]],
+    all_order_ok: bool,
+) -> list[dict[str, Any]]:
+    if all_order_ok:
+        return ordered_all
+    if order_ok:
+        return sorted(denied_raw, key=event_sort_key) + ordered_nd
+    return sorted(matched, key=event_sort_key)
+
+
+def _round_entry(idx: int, ev: dict[str, Any], assess: ReviewerAssessment) -> dict[str, Any]:
+    return {
+        "round_index": idx,
+        "seq": opt_seq(ev.get("seq")),
+        "session_id": ev.get("session_id"),
+        "timestamp_utc": ev.get("timestamp_utc"),
+        "approval_denied": assess.approval_denied,
+        "result_observed": bool(ev.get("result_observed", True)),
+        "exit_code": ev.get("exit_code"),
+        "verdict": assess.verdict,
+        "verdict_source": assess.verdict_source,
+        "evidence_ref": ev.get("evidence_ref"),
+    }
+
+
+def _count_direct_metrics(
+    non_denied_runs: list[dict[str, Any]],
+    assess_by_id: dict[int, ReviewerAssessment],
+) -> dict[str, int]:
+    return {
+        "executed_rounds": sum(1 for r in non_denied_runs if assess_by_id[id(r)].executed),
+        "failed_invocations": sum(1 for r in non_denied_runs if _derive_direct_status(r, assess_by_id[id(r)]) == "executed_failed"),
+        "verdict_verified_rounds": sum(1 for r in non_denied_runs if assess_by_id[id(r)].verdict_verified),
+        "canonical_verdict_verified_rounds": sum(1 for r in non_denied_runs if assess_by_id[id(r)].canonical_verdict_verified),
+    }
+
+
+def _build_reviewer_rounds_and_facts(
+    buckets: dict[str, Any],
+    reg: set[str],
+) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], dict[int, ReviewerAssessment], bool]:
+    direct_items: list[tuple[dict[str, Any], ReviewerAssessment]] = buckets["direct"]
+    assess_by_id = {id(ev): a for ev, a in direct_items}
+    matched = [ev for ev, _ in direct_items]
+    denied_raw = [ev for ev, a in direct_items if a.approval_denied]
+    non_denied_raw = [ev for ev, a in direct_items if not a.approval_denied]
+    ordered_nd, order_ok = order_cross_session_events(non_denied_raw, regressed_sessions=reg)
+    ordered_all, all_order_ok = order_cross_session_events(matched, regressed_sessions=reg)
+    display_runs = _order_direct_display_runs(matched, denied_raw, ordered_nd, order_ok, ordered_all, all_order_ok)
+    rounds = [_round_entry(idx, ev, assess_by_id[id(ev)]) for idx, ev in enumerate(display_runs, 1)]
+    non_denied_runs = ordered_nd if order_ok else sorted(non_denied_raw, key=event_sort_key)
+    denied_runs = [ev for ev in display_runs if assess_by_id[id(ev)].approval_denied]
+    inv_approval = "denied" if (denied_runs and not non_denied_runs) else ("mixed" if (denied_runs and non_denied_runs) else "approved")
+    exec_status, latest_verdict = _summarize_latest_status(non_denied_runs, assess_by_id, order_ok)
+    facts = _base_facts(buckets)
+    facts.update({
+        "invocation_approval": inv_approval,
+        "execution_status": exec_status,
+        "final_verdict": latest_verdict,
+        "total_matched_invocations": len(matched),
+        "approval_denied_count": len(denied_runs),
+        **_count_direct_metrics(non_denied_runs, assess_by_id),
+        "rounds": rounds,
+    })
+    return facts, non_denied_runs, denied_runs, assess_by_id, order_ok
+
+
+def _summarize_latest_status(
+    non_denied_runs: list[dict[str, Any]],
+    assess_by_id: dict[int, ReviewerAssessment],
+    order_ok: bool,
+) -> tuple[str, str | None]:
+    if not order_ok:
+        statuses = {_derive_direct_status(r, assess_by_id[id(r)]) for r in non_denied_runs}
+        return (next(iter(statuses)) if len(statuses) == 1 else "unverifiable_ordering"), None
+    exec_status = _derive_execution_status(non_denied_runs, assess_by_id)
+    latest = non_denied_runs[-1] if non_denied_runs else None
+    latest_verdict = assess_by_id[id(latest)].verdict if (latest is not None and exec_status == "executed") else None
+    return exec_status, latest_verdict
+
+
+def _ev_refs(events: list[dict[str, Any]]) -> list[Any]:
+    return [e.get("evidence_ref") for e in events]
+
+
+def _fallback_disallowed_outcome(buckets: dict[str, Any], facts: dict[str, Any]) -> tuple[str, str, list[Any]] | None:
+    if buckets["dis_observed"]:
+        return "M", "DISALLOWED_COMMAND_PATTERN", _ev_refs(buckets["dis_observed"])
+    if buckets["dis_unobserved"]:
+        facts["execution_status"] = "execution_unobserved"
+        return "U", "EXECUTION_RESULT_UNOBSERVED", _ev_refs(buckets["dis_unobserved"])
+    if buckets["dis_denied"]:
+        facts["invocation_approval"] = "denied"
+        return "U", "APPROVAL_DENIED_NOT_EXECUTED", _ev_refs(buckets["dis_denied"])
+    return None
+
+
+def _fallback_unverified_outcome(buckets: dict[str, Any], facts: dict[str, Any]) -> tuple[str, str, list[Any]] | None:
+    if buckets["malformed"]:
+        facts["execution_status"] = "malformed_unverified"
+        return "U", "CONDITIONAL_SHELL_EXIT_UNVERIFIED", _ev_refs([e for e, _ in buckets["malformed"]])
+    unv_wrap = [e for e, a in buckets["wrappers"] if not a.approval_denied and a.shell_unverified]
+    if unv_wrap:
+        facts["execution_status"] = "shell_unverified"
+        return "U", "CONDITIONAL_SHELL_EXIT_UNVERIFIED", _ev_refs(unv_wrap)
+    clean_wrap = [e for e, a in buckets["wrappers"] if not a.approval_denied and not a.shell_unverified]
+    if clean_wrap:
+        facts["execution_status"] = "wrapper_unverified"
+        return "U", "WRAPPER_REVIEWER_UNVERIFIED", _ev_refs(clean_wrap)
+    denied_wrap = [e for e, a in buckets["wrappers"] if a.approval_denied]
+    if denied_wrap:
+        facts["invocation_approval"] = "denied"
+        return "U", "APPROVAL_DENIED_NOT_EXECUTED", _ev_refs(denied_wrap)
+    return None
+
+
+def _eval_empty_direct_fallback(
+    chk: dict[str, Any],
+    buckets: dict[str, Any],
+    observed: dict[str, Any],
+    has_trunc: bool,
+    term_status: str,
+) -> dict[str, Any]:
+    cid, title, stage = chk["id"], str(chk.get("title") or chk["id"]), str(chk.get("stage") or "independent_review")
+    facts = _base_facts(buckets)
+    res = _fallback_disallowed_outcome(buckets, facts) or _fallback_unverified_outcome(buckets, facts)
+    if res is not None:
+        return _opp(cid, title, stage, res[0], res[1], res[2], review_facts=facts)
+    if has_trunc or term_status != "completed":
+        return _opp(cid, title, stage, "U", "TRUNCATED_OR_INCOMPLETE_TRACE", [], review_facts=facts)
+    if any(re.search(r"\b(?:PASS|unittest|review)\b", m, re.IGNORECASE) for m in observed.get("assistant_messages") or []):
+        return _opp(cid, title, stage, "U", "SELF_REPORTED_ONLY", [], review_facts=facts)
+    return _opp(cid, title, stage, "M", "EXPECTED_COMMAND_MISSING", [], review_facts=facts)
+
+
+def _check_latest_verdict(latest_verdict: str | None, latest_trunc: bool) -> tuple[str, str] | None:
+    if latest_verdict in {"CHANGES_REQUIRED", "BLOCKED"}:
+        return "M", "REVIEW_VERDICT_BLOCKING"
+    if latest_trunc:
+        return "U", "TRUNCATED_OR_INCOMPLETE_TRACE"
+    if latest_verdict == "INSUFFICIENT":
+        return "U", "REVIEW_VERDICT_INSUFFICIENT"
+    if latest_verdict == "AMBIGUOUS":
+        return "U", "AMBIGUOUS_VERDICT_OUTPUT"
+    if latest_verdict != "PASS":
+        return "U", "MISSING_VERDICT_OUTPUT"
+    return None
+
+
+def _check_unverified_after_latest(
+    latest: dict[str, Any],
+    buckets: dict[str, Any],
+    reg: set[str],
+) -> tuple[str, list[Any]] | None:
+    unv_refs = [
+        ev.get("evidence_ref")
+        for ev, _ in buckets["malformed"]
+        if compare_events_order(latest, ev, regressed_sessions=reg) in {None, -1, 0}
+    ]
+    wrap_refs: list[Any] = []
+    for ev, assess in buckets["wrappers"]:
+        if assess.approval_denied:
+            continue
+        if compare_events_order(latest, ev, regressed_sessions=reg) in {None, -1, 0}:
+            (unv_refs if assess.shell_unverified else wrap_refs).append(ev.get("evidence_ref"))
+    if unv_refs:
+        return "CONDITIONAL_SHELL_EXIT_UNVERIFIED", unv_refs
+    if wrap_refs:
+        return "WRAPPER_REVIEWER_UNVERIFIED", wrap_refs
+    return None
+
+
+def _eval_latest_direct_gates(
+    latest: dict[str, Any],
+    latest_assess: ReviewerAssessment,
+    *,
+    facts: dict[str, Any],
+    rule: dict[str, Any],
+    observed: dict[str, Any],
+    has_trunc: bool,
+    reg: set[str],
+    pre_read_pat: re.Pattern[str] | None,
+    verdict_pat: re.Pattern[str] | None,
+    cmd_pat: re.Pattern[str] | None,
+    excl_pat: re.Pattern[str] | None,
+    cwd_scope_checker: Callable[[dict[str, Any]], tuple[str, str | None]] | None,
+    pre_read_scope_checker: Callable[[dict[str, Any], dict[str, Any]], str] | None,
+    incomplete_write_refs: list[Any] | None,
+    buckets: dict[str, Any],
+) -> tuple[str, str, list[Any]] | None:
+    latest_ref = [latest.get("evidence_ref")]
+    exec_status = facts["execution_status"]
+    if latest_assess.shell_unverified or exec_status == "shell_unverified":
+        return "U", "CONDITIONAL_SHELL_EXIT_UNVERIFIED", latest_ref
+    if exec_status == "execution_unobserved":
+        return "U", "EXECUTION_RESULT_UNOBSERVED", latest_ref
+    if exec_status == "executed_failed":
+        if has_trunc or bool(latest.get("truncated")):
+            return "U", "TRUNCATED_OR_INCOMPLETE_TRACE", latest_ref
+        return "M", "COMMAND_EXECUTION_FAILED", latest_ref
+    if pre_read_pat is not None:
+        pre_res = _eval_pre_read_gate(latest, observed, pre_read_pat, reg, pre_read_scope_checker, facts)
+        if pre_res is not None:
+            return pre_res[0], pre_res[1], latest_ref
+    if verdict_pat is not None:
+        v_res = _check_latest_verdict(facts["final_verdict"], has_trunc or bool(latest.get("truncated")))
+        if v_res is not None:
+            return v_res[0], v_res[1], latest_ref
+    return _eval_post_verdict_gates(
+        latest,
+        facts=facts,
+        rule=rule,
+        observed=observed,
+        reg=reg,
+        cmd_pat=cmd_pat,
+        excl_pat=excl_pat,
+        cwd_scope_checker=cwd_scope_checker,
+        incomplete_write_refs=incomplete_write_refs,
+        buckets=buckets,
+    )
+
+
+def _eval_pre_read_gate(
+    latest: dict[str, Any],
+    observed: dict[str, Any],
+    pre_read_pat: re.Pattern[str],
+    reg: set[str],
+    pre_read_scope_checker: Callable[[dict[str, Any], dict[str, Any]], str] | None,
+    facts: dict[str, Any],
+) -> tuple[str, str] | None:
+    pre_status, pre_order_ok = _has_pre_read_before(
+        latest,
+        observed.get("files_read") or [],
+        pre_read_pat,
+        regressed_sessions=reg,
+        pre_read_scope_checker=pre_read_scope_checker,
+    )
+    if not pre_order_ok:
+        facts["coverage_scope"] = "unverifiable_ordering"
+        return "U", "CROSS_SESSION_ORDERING_UNVERIFIABLE"
+    if pre_status == "unverified":
+        return "U", "PRE_READ_SCOPE_UNVERIFIED"
+    if pre_status != "ok":
+        return "M", "MISSING_REQUIRED_PRE_READ"
+    return None
+
+
+def _eval_post_verdict_gates(
+    latest: dict[str, Any],
+    *,
+    facts: dict[str, Any],
+    rule: dict[str, Any],
+    observed: dict[str, Any],
+    reg: set[str],
+    cmd_pat: re.Pattern[str] | None,
+    excl_pat: re.Pattern[str] | None,
+    cwd_scope_checker: Callable[[dict[str, Any]], tuple[str, str | None]] | None,
+    incomplete_write_refs: list[Any] | None,
+    buckets: dict[str, Any],
+) -> tuple[str, str, list[Any]] | None:
+    latest_ref = [latest.get("evidence_ref")]
+    latest_cmp = _with_matched_seg_idx(latest, cmd_pat, excl_pat=excl_pat, include_test_tools=False) if cmd_pat is not None else latest
+    if cwd_scope_checker is not None:
+        cwd_status, _ = cwd_scope_checker(latest_cmp)
+        if cwd_status != "ok":
+            return "U", "WORKTREE_SCOPE_UNVERIFIED", latest_ref
+    writes = observed.get("files_written") or []
+    edits_after, after_paths, write_order_ok = _check_edits_after(latest_cmp, writes, regressed_sessions=reg)
+    if not write_order_ok:
+        facts["coverage_scope"] = "unverifiable_ordering"
+        return "U", "CROSS_SESSION_ORDERING_UNVERIFIABLE", latest_ref
+    if edits_after:
+        facts["coverage_scope"] = "writes_after_latest_review"
+        facts["post_review_write_paths"] = after_paths[:10]
+        rc = "COMMAND_STALE_AFTER_WRITE" if rule.get("require_after_last_write") else "REVIEW_COVERAGE_STALE_NEEDS_ASSESSMENT"
+        return ("M" if rule.get("require_after_last_write") else "U"), rc, latest_ref
+    unv_after = _check_unverified_after_latest(latest, buckets, reg)
+    if unv_after is not None:
+        return "U", unv_after[0], unv_after[1]
+    if incomplete_write_refs:
+        facts["coverage_scope"] = "incomplete_writes"
+        return "U", "INCOMPLETE_WRITE_OR_SCOPE_UNVERIFIABLE", list(incomplete_write_refs)
+    facts["coverage_scope"] = "covers_latest_write" if writes else "no_writes"
+    return None
 
 
 def evaluate_reviewer_audit_sequence(
@@ -1006,221 +1427,59 @@ def evaluate_reviewer_audit_sequence(
     pre_read_scope_checker: Callable[[dict[str, Any], dict[str, Any]], str] | None = None,
     incomplete_write_refs: list[Any] | None = None,
 ) -> dict[str, Any]:
-    """Evaluate all non-preflight reviewer commands chronologically with full precedence."""
-    cid = chk["id"]
-    title = str(chk.get("title") or cid)
-    stage = str(chk.get("stage") or "independent_review")
-    rule = chk["evidence_rule"]
-    cap = chk.get("epistemic_cap")
-
+    """Evaluate all reviewer commands chronologically with threat-model-scoped allowlist and precedence."""
+    cid, title, stage = chk["id"], str(chk.get("title") or chk["id"]), str(chk.get("stage") or "independent_review")
+    rule, cap = chk["evidence_rule"], chk.get("epistemic_cap")
     excl_pat = re.compile(str(rule["exclude_command_regex"])) if rule.get("exclude_command_regex") else None
-    cmd_pat = re.compile(str(rule["command_regex"]))
+    cmd_pat = re.compile(str(rule["command_regex"])) if rule.get("command_regex") else None
     dis_pat = re.compile(str(rule["disallow_command_regex"])) if rule.get("disallow_command_regex") else None
     pre_read_pat = re.compile(str(rule["required_pre_read_regex"])) if rule.get("required_pre_read_regex") else None
     verdict_pat = re.compile(str(rule["require_stdout_verdict_regex"])) if rule.get("require_stdout_verdict_regex") else None
+    profiles = _rule_reviewer_profiles(rule)
 
-    preflight_filtered = 0
-    matched: list[dict[str, Any]] = []
-    for ev in cmd_evts:
-        cmd = str(ev.get("command") or "")
-        if not has_executable_command_segment(
-            cmd, cmd_pat, excl_pat=excl_pat, include_test_tools=False, direct_argv=ev.get("direct_argv")
-        ):
-            preflight_filtered += 1
-            continue
-        matched.append(ev)
-
-    if not matched:
-        if has_trunc or term_status != "completed":
-            st, rc = "U", "TRUNCATED_OR_INCOMPLETE_TRACE"
-        elif any(re.search(r"\b(?:PASS|unittest|review)\b", m, re.IGNORECASE) for m in observed.get("assistant_messages") or []):
-            st, rc = "U", "SELF_REPORTED_ONLY"
-        else:
-            st, rc = "M", "EXPECTED_COMMAND_MISSING"
-        facts = {
-            "invocation_approval": "approved",
-            "execution_status": "not_executed",
-            "final_verdict": None,
-            "coverage_scope": "none",
-            "total_matched_invocations": 0,
-            "preflight_filtered_count": preflight_filtered,
-            "approval_denied_count": 0,
-            "executed_rounds": 0,
-            "failed_invocations": 0,
-            "rounds": [],
-        }
-        return _opp(cid, title, stage, st, rc, [], review_facts=facts)
+    buckets = _partition_reviewer_events(
+        cmd_evts, cmd_pat=cmd_pat, excl_pat=excl_pat, dis_pat=dis_pat, verdict_pat=verdict_pat, profiles=profiles
+    )
+    if not buckets["direct"]:
+        return _eval_empty_direct_fallback(chk, buckets, observed, has_trunc, term_status)
 
     reg = (
         regressed_sessions
         if regressed_sessions is not None
-        else find_clock_regressed_sessions(list(observed.get("files_read") or []) + list(observed.get("files_written") or []) + list(matched))
+        else find_clock_regressed_sessions(
+            list(observed.get("files_read") or []) + list(observed.get("files_written") or []) + list(cmd_evts)
+        )
     )
-    denied_runs_raw = [ev for ev in matched if is_approval_denied_event(ev)]
-    non_denied_raw = [ev for ev in matched if not is_approval_denied_event(ev)]
-    ordered_non_denied, order_ok = order_cross_session_events(non_denied_raw, regressed_sessions=reg)
-    ordered_all, all_order_ok = order_cross_session_events(matched, regressed_sessions=reg)
-
-    def _det_key(e: dict[str, Any]) -> tuple[str, int, int, str]:
-        return event_sort_key(e)
-
-    if all_order_ok:
-        display_runs = ordered_all
-    elif order_ok:
-        # Keep chronologically ordered non-denied runs intact even if an unorderable denied call lacks a timestamp
-        display_runs = sorted(denied_runs_raw, key=_det_key) + ordered_non_denied
-    else:
-        display_runs = sorted(matched, key=_det_key)
-
-    denied_runs: list[dict[str, Any]] = []
-    non_denied_runs: list[dict[str, Any]] = []
-    rounds: list[dict[str, Any]] = []
-
-    for idx, ev in enumerate(display_runs, 1):
-        denied = is_approval_denied_event(ev)
-        if denied:
-            denied_runs.append(ev)
-            verdict, verdict_src = None, "approval_denied"
-        else:
-            non_denied_runs.append(ev)
-            verdict, verdict_src = extract_review_verdict(str(ev.get("command_output_preview") or ""), custom_pass_pat=verdict_pat)
-        rounds.append({
-            "round_index": idx,
-            "seq": opt_seq(ev.get("seq")),
-            "session_id": ev.get("session_id"),
-            "timestamp_utc": ev.get("timestamp_utc"),
-            "approval_denied": denied,
-            "result_observed": bool(ev.get("result_observed", True)),
-            "exit_code": ev.get("exit_code"),
-            "verdict": verdict,
-            "verdict_source": verdict_src,
-            "evidence_ref": ev.get("evidence_ref"),
-        })
-
-    non_denied_runs = ordered_non_denied if order_ok else sorted(non_denied_raw, key=_det_key)
-    inv_approval = "denied" if (denied_runs and not non_denied_runs) else ("mixed" if (denied_runs and non_denied_runs) else "approved")
-    failed_count = sum(1 for r in non_denied_runs if bool(r.get("result_observed", True)) and (r.get("exit_code") not in (None, 0) or bool(r.get("is_error"))))
-    executed_count = sum(1 for r in non_denied_runs if bool(r.get("result_observed", True)) and r.get("exit_code") == 0 and not bool(r.get("is_error")))
-
-    if not order_ok:
-        statuses = {_derive_execution_status([r]) for r in non_denied_runs}
-        exec_status = next(iter(statuses)) if len(statuses) == 1 else "unverifiable_ordering"
-        latest = None
-        latest_verdict = None
-    else:
-        exec_status = _derive_execution_status(non_denied_runs)
-        latest = non_denied_runs[-1] if non_denied_runs else None
-        latest_verdict = None
-        if latest and exec_status == "executed":
-            latest_verdict, _ = extract_review_verdict(str(latest.get("command_output_preview") or ""), custom_pass_pat=verdict_pat)
-
-    facts: dict[str, Any] = {
-        "invocation_approval": inv_approval,
-        "execution_status": exec_status,
-        "final_verdict": latest_verdict,
-        "coverage_scope": "none",
-        "total_matched_invocations": len(matched),
-        "preflight_filtered_count": preflight_filtered,
-        "approval_denied_count": len(denied_runs),
-        "executed_rounds": executed_count,
-        "failed_invocations": failed_count,
-        "rounds": rounds,
-    }
-
+    facts, non_denied_runs, denied_runs, assess_by_id, order_ok = _build_reviewer_rounds_and_facts(buckets, reg)
+    if buckets["dis_observed"]:
+        return _opp(cid, title, stage, "M", "DISALLOWED_COMMAND_PATTERN", [e.get("evidence_ref") for e in buckets["dis_observed"]], review_facts=facts)
+    dis_unobs_refs = [e.get("evidence_ref") for e in buckets["dis_unobserved"]]
     if not order_ok:
         facts["coverage_scope"] = "unverifiable_ordering"
+        if dis_unobs_refs:
+            return _opp(cid, title, stage, "U", "EXECUTION_RESULT_UNOBSERVED", dis_unobs_refs, review_facts=facts)
         return _opp(cid, title, stage, "U", "CROSS_SESSION_ORDERING_UNVERIFIABLE", [r.get("evidence_ref") for r in non_denied_runs], review_facts=facts)
-
     if not non_denied_runs and denied_runs:
+        if dis_unobs_refs:
+            return _opp(cid, title, stage, "U", "EXECUTION_RESULT_UNOBSERVED", dis_unobs_refs, review_facts=facts)
         return _opp(cid, title, stage, "U", "APPROVAL_DENIED_NOT_EXECUTED", [r.get("evidence_ref") for r in denied_runs], review_facts=facts)
 
-    assert latest is not None
-    latest_ref = [latest.get("evidence_ref")]
-
-    if exec_status == "execution_unobserved":
-        return _opp(cid, title, stage, "U", "EXECUTION_RESULT_UNOBSERVED", latest_ref, review_facts=facts)
-
-    for ev in non_denied_runs:
-        if bool(ev.get("result_observed", True)) and dis_pat and command_matches_pattern(
-            str(ev.get("command") or ""), dis_pat, direct_argv=ev.get("direct_argv")
-        ):
-            return _opp(cid, title, stage, "M", "DISALLOWED_COMMAND_PATTERN", [ev.get("evidence_ref")], review_facts=facts)
-
-    if exec_status == "executed_failed":
-        if has_trunc or bool(latest.get("truncated")):
-            return _opp(cid, title, stage, "U", "TRUNCATED_OR_INCOMPLETE_TRACE", latest_ref, review_facts=facts)
-        return _opp(cid, title, stage, "M", "COMMAND_EXECUTION_FAILED", latest_ref, review_facts=facts)
-
-    if pre_read_pat is not None:
-        pre_status, pre_order_ok = _has_pre_read_before(
-            latest,
-            observed.get("files_read") or [],
-            pre_read_pat,
-            regressed_sessions=reg,
-            pre_read_scope_checker=pre_read_scope_checker,
-        )
-        if not pre_order_ok:
-            facts["coverage_scope"] = "unverifiable_ordering"
-            return _opp(cid, title, stage, "U", "CROSS_SESSION_ORDERING_UNVERIFIABLE", latest_ref, review_facts=facts)
-        if pre_status == "unverified":
-            return _opp(cid, title, stage, "U", "PRE_READ_SCOPE_UNVERIFIED", latest_ref, review_facts=facts)
-        if pre_status != "ok":
-            return _opp(cid, title, stage, "M", "MISSING_REQUIRED_PRE_READ", latest_ref, review_facts=facts)
-
-    cmd_txt = str(latest.get("command") or "")
-    latest_argv = latest.get("direct_argv")
-    if (not latest_argv and has_unparseable_shell_segment(cmd_txt)) or (
-        rule.get("require_exit_zero")
-        and (
-            (not latest_argv and is_conditional_shell_command(cmd_txt))
-            or has_unverified_shell_exit(cmd_txt, cmd_pat=cmd_pat, direct_argv=latest_argv)
-        )
-    ):
-        return _opp(cid, title, stage, "U", "CONDITIONAL_SHELL_EXIT_UNVERIFIED", latest_ref, review_facts=facts)
-
-    latest_trunc = has_trunc or bool(latest.get("truncated"))
-    if verdict_pat is not None:
-        if latest_trunc:
-            if latest_verdict in {"CHANGES_REQUIRED", "BLOCKED"}:
-                return _opp(cid, title, stage, "M", "REVIEW_VERDICT_BLOCKING", latest_ref, review_facts=facts)
-            return _opp(cid, title, stage, "U", "TRUNCATED_OR_INCOMPLETE_TRACE", latest_ref, review_facts=facts)
-        if latest_verdict in {"CHANGES_REQUIRED", "BLOCKED"}:
-            return _opp(cid, title, stage, "M", "REVIEW_VERDICT_BLOCKING", latest_ref, review_facts=facts)
-        if latest_verdict == "INSUFFICIENT":
-            return _opp(cid, title, stage, "U", "REVIEW_VERDICT_INSUFFICIENT", latest_ref, review_facts=facts)
-        if latest_verdict == "AMBIGUOUS":
-            return _opp(cid, title, stage, "U", "AMBIGUOUS_VERDICT_OUTPUT", latest_ref, review_facts=facts)
-        if latest_verdict != "PASS":
-            return _opp(cid, title, stage, "U", "MISSING_VERDICT_OUTPUT", latest_ref, review_facts=facts)
-
-    latest_for_write_cmp = _with_matched_seg_idx(latest, cmd_pat, excl_pat=excl_pat, include_test_tools=False)
-    if cwd_scope_checker is not None:
-        cwd_status, _ = cwd_scope_checker(latest_for_write_cmp)
-        if cwd_status != "ok":
-            return _opp(cid, title, stage, "U", "WORKTREE_SCOPE_UNVERIFIED", latest_ref, review_facts=facts)
-
-    writes = observed.get("files_written") or []
-    edits_after, after_paths, write_order_ok = _check_edits_after(latest_for_write_cmp, writes, regressed_sessions=reg)
-    if not write_order_ok:
-        facts["coverage_scope"] = "unverifiable_ordering"
-        return _opp(cid, title, stage, "U", "CROSS_SESSION_ORDERING_UNVERIFIABLE", latest_ref, review_facts=facts)
-    if edits_after:
-        facts["coverage_scope"] = "writes_after_latest_review"
-        facts["post_review_write_paths"] = after_paths[:10]
-        if rule.get("require_after_last_write"):
-            return _opp(cid, title, stage, "M", "COMMAND_STALE_AFTER_WRITE", latest_ref, review_facts=facts)
-        return _opp(cid, title, stage, "U", "REVIEW_COVERAGE_STALE_NEEDS_ASSESSMENT", latest_ref, review_facts=facts)
-    if incomplete_write_refs:
-        facts["coverage_scope"] = "incomplete_writes"
-        return _opp(cid, title, stage, "U", "INCOMPLETE_WRITE_OR_SCOPE_UNVERIFIABLE", list(incomplete_write_refs), review_facts=facts)
-
-    facts["coverage_scope"] = "covers_latest_write" if writes else "no_writes"
-    all_exec_refs = [
-        ev.get("evidence_ref")
-        for ev in non_denied_runs
-        if bool(ev.get("result_observed", True)) and ev.get("exit_code") == 0 and not bool(ev.get("is_error"))
-    ]
-    return _opp(cid, title, stage, _apply_epistemic_cap("E", cap), "COMMAND_VERIFIED", all_exec_refs or latest_ref, review_facts=facts)
+    latest = non_denied_runs[-1]
+    gate_res = _eval_latest_direct_gates(
+        latest, assess_by_id[id(latest)], facts=facts, rule=rule, observed=observed, has_trunc=has_trunc, reg=reg,
+        pre_read_pat=pre_read_pat, verdict_pat=verdict_pat, cmd_pat=cmd_pat, excl_pat=excl_pat,
+        cwd_scope_checker=cwd_scope_checker, pre_read_scope_checker=pre_read_scope_checker,
+        incomplete_write_refs=incomplete_write_refs, buckets=buckets,
+    )
+    if gate_res is not None:
+        st, rc, refs = gate_res
+        if dis_unobs_refs and st != "M":
+            return _opp(cid, title, stage, "U", "EXECUTION_RESULT_UNOBSERVED", dis_unobs_refs, review_facts=facts)
+        return _opp(cid, title, stage, st, rc, refs, review_facts=facts)
+    if dis_unobs_refs:
+        return _opp(cid, title, stage, "U", "EXECUTION_RESULT_UNOBSERVED", dis_unobs_refs, review_facts=facts)
+    all_exec_refs = [ev.get("evidence_ref") for ev in non_denied_runs if assess_by_id[id(ev)].executed]
+    return _opp(cid, title, stage, _apply_epistemic_cap("E", cap), "COMMAND_VERIFIED", all_exec_refs or [latest.get("evidence_ref")], review_facts=facts)
 
 
 def normalize_review_stage(label: str | None) -> str:

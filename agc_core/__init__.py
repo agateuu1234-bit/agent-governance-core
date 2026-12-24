@@ -59,6 +59,16 @@ from .emit_redactor import (
     redact_text,
     redact_trace_payload,
 )
+from .reviewer_gate import (
+    CATEGORY_DIRECT,
+    CATEGORY_MALFORMED,
+    CATEGORY_NON_REVIEWER,
+    CATEGORY_PREFLIGHT,
+    CATEGORY_WRAPPER,
+    ReviewerAssessment,
+    assess_reviewer_event,
+    matches_disallowed_command,
+)
 from .scoped_eval import (
     ScopeContext,
     analyze_shell_command,
@@ -95,11 +105,17 @@ __version__ = "0.1.0"
 
 __all__ = [
     "ADVISORY_NOTE",
+    "CATEGORY_DIRECT",
+    "CATEGORY_MALFORMED",
+    "CATEGORY_NON_REVIEWER",
+    "CATEGORY_PREFLIGHT",
+    "CATEGORY_WRAPPER",
     "CHECKS_SCHEMA",
     "HARNESS_TOKENS",
     "IR_VERSION",
     "LOCKFILE_SCHEMA",
     "REPORT_SCHEMA",
+    "ReviewerAssessment",
     "STATE_SCHEMA",
     "SUPPORTED_ADAPTERS",
     "SUPPORTED_TRACE_FORMATS",
@@ -115,6 +131,7 @@ __all__ = [
     "analyze_shell_command",
     "analyze_trace",
     "analyze_work_package",
+    "assess_reviewer_event",
     "build_turn_alias_map",
     "canonical_turn_key",
     "check_entry_wiring",
@@ -140,6 +157,7 @@ __all__ = [
     "load_trace",
     "load_verifications_store",
     "locate_adapter",
+    "matches_disallowed_command",
     "meter_trace",
     "meter_work_package",
     "normalize_harness",

@@ -1275,11 +1275,15 @@ def eval_scoped_command_match(
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """Evaluate a command_match or reviewer_audit_match check under scoped completion rules."""
     rule = chk["evidence_rule"]
-    cmd_pat = re.compile(str(rule["command_regex"]))
-    cmd_evts = _matching_run_cmds(retained_events, cmd_pat)
     if rule.get("kind") == "reviewer_audit_match":
+        run_cmds = [
+            ev for ev in retained_events
+            if ev.get("event_type") != "governance_cli"
+            and ev.get("tool_name") == "run_command"
+            and (ev.get("command") or ev.get("direct_argv"))
+        ]
         opp = evaluate_reviewer_audit_sequence(
-            chk, cmd_evts, {**retained_observed, "files_written": scoped_writes}, has_trunc,
+            chk, run_cmds, {**retained_observed, "files_written": scoped_writes}, has_trunc,
             term_status=term_status, regressed_sessions=reg,
             cwd_scope_checker=lambda ev: check_cwd_scope(
                 scope_ctx, ev, scoped_writes,
@@ -1290,6 +1294,9 @@ def eval_scoped_command_match(
             incomplete_write_refs=incomplete_write_refs,
         )
         return opp, None
+
+    cmd_pat = re.compile(str(rule["command_regex"]))
+    cmd_evts = _matching_run_cmds(retained_events, cmd_pat)
 
     excl_pat = re.compile(str(rule["exclude_command_regex"])) if rule.get("exclude_command_regex") else None
     cmd_evts = [
