@@ -1042,6 +1042,212 @@ class AgcCoreTests(unittest.TestCase):
         self.assertIn("static cache marker", skill_doc)
         self.assertIn("Recovery Precedence", skill_doc)
 
+    def test_external_skill_root_skips_escaping_top_level_symlinks_without_weakening_security(self) -> None:
+        gov_root = self.tmp / "gov_root"
+        gov_eq = gov_root / "skills" / "engineering-quality"
+        gov_eq.mkdir(parents=True)
+        (gov_eq / "SKILL.md").write_text(
+            "---\nname: engineering-quality\ndescription: Registered gov skill.\n---\n# Gov EQ\n",
+            encoding="utf-8",
+        )
+
+        outside_root = self.tmp / "outside_root"
+        outside_sk = outside_root / "outside-skill"
+        outside_sk.mkdir(parents=True)
+        (outside_sk / "SKILL.md").write_text(
+            "---\nname: outside-skill\ndescription: Outside secret skill.\n---\n# Outside\n",
+            encoding="utf-8",
+        )
+
+        # Configure external auto-discovered root + explicit gov skill in catalog.json.
+        (self.ext / "real-ext").mkdir(parents=True)
+        (self.ext / "real-ext" / "SKILL.md").write_text(
+            "---\nname: real-ext\ndescription: Real external skill.\n---\n# Real Ext\n",
+            encoding="utf-8",
+        )
+        inner_target = self.ext / "nested" / "inner-skill"
+        inner_target.mkdir(parents=True)
+        (inner_target / "SKILL.md").write_text(
+            "---\nname: inner-skill\ndescription: Internal symlinked skill.\n---\n# Inner\n",
+            encoding="utf-8",
+        )
+        (self.ext / "inner-alias").symlink_to(Path("nested") / "inner-skill")
+        (self.ext / "outside-skill").symlink_to(outside_sk)
+        (self.ext / "engineering-quality").symlink_to(gov_eq)
+        (self.ext / "dangling-ext").symlink_to(outside_root / "missing-dir")
+        (self.ext / "dangling-inner").symlink_to(Path("nested") / "missing-inner")
+        (self.ext / "loop-a").symlink_to(self.ext / "loop-b")
+        (self.ext / "loop-b").symlink_to(self.ext / "loop-a")
+
+        locked_parent = self.tmp / "locked_outside"
+        locked_target = locked_parent / "secret-skill"
+        locked_target.mkdir(parents=True)
+        (locked_target / "SKILL.md").write_text(
+            "---\nname: secret-skill\ndescription: Locked outside.\n---\n",
+            encoding="utf-8",
+        )
+        (self.ext / "locked-ext").symlink_to(locked_target)
+
+        self._edit_catalog(lambda c: (
+            c.__setitem__("skills", [{
+                "name": "engineering-quality",
+                "source_root": "gov",
+                "rel_path": "skills/engineering-quality/SKILL.md",
+            }]),
+            c["skill_roots"].append({"source_root": "agents_skills", "subdir": "."}),
+        ))
+        base_args = [
+            "--library", str(self.lib),
+            "--source-root", f"gov={gov_root}",
+            "--source-root", f"agents_skills={self.ext}",
+        ]
+
+        # 1. External root skips top-level escaping/dangling/looping symlinks (even when external target is chmod 000).
+        if os.geteuid() != 0:
+            locked_parent.chmod(0o000)
+        try:
+            c_disc, o_disc, _ = _run_cli([*base_args, "discover"])
+        finally:
+            if os.geteuid() != 0:
+                locked_parent.chmod(0o755)
+        self.assertEqual(c_disc, 0, o_disc)
+        self.assertEqual(o_disc["status"], "DISCOVERED")
+        by_name = {s["name"]: s for s in o_disc["skills"]}
+        self.assertIn("real-ext", by_name)
+        self.assertEqual(by_name["real-ext"]["source_root"], "agents_skills")
+        self.assertIn("inner-skill", by_name)
+        self.assertEqual(by_name["inner-skill"]["source_root"], "agents_skills")
+        self.assertIn("engineering-quality", by_name)
+        self.assertEqual(by_name["engineering-quality"]["source_root"], "gov")
+        for skipped in ("outside-skill", "dangling-ext", "dangling-inner", "loop-a", "loop-b", "locked-ext", "secret-skill"):
+            self.assertNotIn(skipped, by_name)
+
+        # 1b. Python 3.11/3.12 compatibility: RuntimeError symlink loops on either strict=False or strict=True are skipped.
+        orig_resolve = Path.resolve
+        loop_a_path = self.ext / "loop-a"
+        for trigger_strict in (False, True):
+            def _fake_resolve_loop(p_obj: Path, strict: bool = False, _ts=trigger_strict):
+                if p_obj == loop_a_path and strict is _ts:
+                    raise RuntimeError(f"Symlink loop from {p_obj}")
+                return orig_resolve(p_obj, strict=strict)
+
+            with mock.patch.object(Path, "resolve", autospec=True, side_effect=_fake_resolve_loop):
+                c_rt, o_rt, _ = _run_cli([*base_args, "discover"])
+            self.assertEqual(c_rt, 0, o_rt)
+            rt_names = {s["name"] for s in o_rt["skills"]}
+            self.assertIn("real-ext", rt_names)
+            self.assertNotIn("loop-a", rt_names)
+
+        # 1c. Security fail-closed on external top-level entry lstat and internal symlink strict resolution (EPERM/EACCES/EIO).
+        orig_lstat = os.lstat
+        real_ext_entry = (self.ext / "real-ext").resolve()
+        inner_alias_entry = self.ext / "inner-alias"
+        err_cases = (
+            (PermissionError, errno.EPERM, "Operation not permitted", "PERMISSION_DENIED"),
+            (PermissionError, errno.EACCES, "Permission denied", "PERMISSION_DENIED"),
+            (OSError, errno.EIO, "Input/output error", "IO_ERROR"),
+        )
+        for exc_cls, err_no, err_msg, expected_reason in err_cases:
+            def _fake_ext_lstat(p, *args, _t=real_ext_entry, _cls=exc_cls, _e=err_no, _m=err_msg, **kwargs):
+                if os.path.abspath(os.fspath(p)) == str(_t):
+                    raise _cls(_e, _m, str(p))
+                return orig_lstat(p, *args, **kwargs)
+
+            with mock.patch("os.lstat", side_effect=_fake_ext_lstat):
+                c_ls, o_ls, _ = _run_cli([*base_args, "discover"])
+            self.assertEqual((c_ls, o_ls["reason"]), (1, expected_reason))
+
+            def _fake_inner_strict(p_obj: Path, strict: bool = False, _t=inner_alias_entry, _cls=exc_cls, _e=err_no, _m=err_msg):
+                if p_obj == _t and strict:
+                    raise _cls(_e, _m, str(p_obj))
+                return orig_resolve(p_obj, strict=strict)
+
+            with mock.patch.object(Path, "resolve", autospec=True, side_effect=_fake_inner_strict):
+                c_sr, o_sr, _ = _run_cli([*base_args, "discover"])
+            self.assertEqual((c_sr, o_sr["reason"]), (1, expected_reason))
+
+        if os.geteuid() != 0:
+            inner_locked_parent = self.ext / "nested_locked"
+            inner_locked_sub = inner_locked_parent / "sub"
+            inner_locked_sub.mkdir(parents=True)
+            (inner_locked_sub / "SKILL.md").write_text("---\nname: inner-locked\n---\n", encoding="utf-8")
+            inner_locked_link = self.ext / "inner-locked-link"
+            inner_locked_link.symlink_to(Path("nested_locked") / "sub")
+            try:
+                inner_locked_parent.chmod(0o000)
+                c_il, o_il, _ = _run_cli([*base_args, "discover"])
+                self.assertEqual((c_il, o_il["reason"]), (1, "PERMISSION_DENIED"))
+            finally:
+                inner_locked_parent.chmod(0o755)
+                inner_locked_link.unlink()
+                shutil.rmtree(inner_locked_parent)
+
+        # 2a. Security non-regression: top-level escaping directory symlink in library/skills MUST still fail closed.
+        lib_escape = self.lib / "skills" / "lib-escape"
+        lib_escape.symlink_to(outside_sk)
+        try:
+            c_lib, o_lib, _ = _run_cli([*base_args, "discover"])
+            self.assertEqual(c_lib, 1)
+            self.assertEqual(o_lib["reason"], "PATH_TRAVERSAL_BLOCKED")
+        finally:
+            lib_escape.unlink()
+
+        # 2b. Security non-regression: real dir in external root with escaping SKILL.md symlink MUST still fail closed.
+        sneaky_dir = self.ext / "sneaky-real"
+        sneaky_dir.mkdir()
+        (sneaky_dir / "SKILL.md").symlink_to(outside_sk / "SKILL.md")
+        try:
+            c_md, o_md, _ = _run_cli([*base_args, "discover"])
+            self.assertEqual(c_md, 1)
+            self.assertEqual(o_md["reason"], "PATH_TRAVERSAL_BLOCKED")
+        finally:
+            shutil.rmtree(sneaky_dir)
+
+        # 2c. Security non-regression: internal top-level symlink whose SKILL.md escapes MUST still fail closed.
+        sneaky_inner = self.ext / "nested" / "sneaky-inner"
+        sneaky_inner.mkdir(parents=True)
+        (sneaky_inner / "SKILL.md").symlink_to(outside_sk / "SKILL.md")
+        sneaky_alias = self.ext / "sneaky-inner-alias"
+        sneaky_alias.symlink_to(Path("nested") / "sneaky-inner")
+        try:
+            c_in, o_in, _ = _run_cli([*base_args, "discover"])
+            self.assertEqual(c_in, 1)
+            self.assertEqual(o_in["reason"], "PATH_TRAVERSAL_BLOCKED")
+        finally:
+            sneaky_alias.unlink()
+            shutil.rmtree(sneaky_inner)
+
+        # 2d. Security non-regression: explicit catalog.json skills[] and workflows[] escaping symlinks MUST still fail closed.
+        gov_escape = gov_root / "skills" / "gov-escape"
+        gov_escape.symlink_to(outside_sk)
+        orig_cat = (self.lib / "catalog.json").read_text(encoding="utf-8")
+        try:
+            self._edit_catalog(lambda c: c["skills"].append({
+                "name": "gov-escape",
+                "source_root": "gov",
+                "rel_path": "skills/gov-escape/SKILL.md",
+            }))
+            c_cat_sk, o_cat_sk, _ = _run_cli([*base_args, "discover"])
+            self.assertEqual(c_cat_sk, 1)
+            self.assertEqual(o_cat_sk["reason"], "PATH_TRAVERSAL_BLOCKED")
+
+            (self.lib / "catalog.json").write_text(orig_cat, encoding="utf-8")
+            self._edit_catalog(lambda c: c["workflows"].append({
+                "name": "gov-wf-escape",
+                "kind": "domain-workflow",
+                "domains": ["escape"],
+                "work_classes": ["non-development"],
+                "required_skills": [],
+                "source_root": "gov",
+                "rel_path": "skills/gov-escape/SKILL.md",
+            }))
+            c_cat_wf, o_cat_wf, _ = _run_cli([*base_args, "discover"])
+            self.assertEqual(c_cat_wf, 1)
+            self.assertEqual(o_cat_wf["reason"], "PATH_TRAVERSAL_BLOCKED")
+        finally:
+            (self.lib / "catalog.json").write_text(orig_cat, encoding="utf-8")
+            gov_escape.unlink()
+
 
 if __name__ == "__main__":
     unittest.main()

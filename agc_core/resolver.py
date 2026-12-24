@@ -445,6 +445,29 @@ def _build_skill_entry(
     return entry
 
 
+def _should_skip_external_symlink_entry(entry: Path, root_res: Path, src: str, subdir: str) -> bool:
+    """Skip top-level escaping, dangling, or cyclic symlinks in non-library skill roots before traversal."""
+    if src == "library":
+        return False
+    lst = _stat_result(entry, follow_symlinks=False, source_root=src, subdir=subdir)
+    if lst is None:
+        return True
+    if not stat.S_ISLNK(lst.st_mode):
+        return False
+    try:
+        resolved = entry.resolve(strict=False)
+        if not resolved.is_relative_to(root_res):
+            return True
+        strict_resolved = entry.resolve(strict=True)
+    except RuntimeError:
+        return True
+    except OSError as exc:
+        if exc.errno in _MISSING_PATH_ERRNOS or exc.errno == errno.ELOOP:
+            return True
+        _raise_os_error(entry, exc, source_root=src, subdir=subdir)
+    return not strict_resolved.is_relative_to(root_res)
+
+
 def _scan_skill_root(
     roots: dict[str, Path],
     sr: Any,
@@ -466,6 +489,8 @@ def _scan_skill_root(
         _raise_os_error(base, exc, source_root=src, subdir=sr["subdir"])
     for entry in entries:
         if entry.name.startswith("."):
+            continue
+        if _should_skip_external_symlink_entry(entry, root_res, src, sr["subdir"]):
             continue
         st = _stat_result(entry, follow_symlinks=True, source_root=src, subdir=sr["subdir"])
         if st is None or not stat.S_ISDIR(st.st_mode):
