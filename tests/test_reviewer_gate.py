@@ -264,8 +264,23 @@ class TestWrapperAndUnverifiedShell(unittest.TestCase):
             ("if omp --print; then true; fi", 0, True, CATEGORY_DIRECT),
             ("if time -p omp --print; then true; fi", 0, True, CATEGORY_DIRECT),
             ('echo "$(omp --print)"', 0, True, CATEGORY_DIRECT),
+            ("omp --print>out.txt", 0, True, CATEGORY_DIRECT),
+            ("omp --print> out.txt", 0, True, CATEGORY_DIRECT),
+            ('omp --print>"my out.txt"', 0, True, CATEGORY_DIRECT),
+            ("omp --print&>out.txt", 0, True, CATEGORY_DIRECT),
+            ("&>out.txt omp --print", 0, True, CATEGORY_DIRECT),
+            ("omp --print 2>err.txt", 0, True, CATEGORY_DIRECT),
+            ("env -S 'omp --print'", 0, True, CATEGORY_DIRECT),
+            ("env --split-string='omp --print'", 0, True, CATEGORY_DIRECT),
+            ("env -iS 'FOO=1 omp --print'", 0, True, CATEGORY_DIRECT),
+            ("env -S './run_review.sh'", 0, True, CATEGORY_WRAPPER),
             ("omp --print 'unclosed", 2, False, CATEGORY_MALFORMED),
             ('REVIEW_DIR="/tmp/my reviews" omp --print \'unclosed', 2, False, CATEGORY_MALFORMED),
+            ("python3 scripts/review.py 'unclosed", 2, False, CATEGORY_MALFORMED),
+            ("python3 -u scripts/review.py 'unclosed", 2, False, CATEGORY_MALFORMED),
+            ("bash -c 'omp --print", 2, False, CATEGORY_MALFORMED),
+            ("timeout 5 bash -c 'omp --print", 2, False, CATEGORY_MALFORMED),
+            ("env -S 'omp --print", 2, False, CATEGORY_MALFORMED),
         ]
         for cmd, ec, exp_attempt, exp_cat in cases:
             ev = _ev(1, command=cmd, exit_code=ec, command_output_preview="Verdict: PASS")
@@ -273,6 +288,38 @@ class TestWrapperAndUnverifiedShell(unittest.TestCase):
             self.assertEqual((a.category, a.shell_unverified, a.attempt, a.executed, a.verdict_verified), (exp_cat, True, exp_attempt, False, False), cmd)
             opp = _by_id(analyze_trace(_trace([ev]), checks=chk))["rev"]
             self.assertEqual((opp["status"], opp["reason_code"]), ("U", "CONDITIONAL_SHELL_EXIT_UNVERIFIED"), cmd)
+
+        # Direct-argv env -S / --split-string & later-than-clean-PASS guard regressions (Pre-PR R1 #1-#3)
+        for argv in (["env", "-S", "omp --print"], ["env", "--split-string=omp --print"]):
+            ev_a = _ev(1, direct_argv=argv, command="", exit_code=0, command_output_preview="Verdict: PASS")
+            a = assess_reviewer_event(ev_a, verdict_fn=extract_review_verdict)
+            self.assertEqual((a.category, a.shell_unverified, a.executed), (CATEGORY_DIRECT, True, False), argv)
+            opp_a = _by_id(analyze_trace(_trace([ev_a]), checks=chk))["rev"]
+            self.assertEqual((opp_a["status"], opp_a["reason_code"]), ("U", "CONDITIONAL_SHELL_EXIT_UNVERIFIED"), argv)
+
+        for later_cmd in (
+            "python3 scripts/review.py 'unclosed",
+            "bash -c 'omp --print",
+            "omp --print>out.txt",
+            "omp --print> out.txt",
+            "env -S 'omp --print'",
+            "env --split-string='omp --print'",
+        ):
+            direct_evts = [
+                _ev(1, ts="2026-12-24T10:00:00Z", command="omp --print", exit_code=0, command_output_preview="Verdict: PASS"),
+                _ev(2, ts="2026-12-24T10:01:00Z", command=later_cmd, exit_code=0, command_output_preview="Verdict: PASS"),
+            ]
+            d_opp = evaluate_reviewer_audit_sequence(chk["checks"][0], direct_evts, {"files_read": [], "files_written": [], "assistant_messages": []}, False)
+            self.assertEqual((d_opp["status"], d_opp["reason_code"]), ("U", "CONDITIONAL_SHELL_EXIT_UNVERIFIED"), f"later:{later_cmd}")
+
+        # Negative controls: quoted '>' remains clean direct PASS; malformed non-reviewer stays non_reviewer
+        a_qgt = assess_reviewer_event(_ev(1, command='omp --print "a>b"', exit_code=0, command_output_preview="Verdict: PASS"), verdict_fn=extract_review_verdict)
+        self.assertEqual((a_qgt.category, a_qgt.shell_unverified, a_qgt.executed, a_qgt.verdict_verified), (CATEGORY_DIRECT, False, True, True))
+        for neg_mal in ("bash -c 'echo omp --print", "python3 -c 'print(\"PASS\"", "bash -O review.sh 'unclosed", "time -p echo \"omp --print", "env -S 'echo omp --print'"):
+            a_nm = assess_reviewer_event(_ev(1, command=neg_mal, exit_code=2), verdict_fn=extract_review_verdict)
+            self.assertEqual(a_nm.category, CATEGORY_NON_REVIEWER, neg_mal)
+        # Disallow matching through env -S
+        self.assertTrue(matches_disallowed_command({"command": "env -S 'codex exec -s read-only'"}, re.compile(r"codex\s+exec\s+-s\s+read-only")))
 
 
 class TestDisallowedAndPrecedence(unittest.TestCase):
