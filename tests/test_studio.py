@@ -727,6 +727,89 @@ class StudioAcceptanceTests(unittest.TestCase):
             if proc.stderr is not None:
                 proc.stderr.close()
 
+    def test_06_external_skill_root_escaping_symlinks_skipped_and_security_preserved(self) -> None:
+        # Add an explicit gov skill plus escaping top-level symlinks (including a same-named gov symlink) into ext.
+        gov_dir = self.tmp / "gov_skills"
+        gov_eq = gov_dir / "engineering-quality"
+        gov_eq.mkdir(parents=True)
+        (gov_eq / "SKILL.md").write_text(
+            "---\nname: engineering-quality\ndescription: Registered gov skill.\n---\n# Gov EQ\n",
+            encoding="utf-8",
+        )
+        outside_sk = self.tmp / "outside_only" / "outside-skill"
+        outside_sk.mkdir(parents=True)
+        (outside_sk / "SKILL.md").write_text(
+            "---\nname: outside-skill\ndescription: Must stay hidden.\n---\n# Outside\n",
+            encoding="utf-8",
+        )
+        (self.ext / "outside-skill").symlink_to(outside_sk)
+        (self.ext / "engineering-quality").symlink_to(gov_eq)
+
+        cat_path = self.lib / "catalog.json"
+        cat_data = json.loads(cat_path.read_text(encoding="utf-8"))
+        cat_data["skills"] = [{
+            "name": "engineering-quality",
+            "source_root": "gov",
+            "rel_path": "engineering-quality/SKILL.md",
+        }]
+        cat_path.write_text(json.dumps(cat_data, indent=2) + "\n", encoding="utf-8")
+        self.config.source_specs.append(f"gov={gov_dir}")
+
+        # Studio overview and skills APIs succeed and skip escaping top-level external symlinks.
+        st_ov, ov = self._api("GET", "/api/overview")
+        self.assertEqual(st_ov, 200, ov)
+        self.assertEqual(ov["status"], "OK")
+        st_sk, sk_res = self._api("GET", "/api/skills")
+        self.assertEqual(st_sk, 200, sk_res)
+        by_name = {s["name"]: s for s in sk_res["skills"]}
+        self.assertIn("ext-tool", by_name)
+        self.assertEqual(by_name["ext-tool"]["source_root"], "ext")
+        self.assertIn("engineering-quality", by_name)
+        self.assertEqual(by_name["engineering-quality"]["source_root"], "gov")
+        self.assertNotIn("outside-skill", by_name)
+
+        # Escaping external symlink skill is never exposed to file browser endpoints.
+        st_nf, nf = self._api("GET", "/api/skills/outside-skill/files")
+        self.assertEqual(st_nf, 404)
+        self.assertEqual(nf["reason"], "SKILL_NOT_FOUND")
+
+        # Studio file browser APIs remain strictly fail-closed on traversal and symlink escape.
+        st_trav, trav = self._api("GET", "/api/skills/ext-tool/file?path=../../outside_only/outside-skill/SKILL.md")
+        self.assertEqual(st_trav, 403)
+        self.assertEqual(trav["reason"], "PATH_TRAVERSAL_BLOCKED")
+        ext_file_escape = self.ext / "ext-tool" / "escape.md"
+        ext_file_escape.symlink_to(outside_sk / "SKILL.md")
+        try:
+            st_fsym, fsym = self._api("GET", "/api/skills/ext-tool/files")
+            self.assertEqual(st_fsym, 403)
+            self.assertEqual(fsym["reason"], "UNSAFE_SYMLINK")
+            st_fread, fread = self._api("GET", "/api/skills/ext-tool/file?path=escape.md")
+            self.assertEqual(st_fread, 403)
+            self.assertEqual(fread["reason"], "UNSAFE_SYMLINK")
+        finally:
+            ext_file_escape.unlink()
+
+        # Library top-level escaping symlink MUST still fail closed with 403 PATH_TRAVERSAL_BLOCKED.
+        lib_escape = self.lib / "skills" / "lib-escape"
+        lib_escape.symlink_to(outside_sk)
+        try:
+            st_lib_ov, lib_ov = self._api("GET", "/api/overview")
+            self.assertEqual(st_lib_ov, 403)
+            self.assertEqual(lib_ov["reason"], "PATH_TRAVERSAL_BLOCKED")
+        finally:
+            lib_escape.unlink()
+
+        # External real dir with escaping SKILL.md file symlink MUST still fail closed with 403 PATH_TRAVERSAL_BLOCKED.
+        ext_sneaky = self.ext / "sneaky-real"
+        ext_sneaky.mkdir()
+        (ext_sneaky / "SKILL.md").symlink_to(outside_sk / "SKILL.md")
+        try:
+            st_ext_ov, ext_ov = self._api("GET", "/api/overview")
+            self.assertEqual(st_ext_ov, 403)
+            self.assertEqual(ext_ov["reason"], "PATH_TRAVERSAL_BLOCKED")
+        finally:
+            shutil.rmtree(ext_sneaky)
+
 
 if __name__ == "__main__":
     unittest.main()
