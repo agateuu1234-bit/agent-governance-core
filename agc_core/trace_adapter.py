@@ -285,6 +285,7 @@ def _make_event(
     command: str | None = None,
     direct_argv: list[str] | None = None,
     cwd: str | None = None,
+    cwd_invalid: bool = False,
     result_timestamp_utc: str | None = None,
     bypass_sandbox: bool | None = None,
     exit_code: int | None = None,
@@ -308,7 +309,7 @@ def _make_event(
         "harness": harness,
         "timestamp_utc": ts,
         "result_timestamp_utc": result_timestamp_utc,
-        "cwd": cwd,
+        "cwd": None if cwd_invalid else cwd,
         "event_type": event_type,
         "evidence_ref": {"source_label": source_label, "session_id": eff_sid, "line_number": line_number, "step_index": step_index},
         "truncated": truncated,
@@ -336,6 +337,8 @@ def _make_event(
         ev["start_timestamp_observed"] = False
     if completion_only:
         ev["completion_only"] = True
+    if cwd_invalid:
+        ev["cwd_invalid"] = True
     return ev
 
 
@@ -397,6 +400,73 @@ def _pair_transcript_tool_results(
     return paired
 
 
+_ITEM_CWD_KEYS = ("cwd", "workdir", "working_directory")
+_TOOL_ARG_CWD_KEYS = ("Cwd", "cwd", "workdir", "working_directory")
+_ROLLOUT_ARG_CWD_KEYS = ("workdir", "cwd", "working_directory")
+
+
+def _extract_cwd_field(mapping: dict[str, Any], keys: tuple[str, ...]) -> tuple[str | None, bool, bool]:
+    """Extract an optional CWD key without swallowing present-but-invalid values into fallback."""
+    found: str | None = None
+    for key in keys:
+        if key not in mapping or mapping[key] is None:
+            continue
+        val = mapping[key]
+        if isinstance(val, str) and val.strip():
+            stripped = val.strip()
+            if found is None:
+                found = stripped
+            elif found != stripped:
+                return None, True, True
+        else:
+            return None, True, True
+    return (found, True, False) if found is not None else (None, False, False)
+
+
+def _resolve_ingested_cwd(
+    fallback_cwd: str | None,
+    fallback_invalid: bool,
+    *sources: tuple[dict[str, Any] | None, tuple[str, ...]],
+) -> tuple[str | None, bool]:
+    """Resolve effective (cwd, cwd_invalid) across ordered native-record sources without permissive fallback."""
+    for mapping, keys in sources:
+        if not isinstance(mapping, dict):
+            continue
+        val, present, invalid = _extract_cwd_field(mapping, keys)
+        if present:
+            return (None, True) if invalid else (val, False)
+    return (None, True) if fallback_invalid else (fallback_cwd, False)
+
+
+def _resolve_explicit_and_effective_cwd(
+    mapping: dict[str, Any],
+    keys: tuple[str, ...],
+    fallback_cwd: str | None,
+    fallback_invalid: bool,
+) -> tuple[str | None, bool, str | None, bool]:
+    """Return (explicit_cwd, explicit_invalid, eff_cwd, eff_invalid) in one pass."""
+    val, present, invalid = _extract_cwd_field(mapping, keys)
+    if present:
+        return (None, True, None, True) if invalid else (val, False, val, False)
+    return (None, False, None, True) if fallback_invalid else (None, False, fallback_cwd, False)
+
+
+def _resolve_exec_completed_cwd(
+    item_obj: dict[str, Any],
+    started: dict[str, Any] | None,
+    rec: dict[str, Any],
+) -> tuple[str | None, bool]:
+    val, present, invalid = _extract_cwd_field(item_obj, _ITEM_CWD_KEYS)
+    if present:
+        return (None, True) if invalid else (val, False)
+    if isinstance(started, dict):
+        if started.get("cwd_invalid"):
+            return None, True
+        if started.get("cwd") is not None:
+            return str(started["cwd"]), False
+    return _resolve_ingested_cwd(None, False, (rec, ("cwd",)))
+
+
 def _build_tool_event(
     seq: int,
     *,
@@ -414,6 +484,7 @@ def _build_tool_event(
     ev_truncated: bool,
     session_id: str | None = None,
     cwd: str | None = None,
+    cwd_invalid: bool = False,
     result_timestamp_utc: str | None = None,
 ) -> tuple[dict[str, Any], str | None]:
     tool_name = _normalize_tool_name(raw_name)
@@ -421,7 +492,7 @@ def _build_tool_event(
     target_path = _extract_target_path(tool_name, args)
     command = str(args.get("CommandLine") or args.get("command") or "") or None if tool_name == "run_command" else None
     bypass = args.get("BypassSandbox") if isinstance(args.get("BypassSandbox"), bool) else None
-    ev_cwd = cwd or _nonempty_str(args, "Cwd") or _nonempty_str(args, "cwd")
+    ev_cwd, ev_cwd_inv = _resolve_ingested_cwd(cwd, cwd_invalid, (args, _TOOL_ARG_CWD_KEYS))
 
     is_agc = tool_name == "run_command" and _is_agc_command(command)
     agc_payload, agc_trunc = _extract_json_payload(content, truncated=ev_truncated) if is_agc else (None, False)
@@ -443,6 +514,7 @@ def _build_tool_event(
         ts=ts,
         result_timestamp_utc=result_timestamp_utc,
         cwd=ev_cwd,
+        cwd_invalid=ev_cwd_inv,
         event_type="governance_cli" if is_agc else "tool_call",
         truncated=ev_truncated or agc_trunc,
         tool_name=tool_name,
@@ -471,6 +543,7 @@ def _build_transcript_tool_event(
     step_index: Any,
     ts: str | None,
     rec_cwd: str | None,
+    rec_cwd_invalid: bool = False,
     rec_truncated: bool,
     k: int,
     raw_tc: dict[str, Any],
@@ -491,6 +564,7 @@ def _build_transcript_tool_event(
         ts=ts,
         result_timestamp_utc=res_ts,
         cwd=rec_cwd,
+        cwd_invalid=rec_cwd_invalid,
         raw_name=str(raw_tc.get("name", "")) or None,
         raw_args=raw_tc.get("args"),
         call_id=str(raw_tc.get("id") or f"step-{step_index}-tc-{k}"),
@@ -577,6 +651,7 @@ def _handle_transcript_planner_turn(
     source_label: str,
     ts: str | None,
     rec_cwd: str | None,
+    rec_cwd_invalid: bool = False,
     rec_truncated: bool,
     planner_turn_idx: int,
 ) -> tuple[int, str | None, bool, bool, bool]:
@@ -596,7 +671,7 @@ def _handle_transcript_planner_turn(
             seq += 1
             events.append(_make_event(
                 seq, source_label=source_label, line_number=line_no, step_index=step_index,
-                ts=ts, cwd=rec_cwd, event_type="assistant_message", truncated=rec_truncated,
+                ts=ts, cwd=rec_cwd, cwd_invalid=rec_cwd_invalid, event_type="assistant_message", truncated=rec_truncated,
                 is_error=is_err, text_preview=_truncate_preview(content),
             ))
         closed_ok = (not is_err) and (bool(content) or st_upper == "DONE")
@@ -617,7 +692,7 @@ def _handle_transcript_planner_turn(
         seq += 1
         ev, found_ver, gen_line = _build_transcript_tool_event(
             seq, source_label=source_label, planner_line=line_no, step_index=step_index,
-            ts=ts, rec_cwd=rec_cwd, rec_truncated=rec_truncated, k=k,
+            ts=ts, rec_cwd=rec_cwd, rec_cwd_invalid=rec_cwd_invalid, rec_truncated=rec_truncated, k=k,
             raw_tc=raw_tc, paired_generics=paired_generics,
         )
         if gen_line is not None and isinstance(ev.get("call_id"), str):
@@ -648,7 +723,7 @@ def _parse_agy_transcript(
         rtype = str(rec.get("type", ""))
         step_index = rec.get("step_index")
         ts = rec.get("created_at")
-        rec_cwd = _nonempty_str(rec, "cwd")
+        rec_cwd, rec_cwd_inv = _resolve_ingested_cwd(None, False, (rec, ("cwd",)))
         rec_truncated = isinstance(rec.get("truncated_fields"), list) and len(rec["truncated_fields"]) > 0
         truncated_records += int(rec_truncated)
 
@@ -658,7 +733,7 @@ def _parse_agy_transcript(
             seq += 1
             events.append(_make_event(
                 seq, source_label=source_label, line_number=line_no, step_index=step_index,
-                ts=ts, cwd=rec_cwd, event_type="user_input", truncated=rec_truncated,
+                ts=ts, cwd=rec_cwd, cwd_invalid=rec_cwd_inv, event_type="user_input", truncated=rec_truncated,
                 text_preview=_truncate_preview(str(rec.get("content", ""))),
             ))
         elif rtype == "CHECKPOINT":
@@ -666,7 +741,7 @@ def _parse_agy_transcript(
             seq += 1
             events.append(_make_event(
                 seq, source_label=source_label, line_number=line_no, step_index=step_index,
-                ts=ts, cwd=rec_cwd, event_type="system_note", raw_tool_name="CHECKPOINT",
+                ts=ts, cwd=rec_cwd, cwd_invalid=rec_cwd_inv, event_type="system_note", raw_tool_name="CHECKPOINT",
                 truncated=rec_truncated, text_preview="CHECKPOINT",
             ))
             _maybe_record_transcript_usage(
@@ -691,7 +766,7 @@ def _parse_agy_transcript(
             seq, found_ver, closed_ok, is_err, last_planner_unpaired = _handle_transcript_planner_turn(
                 events, turn_lifecycle, paired_generic_call_ids, records,
                 idx=idx, line_no=line_no, rec=rec, seq=seq, source_label=source_label,
-                ts=ts, rec_cwd=rec_cwd, rec_truncated=rec_truncated, planner_turn_idx=planner_turn_idx,
+                ts=ts, rec_cwd=rec_cwd, rec_cwd_invalid=rec_cwd_inv, rec_truncated=rec_truncated, planner_turn_idx=planner_turn_idx,
             )
             gov_version = found_ver or gov_version
             last_planner_closed_ok = closed_ok
@@ -729,6 +804,7 @@ def _append_stream_result_events(
     step_index: Any,
     ts: str | None,
     cwd: str | None,
+    cwd_invalid: bool = False,
     rec: dict[str, Any],
 ) -> tuple[int, str]:
     res_status = str(rec.get("status", "")).upper()
@@ -739,13 +815,13 @@ def _append_stream_result_events(
         seq += 1
         events.append(_make_event(
             seq, source_label=source_label, session_id=session_id, line_number=line_no,
-            step_index=step_index, ts=ts, cwd=cwd, event_type="assistant_message",
+            step_index=step_index, ts=ts, cwd=cwd, cwd_invalid=cwd_invalid, event_type="assistant_message",
             is_error=is_err, text_preview=_truncate_preview(response_text),
         ))
     seq += 1
     events.append(_make_event(
         seq, source_label=source_label, session_id=session_id, line_number=line_no,
-        step_index=step_index, ts=ts, cwd=cwd, event_type="session_end", is_error=is_err,
+        step_index=step_index, ts=ts, cwd=cwd, cwd_invalid=cwd_invalid, event_type="session_end", is_error=is_err,
     ))
     return seq, terminal_status
 
@@ -762,6 +838,7 @@ def _handle_stream_tool_update(
     source_label: str,
     native_session_id: str | None,
     cwd: str | None,
+    cwd_invalid: bool = False,
     ev_truncated: bool,
 ) -> tuple[int, str | None]:
     active_sid = native_session_id or _PENDING_SESSION_ID
@@ -781,10 +858,11 @@ def _handle_stream_tool_update(
     seq += 1
     err_msg = str(rec.get("error") or "")
     cid = str(rec.get("call_id") or f"line-{line_no}")
+    step_cwd, step_cwd_inv = _resolve_ingested_cwd(cwd, cwd_invalid, (rec, ("cwd",)))
     ev, found_ver = _build_tool_event(
         seq, source_label=source_label, session_id=native_session_id,
         line_number=line_no, step_index=step_index, ts=ts, result_timestamp_utc=ts,
-        cwd=_nonempty_str(rec, "cwd") or cwd, raw_name=raw_name, raw_args=rec.get("parameters"),
+        cwd=step_cwd, cwd_invalid=step_cwd_inv, raw_name=raw_name, raw_args=rec.get("parameters"),
         call_id=cid, content=str(rec.get("output_preview") or rec.get("content") or ""),
         error_text=err_msg, exit_code=opt_seq(rec.get("exit_code")),
         raw_failed=(str(rec.get("state", "")).upper() in {"ERROR", "FAILED"} or bool(err_msg)),
@@ -810,6 +888,7 @@ def _parse_agy_stream_json(
     seq = 0
     truncated_records = 0
     cwd: str | None = None
+    cwd_invalid = False
     model_name: str | None = None
     native_session_id: str | None = None
     gov_version = "unknown"
@@ -823,13 +902,13 @@ def _parse_agy_stream_json(
         truncated_records += int(ev_truncated)
 
         if rtype == "init":
-            cwd = _nonempty_str(rec, "cwd") or cwd
+            cwd, cwd_invalid = _resolve_ingested_cwd(cwd, cwd_invalid, (rec, ("cwd",)))
             model_name = _nonempty_str(rec, "model") or model_name
             native_session_id = _nonempty_str(rec, "conversation_id") or _nonempty_str(rec, "session_id") or native_session_id
             seq += 1
             events.append(_make_event(
                 seq, source_label=source_label, session_id=native_session_id,
-                line_number=line_no, step_index=step_index, ts=ts, cwd=cwd, event_type="session_start",
+                line_number=line_no, step_index=step_index, ts=ts, cwd=cwd, cwd_invalid=cwd_invalid, event_type="session_start",
             ))
             turn_lifecycle.append(build_lifecycle_event(
                 index=len(turn_lifecycle), line_number=line_no, seq=seq,
@@ -844,9 +923,10 @@ def _parse_agy_stream_json(
                     record_kind="terminal_summary", source_type="result.usage",
                     raw_usage=rec["usage"], timestamp_utc=ts, turn_index=opt_seq(rec.get("num_turns")),
                 ))
+            res_cwd, res_cwd_inv = _resolve_ingested_cwd(cwd, cwd_invalid, (rec, ("cwd",)))
             seq, terminal_status = _append_stream_result_events(
                 events, seq, source_label=source_label, session_id=native_session_id,
-                line_no=line_no, step_index=step_index, ts=ts, cwd=_nonempty_str(rec, "cwd") or cwd, rec=rec,
+                line_no=line_no, step_index=step_index, ts=ts, cwd=res_cwd, cwd_invalid=res_cwd_inv, rec=rec,
             )
             turn_lifecycle.append(build_lifecycle_event(
                 index=len(turn_lifecycle), line_number=line_no, seq=seq,
@@ -858,20 +938,22 @@ def _parse_agy_stream_json(
             seq, found_ver = _handle_stream_tool_update(
                 events, token_records, turn_lifecycle, seq=seq, rec=rec, line_no=line_no,
                 ts=ts, source_label=source_label, native_session_id=native_session_id,
-                cwd=cwd, ev_truncated=ev_truncated,
+                cwd=cwd, cwd_invalid=cwd_invalid, ev_truncated=ev_truncated,
             )
             gov_version = found_ver or gov_version
 
-    session = {
+    session: dict[str, Any] = {
         "session_id": native_session_id or _PENDING_SESSION_ID,
         "harness": "antigravity",
-        "cwd": cwd,
+        "cwd": None if cwd_invalid else cwd,
         "terminal_status": terminal_status,
         "model": model_name,
         "governance_version": gov_version,
         "has_truncated_output": truncated_records > 0 or any(e["truncated"] for e in events),
         "token_usage": {"status": "unknown"},
     }
+    if cwd_invalid:
+        session["cwd_invalid"] = True
     return {
         "session": session,
         "events": events,
@@ -1201,6 +1283,7 @@ def _emit_codex_command_events(
     raw_tool_name: str,
     raw_command: Any,
     cmd_cwd: str | None,
+    cmd_cwd_invalid: bool = False,
     parsed_cmd: Any,
     output_text: str,
     exit_code: int | None,
@@ -1234,6 +1317,7 @@ def _emit_codex_command_events(
         ts=ts,
         result_timestamp_utc=eff_res_ts,
         cwd=cmd_cwd,
+        cwd_invalid=cmd_cwd_invalid,
         event_type="governance_cli" if is_agc else "tool_call",
         truncated=ev_truncated or agc_trunc,
         tool_name="run_command",
@@ -1275,6 +1359,7 @@ def _emit_codex_command_events(
             ts=ts,
             result_timestamp_utc=eff_res_ts if read_obs else None,
             cwd=read_cwd,
+            cwd_invalid=cmd_cwd_invalid,
             event_type="tool_call",
             truncated=ev_truncated or unverified_shell,
             tool_name="read_file",
@@ -1347,6 +1432,7 @@ def _emit_codex_file_change_events(
     call_id: str,
     changes: Any,
     cwd: str | None,
+    cwd_invalid: bool = False,
     raw_failed: bool,
     result_observed: bool = True,
 ) -> tuple[int, bool]:
@@ -1365,6 +1451,7 @@ def _emit_codex_file_change_events(
             ts=ts,
             result_timestamp_utc=eff_res_ts,
             cwd=cwd,
+            cwd_invalid=cwd_invalid,
             event_type="tool_call",
             truncated=not result_observed,
             tool_name=tool,
@@ -1387,6 +1474,7 @@ def _emit_codex_file_change_events(
             ts=ts,
             result_timestamp_utc=None,
             cwd=cwd,
+            cwd_invalid=cwd_invalid,
             event_type="tool_call",
             truncated=True,
             tool_name="edit_file",
@@ -1423,12 +1511,15 @@ def _tag_rollout_cmd_dedup(
     turn_id: str | None,
     op_key: str | None,
     explicit_cwd: str | None,
+    explicit_cwd_invalid: bool = False,
     from_eof_pending: bool,
     concurrent_with_write: bool = False,
 ) -> None:
     events[cmd_idx]["_dedup_turn_id"] = turn_id
     events[cmd_idx]["_dedup_op_key"] = op_key
     events[cmd_idx]["_dedup_explicit_cwd"] = explicit_cwd
+    if explicit_cwd_invalid:
+        events[cmd_idx]["_dedup_explicit_cwd_invalid"] = True
     events[cmd_idx]["_from_eof_pending"] = from_eof_pending
     if concurrent_with_write:
         events[cmd_idx]["concurrent_with_write"] = True
@@ -1445,6 +1536,7 @@ def _tag_rollout_fc_dedup(
     call_id: str,
     turn_id: str | None,
     explicit_cwd: str | None,
+    explicit_cwd_invalid: bool = False,
     from_eof_pending: bool,
 ) -> None:
     for ev in events[start_idx:]:
@@ -1453,6 +1545,8 @@ def _tag_rollout_fc_dedup(
         ev["_dedup_fc_call_id"] = call_id
         ev["_dedup_turn_id"] = turn_id
         ev["_dedup_explicit_cwd"] = explicit_cwd
+        if explicit_cwd_invalid:
+            ev["_dedup_explicit_cwd_invalid"] = True
         ev["_from_eof_pending"] = from_eof_pending
 
 
@@ -1466,6 +1560,7 @@ def _emit_rollout_command_item(
     line_no: int,
     ts: str | None,
     cwd: str | None,
+    cwd_invalid: bool = False,
     turn_lifecycle: list[dict[str, Any]],
     turn_index: int | None,
     turn_id: str | None,
@@ -1474,8 +1569,9 @@ def _emit_rollout_command_item(
     status_str = str(item.get("status", "")).lower()
     ec = item.get("exit_code") if isinstance(item.get("exit_code"), int) else None
     cid = str(item.get("id") or f"line-{line_no}")
-    item_cwd = _nonempty_str(item, "cwd")
-    ev_cwd = item_cwd or cwd
+    item_cwd, item_cwd_inv, ev_cwd, ev_cwd_inv = _resolve_explicit_and_effective_cwd(
+        item, _ITEM_CWD_KEYS, cwd, cwd_invalid,
+    )
     op_counter[0] += 1
     op_key = f"ce-{op_counter[0]}"
     cmd_idx = len(events)
@@ -1484,12 +1580,15 @@ def _emit_rollout_command_item(
     seq, gov_ver = _emit_codex_command_events(
         events, seq, source_label=source_label, session_id=session_id, line_no=line_no,
         ts=item_start or ts, result_ts=ts, call_id=cid, raw_tool_name="CommandExecution",
-        raw_command=item.get("command"), cmd_cwd=ev_cwd, parsed_cmd=item.get("parsed_cmd"),
+        raw_command=item.get("command"), cmd_cwd=ev_cwd, cmd_cwd_invalid=ev_cwd_inv, parsed_cmd=item.get("parsed_cmd"),
         output_text=str(item.get("aggregated_output") or ""), exit_code=ec,
         raw_failed=(status_str == "failed"), result_observed=True, ev_truncated=False,
         start_timestamp_observed=ce_start_obs, completion_only=True,
     )
-    _tag_rollout_cmd_dedup(events, cmd_idx, turn_id=turn_id, op_key=op_key, explicit_cwd=item_cwd, from_eof_pending=False)
+    _tag_rollout_cmd_dedup(
+        events, cmd_idx, turn_id=turn_id, op_key=op_key,
+        explicit_cwd=item_cwd, explicit_cwd_invalid=item_cwd_inv, from_eof_pending=False,
+    )
     lc_entry = build_lifecycle_event(
         index=len(turn_lifecycle), line_number=line_no, seq=seq, session_id=session_id,
         harness="codex", kind="tool_result", timestamp_utc=ts, turn_index=turn_index,
@@ -1515,6 +1614,7 @@ def _handle_rollout_item_completed(
     line_no: int,
     ts: str | None,
     cwd: str | None,
+    cwd_invalid: bool = False,
     seen_subagents: set[str],
     turn_lifecycle: list[dict[str, Any]],
     turn_index: int | None,
@@ -1530,34 +1630,38 @@ def _handle_rollout_item_completed(
         text = _extract_codex_message_text(item)
         if text:
             seq += 1
-            events.append(_make_event(seq, source_label=source_label, session_id=session_id, harness="codex", line_number=line_no, step_index=None, ts=ts, cwd=cwd, event_type="user_input", text_preview=_truncate_preview(text)))
+            events.append(_make_event(seq, source_label=source_label, session_id=session_id, harness="codex", line_number=line_no, step_index=None, ts=ts, cwd=cwd, cwd_invalid=cwd_invalid, event_type="user_input", text_preview=_truncate_preview(text)))
     elif itype == "AgentMessage":
         text = _extract_codex_message_text(item)
         if text:
             seq += 1
-            events.append(_make_event(seq, source_label=source_label, session_id=session_id, harness="codex", line_number=line_no, step_index=None, ts=ts, cwd=cwd, event_type="assistant_message", text_preview=_truncate_preview(text)))
+            events.append(_make_event(seq, source_label=source_label, session_id=session_id, harness="codex", line_number=line_no, step_index=None, ts=ts, cwd=cwd, cwd_invalid=cwd_invalid, event_type="assistant_message", text_preview=_truncate_preview(text)))
     elif itype == "CommandExecution":
         if _cmd_has_potential_write(item.get("command")):
             write_epoch[0] += 1
         seq, gov_ver = _emit_rollout_command_item(
             events, seq, item=item, source_label=source_label, session_id=session_id,
-            line_no=line_no, ts=ts, cwd=cwd, turn_lifecycle=turn_lifecycle,
+            line_no=line_no, ts=ts, cwd=cwd, cwd_invalid=cwd_invalid, turn_lifecycle=turn_lifecycle,
             turn_index=turn_index, turn_id=turn_id, op_counter=op_counter,
         )
     elif itype == "FileChange":
         write_epoch[0] += 1
         cid = str(item.get("id") or f"line-{line_no}")
-        item_cwd = _nonempty_str(item, "cwd")
-        ev_cwd = item_cwd or cwd
+        item_cwd, item_cwd_inv, ev_cwd, ev_cwd_inv = _resolve_explicit_and_effective_cwd(
+            item, _ITEM_CWD_KEYS, cwd, cwd_invalid,
+        )
         op_counter[0] += 1
         fc_key = f"fc-{op_counter[0]}"
         fc_start = len(events)
         seq, has_unknown_fc = _emit_codex_file_change_events(
             events, seq, source_label=source_label, session_id=session_id, line_no=line_no,
-            ts=ts, result_ts=ts, call_id=cid, changes=item.get("changes"), cwd=ev_cwd,
+            ts=ts, result_ts=ts, call_id=cid, changes=item.get("changes"), cwd=ev_cwd, cwd_invalid=ev_cwd_inv,
             raw_failed=(str(item.get("status", "")).lower() == "failed"),
         )
-        _tag_rollout_fc_dedup(events, fc_start, kind="fc", op_key=fc_key, call_id=cid, turn_id=turn_id, explicit_cwd=item_cwd, from_eof_pending=False)
+        _tag_rollout_fc_dedup(
+            events, fc_start, kind="fc", op_key=fc_key, call_id=cid, turn_id=turn_id,
+            explicit_cwd=item_cwd, explicit_cwd_invalid=item_cwd_inv, from_eof_pending=False,
+        )
         fc_lc = build_lifecycle_event(
             index=len(turn_lifecycle), line_number=line_no, seq=seq, session_id=session_id,
             harness="codex", kind="tool_result", timestamp_utc=ts, turn_index=turn_index,
@@ -1568,7 +1672,7 @@ def _handle_rollout_item_completed(
     elif itype == "ContextCompaction":
         saw_compaction = True
         seq += 1
-        events.append(_make_event(seq, source_label=source_label, session_id=session_id, harness="codex", line_number=line_no, step_index=None, ts=ts, cwd=cwd, event_type="system_note", raw_tool_name="CHECKPOINT", text_preview="CHECKPOINT"))
+        events.append(_make_event(seq, source_label=source_label, session_id=session_id, harness="codex", line_number=line_no, step_index=None, ts=ts, cwd=cwd, cwd_invalid=cwd_invalid, event_type="system_note", raw_tool_name="CHECKPOINT", text_preview="CHECKPOINT"))
     elif itype == "SubAgentActivity":
         sub_key = str(item.get("agent_thread_id") or item.get("id") or f"line-{line_no}")
         call_id = str(item.get("id") or sub_key)
@@ -1578,7 +1682,7 @@ def _handle_rollout_item_completed(
             if item.get("agent_thread_id"):
                 prov["agent_thread_id"] = str(item["agent_thread_id"])
             seq += 1
-            events.append(_make_event(seq, source_label=source_label, session_id=session_id, harness="codex", line_number=line_no, step_index=None, ts=ts, result_timestamp_utc=ts, cwd=cwd, event_type="tool_call", tool_name="subagent", raw_tool_name="SubAgentActivity", call_id=call_id, actor_provenance=prov))
+            events.append(_make_event(seq, source_label=source_label, session_id=session_id, harness="codex", line_number=line_no, step_index=None, ts=ts, result_timestamp_utc=ts, cwd=cwd, cwd_invalid=cwd_invalid, event_type="tool_call", tool_name="subagent", raw_tool_name="SubAgentActivity", call_id=call_id, actor_provenance=prov))
         turn_lifecycle.append(build_lifecycle_event(
             index=len(turn_lifecycle), line_number=line_no, seq=seq if events else None, session_id=session_id,
             harness="codex", kind="tool_result", timestamp_utc=ts, turn_index=turn_index,
@@ -1599,6 +1703,7 @@ def _flush_rollout_apply_patch(
     session_id: str,
 ) -> tuple[int, str | None, bool]:
     line_no, ts, call_id, args, call_cwd = call["line_no"], call["ts"], call["call_id"], call["args"], call.get("cwd")
+    call_cwd_inv = bool(call.get("cwd_invalid"))
     ev_truncated = not result_observed
     patch_text = str(args.get("patch") or call.get("raw_input") or "")
     out_obj = None
@@ -1616,7 +1721,7 @@ def _flush_rollout_apply_patch(
         events.append(_make_event(
             seq, source_label=source_label, session_id=session_id, harness="codex",
             line_number=line_no, step_index=None, ts=ts, result_timestamp_utc=eff_res_ts,
-            cwd=call_cwd, event_type="tool_call", truncated=ev_truncated,
+            cwd=call_cwd, cwd_invalid=call_cwd_inv, event_type="tool_call", truncated=ev_truncated,
             result_observed=result_observed, tool_name=tool, raw_tool_name="apply_patch",
             call_id=call_id, target_path=target, is_error=raw_failed,
             error_class="command_failed" if raw_failed else "none",
@@ -1626,7 +1731,7 @@ def _flush_rollout_apply_patch(
         events.append(_make_event(
             seq, source_label=source_label, session_id=session_id, harness="codex",
             line_number=line_no, step_index=None, ts=ts, result_timestamp_utc=None,
-            cwd=call_cwd, event_type="tool_call", truncated=True, result_observed=False,
+            cwd=call_cwd, cwd_invalid=call_cwd_inv, event_type="tool_call", truncated=True, result_observed=False,
             tool_name="edit_file", raw_tool_name="apply_patch_unknown",
             call_id=f"{call_id}:unknown", target_path=None, is_error=raw_failed,
             error_class="command_failed" if raw_failed else "none",
@@ -1634,6 +1739,7 @@ def _flush_rollout_apply_patch(
     _tag_rollout_fc_dedup(
         events, ap_start, kind="ap", op_key=call.get("op_key"), call_id=call_id,
         turn_id=call.get("turn_id"), explicit_cwd=call.get("explicit_cwd"),
+        explicit_cwd_invalid=bool(call.get("explicit_cwd_invalid")),
         from_eof_pending=not result_observed,
     )
     return seq, None, has_unknown
@@ -1657,6 +1763,7 @@ def _flush_rollout_call(
     call_id = call["call_id"]
     args = call["args"]
     call_cwd = call.get("cwd")
+    call_cwd_inv = bool(call.get("cwd_invalid"))
     ev_truncated = not result_observed
     eff_res_ts = result_ts if result_observed else None
     if name in _ROLLOUT_CMD_NAMES:
@@ -1667,14 +1774,16 @@ def _flush_rollout_call(
         seq, gov_ver = _emit_codex_command_events(
             events, seq, source_label=source_label, session_id=session_id, line_no=line_no,
             ts=ts, result_ts=eff_res_ts, call_id=call_id, raw_tool_name=name,
-            raw_command=raw_cmd, cmd_cwd=call_cwd, parsed_cmd=None, output_text=output_text,
+            raw_command=raw_cmd, cmd_cwd=call_cwd, cmd_cwd_invalid=call_cwd_inv, parsed_cmd=None, output_text=output_text,
             exit_code=ec, raw_failed=(ec is not None and ec != 0),
             result_observed=result_observed, ev_truncated=ev_truncated,
             start_timestamp_observed=ec_start_obs,
         )
         _tag_rollout_cmd_dedup(
             events, cmd_idx, turn_id=call.get("turn_id"), op_key=call.get("op_key"),
-            explicit_cwd=call.get("explicit_cwd"), from_eof_pending=not result_observed,
+            explicit_cwd=call.get("explicit_cwd"),
+            explicit_cwd_invalid=bool(call.get("explicit_cwd_invalid")),
+            from_eof_pending=not result_observed,
             concurrent_with_write=concurrent_with_write,
         )
         return seq, gov_ver, False
@@ -1689,7 +1798,7 @@ def _flush_rollout_call(
         events.append(_make_event(
             seq, source_label=source_label, session_id=session_id, harness="codex",
             line_number=line_no, step_index=None, ts=ts, result_timestamp_utc=eff_res_ts,
-            cwd=call_cwd, event_type="tool_call", truncated=ev_truncated,
+            cwd=call_cwd, cwd_invalid=call_cwd_inv, event_type="tool_call", truncated=ev_truncated,
             result_observed=result_observed, tool_name=tool, raw_tool_name=name,
             call_id=call_id, actor_provenance=_actor_provenance(tool, call_id),
         ))
@@ -1732,6 +1841,7 @@ def _handle_rollout_response_item(
     source_label: str,
     session_id: str,
     cwd: str | None,
+    cwd_invalid: bool = False,
     item_types: set[str],
     pending_calls: dict[str, dict[str, Any]],
     turn_lifecycle: list[dict[str, Any]],
@@ -1743,7 +1853,7 @@ def _handle_rollout_response_item(
     sub = str(pl.get("type", ""))
     if sub == "compaction":
         seq += 1
-        events.append(_make_event(seq, source_label=source_label, session_id=session_id, harness="codex", line_number=line_no, step_index=None, ts=ts, cwd=cwd, event_type="system_note", raw_tool_name="CHECKPOINT", text_preview="CHECKPOINT"))
+        events.append(_make_event(seq, source_label=source_label, session_id=session_id, harness="codex", line_number=line_no, step_index=None, ts=ts, cwd=cwd, cwd_invalid=cwd_invalid, event_type="system_note", raw_tool_name="CHECKPOINT", text_preview="CHECKPOINT"))
         return seq, None, False, True
     if sub in {"function_call", "custom_tool_call"}:
         name = str(pl.get("name", ""))
@@ -1751,8 +1861,9 @@ def _handle_rollout_response_item(
             return seq, None, False, False
         cid = str(pl.get("call_id") or f"line-{line_no}")
         parsed_args = _normalize_tool_args(_parse_json_object_or_raw(pl.get("arguments")))
-        explicit_cwd = _nonempty_str(parsed_args, "workdir")
-        call_cwd = explicit_cwd or cwd
+        explicit_cwd, explicit_cwd_inv, call_cwd, call_cwd_inv = _resolve_explicit_and_effective_cwd(
+            parsed_args, _ROLLOUT_ARG_CWD_KEYS, cwd, cwd_invalid,
+        )
         op_key: str | None = None
         origin_kind: str | None = None
         if name in _ROLLOUT_CMD_NAMES:
@@ -1771,7 +1882,9 @@ def _handle_rollout_response_item(
             "line_no": line_no,
             "ts": ts,
             "cwd": call_cwd,
+            "cwd_invalid": call_cwd_inv,
             "explicit_cwd": explicit_cwd,
+            "explicit_cwd_invalid": explicit_cwd_inv,
             "turn_id": turn_id,
             "op_key": op_key,
             "origin_kind": origin_kind,
@@ -1913,6 +2026,7 @@ def _handle_rollout_event_msg(
     source_label: str,
     session_id: str,
     cwd: str | None,
+    cwd_invalid: bool = False,
     seen_subagents: set[str],
     token_records: list[dict[str, Any]],
     turn_lifecycle: list[dict[str, Any]],
@@ -1933,7 +2047,7 @@ def _handle_rollout_event_msg(
     if sub == "item_completed" and isinstance(pl.get("item"), dict):
         seq, found_ver, has_unk, saw_cp = _handle_rollout_item_completed(
             events, seq, item=pl["item"], source_label=source_label, session_id=session_id,
-            line_no=line_no, ts=ts, cwd=cwd, seen_subagents=seen_subagents,
+            line_no=line_no, ts=ts, cwd=cwd, cwd_invalid=cwd_invalid, seen_subagents=seen_subagents,
             turn_lifecycle=turn_lifecycle, turn_index=turns_started or None,
             turn_id=turn_id, op_counter=op_counter, write_epoch=write_epoch,
         )
@@ -1982,10 +2096,11 @@ def _extract_codex_role_hint(payload: dict[str, Any]) -> str | None:
 
 def _apply_rollout_session_meta(state: dict[str, Any], pl: dict[str, Any], line_no: int, ts: str | None) -> None:
     state["native_session_id"] = _nonempty_str(pl, "id") or state["native_session_id"]
-    meta_cwd = _nonempty_str(pl, "cwd")
-    if meta_cwd is not None:
-        state["current_cwd"] = meta_cwd
-        state["session_cwd"] = state["session_cwd"] or meta_cwd
+    meta_cwd, meta_pres, meta_inv = _extract_cwd_field(pl, ("cwd",))
+    if meta_pres:
+        state["current_cwd"], state["current_cwd_invalid"] = (None, True) if meta_inv else (meta_cwd, False)
+        if state["session_cwd"] is None and not state["session_cwd_invalid"]:
+            state["session_cwd"], state["session_cwd_invalid"] = state["current_cwd"], state["current_cwd_invalid"]
     state["session_role_hint"] = _extract_codex_role_hint(pl) or state["session_role_hint"]
     state["parent_session_id"] = _extract_parent_session_id(pl) or state["parent_session_id"]
     state["forked_from_id"] = _nonempty_str(pl, "forked_from_id") or state["forked_from_id"]
@@ -2010,7 +2125,7 @@ def _apply_rollout_event_and_resp(
     if rtype == "event_msg":
         seq, found_ver, dt, turn_state, next_tid, ev_unk, saw_cp, state["pending_tc_reset"] = _handle_rollout_event_msg(
             state["events"], state["seq"], pl=pl, line_no=line_no, ts=ts, source_label=source_label,
-            session_id=active_sid, cwd=state["current_cwd"], seen_subagents=state["seen_subagents"],
+            session_id=active_sid, cwd=state["current_cwd"], cwd_invalid=state["current_cwd_invalid"], seen_subagents=state["seen_subagents"],
             token_records=state["token_records"], turn_lifecycle=state["turn_lifecycle"],
             turns_started=state["turns_started"], current_turn_id=state["current_turn_id"],
             pending_tc_reset=state["pending_tc_reset"],
@@ -2029,7 +2144,7 @@ def _apply_rollout_event_and_resp(
     elif rtype == "response_item":
         seq, found_ver, resp_unk, saw_cp = _handle_rollout_response_item(
             state["events"], state["seq"], pl=pl, line_no=line_no, ts=ts, source_label=source_label,
-            session_id=active_sid, cwd=state["current_cwd"], item_types=item_types,
+            session_id=active_sid, cwd=state["current_cwd"], cwd_invalid=state["current_cwd_invalid"], item_types=item_types,
             pending_calls=state["pending_calls"], turn_lifecycle=state["turn_lifecycle"],
             turn_index=state["turns_started"] or None, turn_id=state["current_turn_id"],
             op_counter=state["op_counter"], write_epoch=state["write_epoch"],
@@ -2082,6 +2197,15 @@ def _norm_explicit_cwd(raw: Any) -> str | None:
     return normalize_posix_path_preserving_symlinks(s) if s.startswith("/") else s
 
 
+def _has_conflicting_explicit_cwd(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    if bool(a.get("cwd_invalid")) != bool(b.get("cwd_invalid")):
+        return True
+    if bool(a.get("_dedup_explicit_cwd_invalid")) != bool(b.get("_dedup_explicit_cwd_invalid")):
+        return True
+    a_cwd, b_cwd = _norm_explicit_cwd(a.get("_dedup_explicit_cwd")), _norm_explicit_cwd(b.get("_dedup_explicit_cwd"))
+    return bool(a_cwd and b_cwd and a_cwd != b_cwd)
+
+
 def _has_contradictory_cmd_identity(ce: dict[str, Any], ec: dict[str, Any]) -> bool:
     ce_cmd, ec_cmd = _norm_rollout_cmd(ce), _norm_rollout_cmd(ec)
     if ce_cmd and ec_cmd and ce_cmd != ec_cmd:
@@ -2092,8 +2216,7 @@ def _has_contradictory_cmd_identity(ce: dict[str, Any], ec: dict[str, Any]) -> b
     ce_tid, ec_tid = ce.get("_dedup_turn_id"), ec.get("_dedup_turn_id")
     if ce_tid and ec_tid and ce_tid != ec_tid:
         return True
-    ce_cwd, ec_cwd = _norm_explicit_cwd(ce.get("_dedup_explicit_cwd")), _norm_explicit_cwd(ec.get("_dedup_explicit_cwd"))
-    return bool(ce_cwd and ec_cwd and ce_cwd != ec_cwd)
+    return _has_conflicting_explicit_cwd(ce, ec)
 
 
 _EXPLICIT_REVIEW_VERDICTS = frozenset({"PASS", "CHANGES_REQUIRED", "BLOCKED", "INSUFFICIENT", "AMBIGUOUS"})
@@ -2405,7 +2528,8 @@ def _merge_rollout_command_pair(ce: dict[str, Any], ec: dict[str, Any]) -> dict[
     res_obs, exit_code, is_err, err_cls, trunc = _merge_rollout_status_fields(ce_s, ec_s)
     etype, agc_pl, agc_trunc = _merge_rollout_agc_fields(ce_s, ec_s)
     ce_exp, ec_exp = ce.get("_dedup_explicit_cwd"), ec.get("_dedup_explicit_cwd")
-    merged_cwd = ce_exp if ce_exp is not None else (ec_exp if ec_exp is not None else (ce.get("cwd") if ce.get("cwd") is not None else ec.get("cwd")))
+    merged_cwd_inv = bool(ce.get("cwd_invalid") or ec.get("cwd_invalid"))
+    merged_cwd = None if merged_cwd_inv else (ce_exp if ce_exp is not None else (ec_exp if ec_exp is not None else (ce.get("cwd") if ce.get("cwd") is not None else ec.get("cwd"))))
     ce_prev, ec_prev = str(ce_s.get("command_output_preview") or ""), str(ec_s.get("command_output_preview") or "")
     merged_prev = (ce_prev if len(ce_prev) >= len(ec_prev) else ec_prev) if res_obs else ""
     start_ts, start_obs = _pick_merged_start_ts(ce, ec)
@@ -2426,6 +2550,8 @@ def _merge_rollout_command_pair(ce: dict[str, Any], ec: dict[str, Any]) -> dict[
         "cwd": merged_cwd,
         "_from_eof_pending": False,
     })
+    if merged_cwd_inv:
+        merged["cwd_invalid"] = True
     if obs_gv is not None:
         merged["observed_governance_version"] = obs_gv
         merged["_dedup_gov_ver"] = obs_gv
@@ -2547,6 +2673,7 @@ _DEDUP_TEMP_KEYS = (
     "_dedup_op_key",
     "_dedup_parent_op",
     "_dedup_explicit_cwd",
+    "_dedup_explicit_cwd_invalid",
     "_dedup_fc_kind",
     "_dedup_fc_call_id",
     "_dedup_full_verdict",
@@ -2601,8 +2728,7 @@ def _is_contradictory_fc_pair(
     fc_tid, ap_tid = fc0.get("_dedup_turn_id"), ap0.get("_dedup_turn_id")
     if fc_tid and ap_tid and fc_tid != ap_tid:
         return True
-    fc_cwd, ap_cwd = _norm_explicit_cwd(fc0.get("_dedup_explicit_cwd")), _norm_explicit_cwd(ap0.get("_dedup_explicit_cwd"))
-    if fc_cwd and ap_cwd and fc_cwd != ap_cwd:
+    if _has_conflicting_explicit_cwd(fc0, ap0):
         return True
     if bool(fc0.get("result_observed")) and bool(ap0.get("result_observed")) and bool(fc0.get("is_error")) != bool(ap0.get("is_error")):
         return True
@@ -2795,7 +2921,7 @@ def _dispatch_rollout_record(
         state["seq"] += 1
         state["events"].append(_make_event(
             state["seq"], source_label=source_label, session_id=active_sid, harness="codex",
-            line_number=line_no, step_index=None, ts=ts, cwd=state["current_cwd"],
+            line_number=line_no, step_index=None, ts=ts, cwd=state["current_cwd"], cwd_invalid=state["current_cwd_invalid"],
             event_type="system_note", raw_tool_name="CHECKPOINT", text_preview="CHECKPOINT",
         ))
     elif rtype == "turn_context":
@@ -2804,9 +2930,13 @@ def _dispatch_rollout_record(
         if tc_tid is not None:
             state["current_turn_id"] = tc_tid
         if "cwd" in pl:
-            tc_cwd = _nonempty_str(pl, "cwd")
-            state["current_cwd"] = tc_cwd
-            state["session_cwd"] = state["session_cwd"] or tc_cwd
+            tc_cwd, tc_pres, tc_inv = _extract_cwd_field(pl, ("cwd",))
+            if tc_pres:
+                state["current_cwd"], state["current_cwd_invalid"] = (None, True) if tc_inv else (tc_cwd, False)
+                if state["session_cwd"] is None and not state["session_cwd_invalid"]:
+                    state["session_cwd"], state["session_cwd_invalid"] = state["current_cwd"], state["current_cwd_invalid"]
+            else:
+                state["current_cwd"], state["current_cwd_invalid"] = None, False
     elif rtype == "token_usage_record":
         state["pending_thread_reset"] = _append_rollout_usage_records(
             state["token_records"], pl=pl, line_no=line_no, ts=ts, session_id=active_sid,
@@ -2826,7 +2956,8 @@ def _parse_codex_rollout(
 ) -> dict[str, Any]:
     state: dict[str, Any] = {
         "events": [], "token_records": [], "turn_lifecycle": [], "seq": 0,
-        "native_session_id": None, "session_cwd": None, "current_cwd": None,
+        "native_session_id": None, "session_cwd": None, "session_cwd_invalid": False,
+        "current_cwd": None, "current_cwd_invalid": False,
         "model_name": None, "gov_version": "unknown", "seen_subagents": set(),
         "pending_calls": {}, "turns_started": 0, "current_turn_id": None,
         "last_turn_state": None, "aborted_turns_count": 0, "session_role_hint": None,
@@ -2867,7 +2998,7 @@ def _parse_codex_rollout(
     session: dict[str, Any] = {
         "session_id": state["native_session_id"] or _PENDING_SESSION_ID,
         "harness": "codex",
-        "cwd": state["session_cwd"],
+        "cwd": None if state["session_cwd_invalid"] else state["session_cwd"],
         "terminal_status": _rollout_terminal_status(
             has_unpaired=has_unpaired, last_turn_state=state["last_turn_state"], turns_started=state["turns_started"],
         ),
@@ -2878,6 +3009,8 @@ def _parse_codex_rollout(
         "has_unknown_file_change": has_unknown_fc,
         "token_usage": {"status": "unknown"},
     }
+    if state["session_cwd_invalid"]:
+        session["cwd_invalid"] = True
     for opt_k in ("session_role_hint", "parent_session_id", "forked_from_id"):
         if state[opt_k] is not None:
             session[opt_k] = state[opt_k]
@@ -2921,6 +3054,7 @@ def _handle_exec_item_completed(
     start_ts: str | None,
     result_ts: str | None,
     ev_cwd: str | None,
+    ev_cwd_invalid: bool = False,
     turn_lifecycle: list[dict[str, Any]],
     turn_index: int | None,
     turn_id: str | None,
@@ -2938,7 +3072,7 @@ def _handle_exec_item_completed(
         seq, found_ver = _emit_codex_command_events(
             events, seq, source_label=source_label, session_id=session_id, line_no=line_no,
             ts=eff_start, result_ts=eff_res, call_id=cid, raw_tool_name="command_execution",
-            raw_command=item.get("command"), cmd_cwd=ev_cwd, parsed_cmd=item.get("parsed_cmd"),
+            raw_command=item.get("command"), cmd_cwd=ev_cwd, cmd_cwd_invalid=ev_cwd_invalid, parsed_cmd=item.get("parsed_cmd"),
             output_text=str(item.get("aggregated_output") or "") if result_observed else "", exit_code=ec,
             raw_failed=raw_failed, result_observed=result_observed, ev_truncated=ev_trunc,
             start_timestamp_observed=start_obs,
@@ -2952,7 +3086,7 @@ def _handle_exec_item_completed(
     if itype == "file_change":
         seq, has_unk = _emit_codex_file_change_events(
             events, seq, source_label=source_label, session_id=session_id, line_no=line_no,
-            ts=eff_start, result_ts=eff_res, call_id=cid, changes=item.get("changes"), cwd=ev_cwd,
+            ts=eff_start, result_ts=eff_res, call_id=cid, changes=item.get("changes"), cwd=ev_cwd, cwd_invalid=ev_cwd_invalid,
             raw_failed=raw_failed, result_observed=result_observed,
         )
         _append_exec_tool_result_lc(
@@ -2965,10 +3099,10 @@ def _handle_exec_item_completed(
         text = _extract_codex_message_text(item)
         if text:
             seq += 1
-            events.append(_make_event(seq, source_label=source_label, session_id=session_id, harness="codex", line_number=line_no, step_index=None, ts=eff_start, cwd=ev_cwd, event_type="assistant_message", text_preview=_truncate_preview(text)))
+            events.append(_make_event(seq, source_label=source_label, session_id=session_id, harness="codex", line_number=line_no, step_index=None, ts=eff_start, cwd=ev_cwd, cwd_invalid=ev_cwd_invalid, event_type="assistant_message", text_preview=_truncate_preview(text)))
     elif itype == "collab_tool_call":
         seq += 1
-        events.append(_make_event(seq, source_label=source_label, session_id=session_id, harness="codex", line_number=line_no, step_index=None, ts=eff_start, result_timestamp_utc=eff_res, cwd=ev_cwd, event_type="tool_call", truncated=ev_trunc, result_observed=result_observed, tool_name="subagent", raw_tool_name="collab_tool_call", call_id=cid, actor_provenance=_actor_provenance("subagent", cid)))
+        events.append(_make_event(seq, source_label=source_label, session_id=session_id, harness="codex", line_number=line_no, step_index=None, ts=eff_start, result_timestamp_utc=eff_res, cwd=ev_cwd, cwd_invalid=ev_cwd_invalid, event_type="tool_call", truncated=ev_trunc, result_observed=result_observed, tool_name="subagent", raw_tool_name="collab_tool_call", call_id=cid, actor_provenance=_actor_provenance("subagent", cid)))
         _append_exec_tool_result_lc(
             turn_lifecycle, result_observed=result_observed, line_no=line_no, seq=seq,
             session_id=session_id, ts=eff_res, turn_index=turn_index, turn_id=turn_id,
@@ -2978,7 +3112,7 @@ def _handle_exec_item_completed(
         msg = str(item.get("message") or item.get("text") or "item error")
         is_err, err_cls = _classify_error(is_error=True, exit_code=None, content=msg, agc_payload=None)
         seq += 1
-        events.append(_make_event(seq, source_label=source_label, session_id=session_id, harness="codex", line_number=line_no, step_index=None, ts=eff_start, cwd=ev_cwd, event_type="system_note", is_error=is_err, error_class=err_cls, text_preview=_truncate_preview(msg)))
+        events.append(_make_event(seq, source_label=source_label, session_id=session_id, harness="codex", line_number=line_no, step_index=None, ts=eff_start, cwd=ev_cwd, cwd_invalid=ev_cwd_invalid, event_type="system_note", is_error=is_err, error_class=err_cls, text_preview=_truncate_preview(msg)))
     return seq, None, False
 
 
@@ -3041,9 +3175,10 @@ def _handle_exec_turn_event(
         err_msg = str(err_obj.get("message") or rec.get("message") or "turn failed")
         is_err, err_cls = _classify_error(is_error=True, exit_code=None, content=err_msg, agc_payload=None)
         state["seq"] += 1
+        err_cwd, err_cwd_inv = _resolve_ingested_cwd(None, False, (rec, ("cwd",)))
         state["events"].append(_make_event(
             state["seq"], source_label=source_label, session_id=active_sid, harness="codex",
-            line_number=line_no, step_index=None, ts=ts, cwd=_nonempty_str(rec, "cwd"),
+            line_number=line_no, step_index=None, ts=ts, cwd=err_cwd, cwd_invalid=err_cwd_inv,
             event_type="system_note", is_error=is_err, error_class=err_cls, text_preview=_truncate_preview(err_msg),
         ))
         state["turn_lifecycle"].append(build_lifecycle_event(
@@ -3066,9 +3201,11 @@ def _record_exec_item_started(state: dict[str, Any], rec: dict[str, Any], line_n
         state["write_epoch"] += 1
     cid = _nonempty_str(item_obj, "id")
     if cid and cid not in state["started_items"]:
+        st_cwd, st_cwd_inv = _resolve_ingested_cwd(None, False, (item_obj, _ITEM_CWD_KEYS), (rec, ("cwd",)))
         state["started_items"][cid] = {
             "ts": ts,
-            "cwd": _nonempty_str(item_obj, "cwd") or _nonempty_str(rec, "cwd"),
+            "cwd": st_cwd,
+            "cwd_invalid": st_cwd_inv,
             "item": item_obj,
             "line_no": line_no,
             "turn_index": state["turns_started"] or None,
@@ -3091,12 +3228,12 @@ def _apply_exec_item_completed(
     if _is_exec_item_write(item_obj):
         state["write_epoch"] += 1
     start_ts = (started.get("ts") if isinstance(started, dict) and started.get("ts") is not None else _nonempty_str(item_obj, "started_at"))
-    ev_cwd = _nonempty_str(item_obj, "cwd") or (started.get("cwd") if isinstance(started, dict) else None) or _nonempty_str(rec, "cwd")
+    ev_cwd, ev_cwd_inv = _resolve_exec_completed_cwd(item_obj, started, rec)
     ev_start_idx = len(state["events"])
     state["seq"], found_ver, item_unk = _handle_exec_item_completed(
         state["events"], state["seq"], item=item_obj, source_label=source_label,
         session_id=state["native_session_id"] or _PENDING_SESSION_ID, line_no=line_no,
-        start_ts=start_ts, result_ts=ts, ev_cwd=ev_cwd, turn_lifecycle=state["turn_lifecycle"],
+        start_ts=start_ts, result_ts=ts, ev_cwd=ev_cwd, ev_cwd_invalid=ev_cwd_inv, turn_lifecycle=state["turn_lifecycle"],
         turn_index=state["turns_started"] or None,
         turn_id=_nonempty_str(rec, "turn_id") or state["current_turn_id"],
     )
@@ -3119,6 +3256,7 @@ def _flush_exec_started_items(state: dict[str, Any], *, source_label: str) -> bo
                 state["events"], state["seq"], item=p_item, source_label=source_label,
                 session_id=state["native_session_id"] or _PENDING_SESSION_ID, line_no=pending["line_no"],
                 start_ts=pending["ts"], result_ts=None, ev_cwd=pending["cwd"],
+                ev_cwd_invalid=bool(pending.get("cwd_invalid")),
                 turn_lifecycle=state["turn_lifecycle"], turn_index=pending["turn_index"],
                 turn_id=pending["turn_id"], result_observed=False,
             )
@@ -3132,7 +3270,7 @@ def _parse_codex_exec_json(
 ) -> dict[str, Any]:
     state: dict[str, Any] = {
         "events": [], "token_records": [], "turn_lifecycle": [], "seq": 0,
-        "native_session_id": None, "session_cwd": None, "gov_version": "unknown",
+        "native_session_id": None, "session_cwd": None, "session_cwd_invalid": False, "gov_version": "unknown",
         "turns_started": 0, "current_turn_id": None,
         "last_turn_state": None, "saw_failed": False, "has_unknown_fc": False,
         "started_items": {}, "write_epoch": 0,
@@ -3144,11 +3282,14 @@ def _parse_codex_exec_json(
         if rtype == "thread.started":
             state["native_session_id"] = _nonempty_str(rec, "thread_id") or state["native_session_id"]
             active_sid = state["native_session_id"] or _PENDING_SESSION_ID
-            state["session_cwd"] = _nonempty_str(rec, "cwd") or state["session_cwd"]
+            rec_cwd, rec_pres, rec_inv = _extract_cwd_field(rec, ("cwd",))
+            if rec_pres and state["session_cwd"] is None and not state["session_cwd_invalid"]:
+                state["session_cwd"], state["session_cwd_invalid"] = (None, True) if rec_inv else (rec_cwd, False)
             state["seq"] += 1
             state["events"].append(_make_event(
                 state["seq"], source_label=source_label, session_id=active_sid, harness="codex",
-                line_number=line_no, step_index=None, ts=ts, cwd=_nonempty_str(rec, "cwd"), event_type="session_start",
+                line_number=line_no, step_index=None, ts=ts, cwd=None if rec_inv else rec_cwd,
+                cwd_invalid=rec_inv, event_type="session_start",
             ))
             state["turn_lifecycle"].append(build_lifecycle_event(
                 index=len(state["turn_lifecycle"]), line_number=line_no, seq=state["seq"],
@@ -3163,10 +3304,10 @@ def _parse_codex_exec_json(
 
     has_unpaired = _flush_exec_started_items(state, source_label=source_label)
     _strip_dedup_markers(state["events"], state["turn_lifecycle"])
-    session = {
+    session: dict[str, Any] = {
         "session_id": state["native_session_id"] or _PENDING_SESSION_ID,
         "harness": "codex",
-        "cwd": state["session_cwd"],
+        "cwd": None if state["session_cwd_invalid"] else state["session_cwd"],
         "terminal_status": _exec_terminal_status(
             state["last_turn_state"], state["saw_failed"], state["turns_started"], has_unpaired=has_unpaired,
         ),
@@ -3176,6 +3317,8 @@ def _parse_codex_exec_json(
         "has_unknown_file_change": state["has_unknown_fc"],
         "token_usage": {"status": "unknown"},
     }
+    if state["session_cwd_invalid"]:
+        session["cwd_invalid"] = True
     return {
         "session": session, "events": state["events"], "truncated_records": 0,
         "token_records": state["token_records"], "turn_lifecycle": state["turn_lifecycle"],

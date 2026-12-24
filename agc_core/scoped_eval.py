@@ -99,10 +99,10 @@ class ScopeContext:
 
 
 def _resolve_optional_abs_cwd(raw: Any, *, invalid_flag: bool = False) -> tuple[str | None, bool]:
-    """Parse an optional absolute CWD; distinguish absent (None/'') from present-but-invalid."""
+    """Parse an optional absolute CWD; distinguish absent (None) from present-but-invalid."""
     if invalid_flag:
         return None, True
-    if raw is None or (isinstance(raw, str) and raw == ""):
+    if raw is None:
         return None, False
     if not isinstance(raw, str):
         return None, True

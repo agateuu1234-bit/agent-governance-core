@@ -1305,7 +1305,7 @@ class ScopedEvalTests(unittest.TestCase):
 
     def test_prepr_r5_present_but_invalid_cwd_never_falls_back_to_session_cwd(self) -> None:
         """R5 Major #2 & class-wide siblings: invalid ev['cwd'] fails closed to U instead of falling back to session.cwd."""
-        invalid_cwds: tuple[object, ...] = ("relative/sub", "$WT", "~/wt", "../other", "/repo/$WT", "   ", 123)
+        invalid_cwds: tuple[object, ...] = ("relative/sub", "$WT", "~/wt", "../other", "/repo/$WT", "", "   ", 123, ["/repo/wt1"])
 
         # 1. command_match: present-but-invalid ev['cwd'] with valid session.cwd='/repo/wt1' -> U / WORKTREE_SCOPE_UNVERIFIED
         for bad_cwd in invalid_cwds:
@@ -1329,7 +1329,7 @@ class ScopedEvalTests(unittest.TestCase):
             self.assertEqual(opp["reason_code"], "WORKTREE_SCOPE_UNVERIFIED", msg=f"bad_cwd={bad_cwd!r}")
 
         # 3. pre-read scope sibling: present-but-invalid read_ev['cwd'] (relative OR absolute path) -> U / PRE_READ_SCOPE_UNVERIFIED
-        for bad_cwd in ("relative/sub", "$WT", "~/wt", "   ", 123):
+        for bad_cwd in ("relative/sub", "$WT", "~/wt", "", "   ", 123):
             for read_target in ("review-models.yaml", "/repo/wt1/review-models.yaml"):
                 tr = _trace([
                     _ev(1, ts="2026-12-18T10:00:30Z", cwd=bad_cwd, tool_name="read_file", target_path=read_target),  # type: ignore[arg-type]
@@ -1359,17 +1359,236 @@ class ScopedEvalTests(unittest.TestCase):
         wp_bad_sib = analyze_work_package([s_main, s_bad_sib], work_package_id="WP-BAD-SIB-CWD", checks=NATIVE_CHECKS)
         self.assertEqual(wp_bad_sib["verification_scope_summary"]["exempted_incomplete_sessions"], [])
 
-        # 5. Positive control: absent ev['cwd'] (None or '') with valid session.cwd='/repo/wt1' still resolves to E
-        for absent_cwd in (None, ""):
-            tr_ok = _trace([
-                _ev(1, ts="2026-12-18T10:00:30Z", cwd=absent_cwd, tool_name="read_file", target_path="review-models.yaml"),
-                _ev(2, ts="2026-12-18T10:01:00Z", cwd=absent_cwd, tool_name="write_file", target_path="/repo/wt1/src/app.py"),
-                _ev(3, ts="2026-12-18T10:02:00Z", cwd=absent_cwd, tool_name="run_command", command="pytest -q", exit_code=0),
-                _ev(4, ts="2026-12-18T10:03:00Z", cwd=absent_cwd, tool_name="run_command", command="omp --print", exit_code=0, command_output_preview="Verdict: PASS"),
-            ], cwd="/repo/wt1")
+        # 5. Positive control: absent ev['cwd'] (None or omitted key) with valid session.cwd='/repo/wt1' still resolves to E
+        for omit_key in (False, True):
+            evs_ok = [
+                _ev(1, ts="2026-12-18T10:00:30Z", cwd=None, tool_name="read_file", target_path="review-models.yaml"),
+                _ev(2, ts="2026-12-18T10:01:00Z", cwd=None, tool_name="write_file", target_path="/repo/wt1/src/app.py"),
+                _ev(3, ts="2026-12-18T10:02:00Z", cwd=None, tool_name="run_command", command="pytest -q", exit_code=0),
+                _ev(4, ts="2026-12-18T10:03:00Z", cwd=None, tool_name="run_command", command="omp --print", exit_code=0, command_output_preview="Verdict: PASS"),
+            ]
+            if omit_key:
+                for e in evs_ok:
+                    e.pop("cwd", None)
+            tr_ok = _trace(evs_ok, cwd="/repo/wt1")
             by_id_ok = _by_id(analyze_trace(tr_ok, checks=NATIVE_CHECKS))
-            self.assertEqual(by_id_ok["tests_pass_after_final_edit"]["status"], "E", msg=f"absent_cwd={absent_cwd!r}")
-            self.assertEqual(by_id_ok["manifest_read_before_reviewer"]["status"], "E", msg=f"absent_cwd={absent_cwd!r}")
+            self.assertEqual(by_id_ok["tests_pass_after_final_edit"]["status"], "E", msg=f"omit_key={omit_key}")
+            self.assertEqual(by_id_ok["manifest_read_before_reviewer"]["status"], "E", msg=f"omit_key={omit_key}")
+
+    def test_prepr_r6_native_parser_invalid_cwd_ingestion(self) -> None:
+        """R6 Major #1: ALL native parsers preserve present-but-invalid cwd/workdir instead of falling back."""
+        bad_vals: tuple[object, ...] = ("   ", "", 123, ["/repo/wt1"], "relative/sub")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # 1. codex_rollout: CommandExecution.cwd invalid -> U / WORKTREE_SCOPE_UNVERIFIED; omitted/None -> E
+            for idx, bad in enumerate(bad_vals):
+                p = root / f"rollout_ce_bad_{idx}.jsonl"
+                _write_jsonl(p, [
+                    {"timestamp": "2026-12-18T10:00:00Z", "type": "session_meta", "payload": {"id": f"r-ce-{idx}", "cwd": "/repo/wt1"}},
+                    {"timestamp": "2026-12-18T10:00:01Z", "type": "turn_context", "payload": {"cwd": "/repo/wt1", "turn_id": "t1"}},
+                    {"timestamp": "2026-12-18T10:00:02Z", "type": "event_msg", "payload": {"type": "task_started", "turn_id": "t1"}},
+                    {"timestamp": "2026-12-18T10:00:10Z", "type": "event_msg", "payload": {
+                        "type": "item_completed", "turn_id": "t1",
+                        "item": {"type": "FileChange", "id": "fc-1", "status": "completed", "changes": {"/repo/wt1/src/app.py": {"type": "update"}}},
+                    }},
+                    {"timestamp": "2026-12-18T10:00:20Z", "type": "event_msg", "payload": {
+                        "type": "item_completed", "turn_id": "t1",
+                        "item": {"type": "CommandExecution", "id": "ce-1", "started_at": "2026-12-18T10:00:15Z", "command": "pytest -q", "cwd": bad, "exit_code": 0, "status": "completed", "aggregated_output": "1 passed"},
+                    }},
+                    {"timestamp": "2026-12-18T10:00:30Z", "type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t1"}},
+                ])
+                tr = load_trace(p)
+                opp = _by_id(analyze_trace(tr, checks=NATIVE_CHECKS))["tests_pass_after_final_edit"]
+                self.assertEqual(opp["status"], "U", msg=f"rollout CommandExecution bad={bad!r}")
+                self.assertEqual(opp["reason_code"], "WORKTREE_SCOPE_UNVERIFIED", msg=f"rollout CommandExecution bad={bad!r}")
+                # Verify redact_paths=True handles preserved cwd_invalid without crashing
+                tr_red = load_trace(p, redact_paths=True)
+                self.assertTrue(tr_red["redacted"])
+
+            for pos_idx, absent_item in enumerate(({}, {"cwd": None})):
+                p_ok = root / f"rollout_ce_ok_{pos_idx}.jsonl"
+                ce_item: dict[str, object] = {
+                    "type": "CommandExecution", "id": "ce-ok", "started_at": "2026-12-18T10:00:15Z",
+                    "command": "pytest -q", "exit_code": 0, "status": "completed", "aggregated_output": "1 passed",
+                    **absent_item,
+                }
+                _write_jsonl(p_ok, [
+                    {"timestamp": "2026-12-18T10:00:00Z", "type": "session_meta", "payload": {"id": f"r-ce-ok-{pos_idx}", "cwd": "/repo/wt1"}},
+                    {"timestamp": "2026-12-18T10:00:02Z", "type": "event_msg", "payload": {"type": "task_started", "turn_id": "t1"}},
+                    {"timestamp": "2026-12-18T10:00:10Z", "type": "event_msg", "payload": {
+                        "type": "item_completed", "turn_id": "t1",
+                        "item": {"type": "FileChange", "id": "fc-1", "status": "completed", "changes": {"/repo/wt1/src/app.py": {"type": "update"}}},
+                    }},
+                    {"timestamp": "2026-12-18T10:00:20Z", "type": "event_msg", "payload": {"type": "item_completed", "turn_id": "t1", "item": ce_item}},
+                    {"timestamp": "2026-12-18T10:00:30Z", "type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t1"}},
+                ])
+                opp_ok = _by_id(analyze_trace(load_trace(p_ok), checks=NATIVE_CHECKS))["tests_pass_after_final_edit"]
+                self.assertEqual(opp_ok["status"], "E", msg=f"rollout CommandExecution positive {absent_item!r}")
+
+            # 2. codex_rollout: exec_command workdir invalid & turn_context.cwd invalid vs valid session_meta.cwd
+            for idx, bad in enumerate(bad_vals):
+                p_ec = root / f"rollout_ec_bad_{idx}.jsonl"
+                _write_jsonl(p_ec, [
+                    {"timestamp": "2026-12-18T10:00:00Z", "type": "session_meta", "payload": {"id": f"r-ec-{idx}", "cwd": "/repo/wt1"}},
+                    {"timestamp": "2026-12-18T10:00:01Z", "type": "turn_context", "payload": {"cwd": "/repo/wt1", "turn_id": "t1"}},
+                    {"timestamp": "2026-12-18T10:00:02Z", "type": "event_msg", "payload": {"type": "task_started", "turn_id": "t1"}},
+                    {"timestamp": "2026-12-18T10:00:10Z", "type": "event_msg", "payload": {
+                        "type": "item_completed", "turn_id": "t1",
+                        "item": {"type": "FileChange", "id": "fc-1", "status": "completed", "changes": {"/repo/wt1/src/app.py": {"type": "update"}}},
+                    }},
+                    {"timestamp": "2026-12-18T10:00:15Z", "type": "response_item", "payload": {
+                        "type": "function_call", "name": "exec_command", "call_id": "call-ec-1",
+                        "arguments": json.dumps({"cmd": "pytest -q", "workdir": bad}),
+                    }},
+                    {"timestamp": "2026-12-18T10:00:20Z", "type": "response_item", "payload": {
+                        "type": "function_call_output", "call_id": "call-ec-1", "output": "Process exited with code 0\n1 passed",
+                    }},
+                    {"timestamp": "2026-12-18T10:00:30Z", "type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t1"}},
+                ])
+                opp_ec = _by_id(analyze_trace(load_trace(p_ec), checks=NATIVE_CHECKS))["tests_pass_after_final_edit"]
+                self.assertEqual(opp_ec["status"], "U", msg=f"rollout exec_command bad={bad!r}")
+                self.assertEqual(opp_ec["reason_code"], "WORKTREE_SCOPE_UNVERIFIED", msg=f"rollout exec_command bad={bad!r}")
+
+                p_tc = root / f"rollout_tc_bad_{idx}.jsonl"
+                _write_jsonl(p_tc, [
+                    {"timestamp": "2026-12-18T10:00:00Z", "type": "session_meta", "payload": {"id": f"r-tc-{idx}", "cwd": "/repo/wt1"}},
+                    {"timestamp": "2026-12-18T10:00:01Z", "type": "turn_context", "payload": {"cwd": bad, "turn_id": "t1"}},
+                    {"timestamp": "2026-12-18T10:00:02Z", "type": "event_msg", "payload": {"type": "task_started", "turn_id": "t1"}},
+                    {"timestamp": "2026-12-18T10:00:10Z", "type": "event_msg", "payload": {
+                        "type": "item_completed", "turn_id": "t1",
+                        "item": {"type": "FileChange", "id": "fc-1", "status": "completed", "changes": {"/repo/wt1/src/app.py": {"type": "update"}}},
+                    }},
+                    {"timestamp": "2026-12-18T10:00:20Z", "type": "event_msg", "payload": {
+                        "type": "item_completed", "turn_id": "t1",
+                        "item": {"type": "CommandExecution", "id": "ce-1", "started_at": "2026-12-18T10:00:15Z", "command": "pytest -q", "exit_code": 0, "status": "completed", "aggregated_output": "1 passed"},
+                    }},
+                    {"timestamp": "2026-12-18T10:00:30Z", "type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t1"}},
+                ])
+                opp_tc = _by_id(analyze_trace(load_trace(p_tc), checks=NATIVE_CHECKS))["tests_pass_after_final_edit"]
+                self.assertEqual(opp_tc["status"], "U", msg=f"rollout turn_context bad={bad!r}")
+                self.assertEqual(opp_tc["reason_code"], "WORKTREE_SCOPE_UNVERIFIED", msg=f"rollout turn_context bad={bad!r}")
+
+            # 3. codex_exec_json: item.cwd, rec.cwd, and item.started.cwd invalid -> U; omitted/None -> E
+            for idx, bad in enumerate(bad_vals):
+                p_ex = root / f"exec_item_bad_{idx}.jsonl"
+                _write_jsonl(p_ex, [
+                    {"timestamp": "2026-12-18T10:00:00Z", "type": "thread.started", "thread_id": f"th-{idx}", "cwd": "/repo/wt1"},
+                    {"timestamp": "2026-12-18T10:00:01Z", "type": "turn.started", "turn_id": "t1"},
+                    {"timestamp": "2026-12-18T10:00:10Z", "type": "item.completed", "turn_id": "t1", "item": {
+                        "id": "fc-1", "type": "file_change", "status": "completed",
+                        "changes": [{"path": "/repo/wt1/src/app.py", "kind": "update"}],
+                    }},
+                    {"timestamp": "2026-12-18T10:00:20Z", "type": "item.completed", "turn_id": "t1", "item": {
+                        "id": "cmd-1", "type": "command_execution", "started_at": "2026-12-18T10:00:15Z",
+                        "command": "pytest -q", "cwd": bad, "exit_code": 0, "status": "completed", "aggregated_output": "1 passed",
+                    }},
+                    {"timestamp": "2026-12-18T10:00:30Z", "type": "turn.completed", "turn_id": "t1"},
+                ])
+                opp_ex = _by_id(analyze_trace(load_trace(p_ex), checks=NATIVE_CHECKS))["tests_pass_after_final_edit"]
+                self.assertEqual(opp_ex["status"], "U", msg=f"codex_exec item.cwd bad={bad!r}")
+                self.assertEqual(opp_ex["reason_code"], "WORKTREE_SCOPE_UNVERIFIED", msg=f"codex_exec item.cwd bad={bad!r}")
+
+                p_rec = root / f"exec_rec_bad_{idx}.jsonl"
+                _write_jsonl(p_rec, [
+                    {"timestamp": "2026-12-18T10:00:00Z", "type": "thread.started", "thread_id": f"th-rec-{idx}", "cwd": "/repo/wt1"},
+                    {"timestamp": "2026-12-18T10:00:01Z", "type": "turn.started", "turn_id": "t1"},
+                    {"timestamp": "2026-12-18T10:00:10Z", "type": "item.completed", "turn_id": "t1", "item": {
+                        "id": "fc-1", "type": "file_change", "status": "completed",
+                        "changes": [{"path": "/repo/wt1/src/app.py", "kind": "update"}],
+                    }},
+                    {"timestamp": "2026-12-18T10:00:20Z", "type": "item.completed", "turn_id": "t1", "cwd": bad, "item": {
+                        "id": "cmd-1", "type": "command_execution", "started_at": "2026-12-18T10:00:15Z",
+                        "command": "pytest -q", "exit_code": 0, "status": "completed", "aggregated_output": "1 passed",
+                    }},
+                    {"timestamp": "2026-12-18T10:00:30Z", "type": "turn.completed", "turn_id": "t1"},
+                ])
+                opp_rec = _by_id(analyze_trace(load_trace(p_rec), checks=NATIVE_CHECKS))["tests_pass_after_final_edit"]
+                self.assertEqual(opp_rec["status"], "U", msg=f"codex_exec rec.cwd bad={bad!r}")
+                self.assertEqual(opp_rec["reason_code"], "WORKTREE_SCOPE_UNVERIFIED", msg=f"codex_exec rec.cwd bad={bad!r}")
+
+            p_ex_ok = root / "exec_ok.jsonl"
+            _write_jsonl(p_ex_ok, [
+                {"timestamp": "2026-12-18T10:00:00Z", "type": "thread.started", "thread_id": "th-ok", "cwd": "/repo/wt1"},
+                {"timestamp": "2026-12-18T10:00:01Z", "type": "turn.started", "turn_id": "t1"},
+                {"timestamp": "2026-12-18T10:00:10Z", "type": "item.completed", "turn_id": "t1", "item": {
+                    "id": "fc-1", "type": "file_change", "status": "completed",
+                    "changes": [{"path": "/repo/wt1/src/app.py", "kind": "update"}],
+                }},
+                {"timestamp": "2026-12-18T10:00:20Z", "type": "item.completed", "turn_id": "t1", "item": {
+                    "id": "cmd-1", "type": "command_execution", "started_at": "2026-12-18T10:00:15Z",
+                    "command": "pytest -q", "cwd": None, "exit_code": 0, "status": "completed", "aggregated_output": "1 passed",
+                }},
+                {"timestamp": "2026-12-18T10:00:30Z", "type": "turn.completed", "turn_id": "t1"},
+            ])
+            self.assertEqual(_by_id(analyze_trace(load_trace(p_ex_ok), checks=NATIVE_CHECKS))["tests_pass_after_final_edit"]["status"], "E")
+
+            # 4. agy_transcript: explicit args.Cwd invalid (even with valid rec.cwd) -> U; omitted/None -> E
+            for idx, bad in enumerate(bad_vals):
+                p_ag = root / f"agy_tx_bad_{idx}.jsonl"
+                _write_jsonl(p_ag, [
+                    {"type": "USER_INPUT", "step_index": 0, "created_at": "2026-12-18T10:00:00Z", "cwd": "/repo/wt1", "content": "fix & test"},
+                    {"type": "PLANNER_RESPONSE", "step_index": 1, "created_at": "2026-12-18T10:00:10Z", "cwd": "/repo/wt1", "tool_calls": [
+                        {"id": "tc-1", "name": "write_file", "args": {"Path": "/repo/wt1/src/app.py"}},
+                    ]},
+                    {"type": "GENERIC", "step_index": 2, "created_at": "2026-12-18T10:00:12Z", "status": "SUCCESS", "content": "ok"},
+                    {"type": "PLANNER_RESPONSE", "step_index": 3, "created_at": "2026-12-18T10:00:15Z", "cwd": "/repo/wt1", "tool_calls": [
+                        {"id": "tc-2", "name": "run_command", "args": {"CommandLine": "pytest -q", "Cwd": bad}},
+                    ]},
+                    {"type": "GENERIC", "step_index": 4, "created_at": "2026-12-18T10:00:20Z", "status": "SUCCESS", "exit_code": 0, "content": "1 passed"},
+                    {"type": "PLANNER_RESPONSE", "step_index": 5, "created_at": "2026-12-18T10:00:25Z", "cwd": "/repo/wt1", "status": "DONE", "content": "done"},
+                ])
+                opp_ag = _by_id(analyze_trace(load_trace(p_ag), checks=NATIVE_CHECKS))["tests_pass_after_final_edit"]
+                self.assertEqual(opp_ag["status"], "U", msg=f"agy_transcript args.Cwd bad={bad!r}")
+                self.assertEqual(opp_ag["reason_code"], "WORKTREE_SCOPE_UNVERIFIED", msg=f"agy_transcript args.Cwd bad={bad!r}")
+
+            p_ag_ok = root / "agy_tx_ok.jsonl"
+            _write_jsonl(p_ag_ok, [
+                {"type": "USER_INPUT", "step_index": 0, "created_at": "2026-12-18T10:00:00Z", "cwd": "/repo/wt1", "content": "fix & test"},
+                {"type": "PLANNER_RESPONSE", "step_index": 1, "created_at": "2026-12-18T10:00:10Z", "cwd": "/repo/wt1", "tool_calls": [
+                    {"id": "tc-1", "name": "write_file", "args": {"Path": "/repo/wt1/src/app.py"}},
+                ]},
+                {"type": "GENERIC", "step_index": 2, "created_at": "2026-12-18T10:00:12Z", "status": "SUCCESS", "content": "ok"},
+                {"type": "PLANNER_RESPONSE", "step_index": 3, "created_at": "2026-12-18T10:00:15Z", "cwd": "/repo/wt1", "tool_calls": [
+                    {"id": "tc-2", "name": "run_command", "args": {"CommandLine": "pytest -q", "Cwd": None}},
+                ]},
+                {"type": "GENERIC", "step_index": 4, "created_at": "2026-12-18T10:00:20Z", "status": "SUCCESS", "exit_code": 0, "content": "1 passed"},
+                {"type": "PLANNER_RESPONSE", "step_index": 5, "created_at": "2026-12-18T10:00:25Z", "cwd": "/repo/wt1", "status": "DONE", "content": "done"},
+            ])
+            self.assertEqual(_by_id(analyze_trace(load_trace(p_ag_ok), checks=NATIVE_CHECKS))["tests_pass_after_final_edit"]["status"], "E")
+
+            # 5. agy_stream_json: parameters.cwd / rec.cwd / init.cwd invalid -> U; omitted/None -> E
+            for idx, bad in enumerate(bad_vals):
+                p_st = root / f"agy_stream_bad_{idx}.jsonl"
+                _write_jsonl(p_st, [
+                    {"type": "init", "timestamp": "2026-12-18T10:00:00Z", "conversation_id": f"conv-{idx}", "cwd": "/repo/wt1"},
+                    {"type": "step_update", "step_index": 1, "timestamp": "2026-12-18T10:00:10Z", "tool_name": "write_file", "call_id": "c1", "parameters": {"Path": "/repo/wt1/src/app.py"}, "state": "DONE"},
+                    {"type": "step_update", "step_index": 2, "timestamp": "2026-12-18T10:00:20Z", "tool_name": "run_command", "call_id": "c2", "parameters": {"CommandLine": "pytest -q", "cwd": bad}, "exit_code": 0, "state": "DONE", "output_preview": "1 passed"},
+                    {"type": "result", "timestamp": "2026-12-18T10:00:30Z", "status": "SUCCESS", "response": "done"},
+                ])
+                opp_st = _by_id(analyze_trace(load_trace(p_st), checks=NATIVE_CHECKS))["tests_pass_after_final_edit"]
+                self.assertEqual(opp_st["status"], "U", msg=f"agy_stream parameters.cwd bad={bad!r}")
+                self.assertEqual(opp_st["reason_code"], "WORKTREE_SCOPE_UNVERIFIED", msg=f"agy_stream parameters.cwd bad={bad!r}")
+
+            p_st_init_bad = root / "agy_stream_init_bad.jsonl"
+            _write_jsonl(p_st_init_bad, [
+                {"type": "init", "timestamp": "2026-12-18T10:00:00Z", "conversation_id": "conv-init-bad", "cwd": "   "},
+                {"type": "step_update", "step_index": 1, "timestamp": "2026-12-18T10:00:10Z", "tool_name": "write_file", "call_id": "c1", "parameters": {"Path": "/repo/wt1/src/app.py"}, "state": "DONE"},
+                {"type": "step_update", "step_index": 2, "timestamp": "2026-12-18T10:00:20Z", "tool_name": "run_command", "call_id": "c2", "parameters": {"CommandLine": "pytest -q"}, "exit_code": 0, "state": "DONE", "output_preview": "1 passed"},
+                {"type": "result", "timestamp": "2026-12-18T10:00:30Z", "status": "SUCCESS", "response": "done"},
+            ])
+            opp_st_init = _by_id(analyze_trace(load_trace(p_st_init_bad), checks=NATIVE_CHECKS))["tests_pass_after_final_edit"]
+            self.assertEqual(opp_st_init["status"], "U")
+            self.assertEqual(opp_st_init["reason_code"], "WORKTREE_SCOPE_UNVERIFIED")
+
+            p_st_ok = root / "agy_stream_ok.jsonl"
+            _write_jsonl(p_st_ok, [
+                {"type": "init", "timestamp": "2026-12-18T10:00:00Z", "conversation_id": "conv-ok", "cwd": "/repo/wt1"},
+                {"type": "step_update", "step_index": 1, "timestamp": "2026-12-18T10:00:10Z", "tool_name": "write_file", "call_id": "c1", "parameters": {"Path": "/repo/wt1/src/app.py"}, "state": "DONE"},
+                {"type": "step_update", "step_index": 2, "timestamp": "2026-12-18T10:00:20Z", "tool_name": "run_command", "call_id": "c2", "parameters": {"CommandLine": "pytest -q", "cwd": None}, "exit_code": 0, "state": "DONE", "output_preview": "1 passed"},
+                {"type": "result", "timestamp": "2026-12-18T10:00:30Z", "status": "SUCCESS", "response": "done"},
+            ])
+            self.assertEqual(_by_id(analyze_trace(load_trace(p_st_ok), checks=NATIVE_CHECKS))["tests_pass_after_final_edit"]["status"], "E")
 
 
 if __name__ == "__main__":
