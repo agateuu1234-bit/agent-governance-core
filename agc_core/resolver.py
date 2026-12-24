@@ -454,11 +454,13 @@ def _should_skip_external_symlink_entry(entry: Path, root_res: Path, src: str, s
         return True
     if not stat.S_ISLNK(lst.st_mode):
         return False
-    resolved = _resolve_path_os(entry, source_root=src, subdir=subdir)
-    if not resolved.is_relative_to(root_res):
-        return True
     try:
+        resolved = entry.resolve(strict=False)
+        if not resolved.is_relative_to(root_res):
+            return True
         strict_resolved = entry.resolve(strict=True)
+    except RuntimeError:
+        return True
     except OSError as exc:
         if exc.errno in _MISSING_PATH_ERRNOS or exc.errno == errno.ELOOP:
             return True

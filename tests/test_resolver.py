@@ -1075,6 +1075,7 @@ class AgcCoreTests(unittest.TestCase):
         (self.ext / "outside-skill").symlink_to(outside_sk)
         (self.ext / "engineering-quality").symlink_to(gov_eq)
         (self.ext / "dangling-ext").symlink_to(outside_root / "missing-dir")
+        (self.ext / "dangling-inner").symlink_to(Path("nested") / "missing-inner")
         (self.ext / "loop-a").symlink_to(self.ext / "loop-b")
         (self.ext / "loop-b").symlink_to(self.ext / "loop-a")
 
@@ -1118,8 +1119,68 @@ class AgcCoreTests(unittest.TestCase):
         self.assertEqual(by_name["inner-skill"]["source_root"], "agents_skills")
         self.assertIn("engineering-quality", by_name)
         self.assertEqual(by_name["engineering-quality"]["source_root"], "gov")
-        for skipped in ("outside-skill", "dangling-ext", "loop-a", "loop-b", "locked-ext", "secret-skill"):
+        for skipped in ("outside-skill", "dangling-ext", "dangling-inner", "loop-a", "loop-b", "locked-ext", "secret-skill"):
             self.assertNotIn(skipped, by_name)
+
+        # 1b. Python 3.11/3.12 compatibility: RuntimeError symlink loops on either strict=False or strict=True are skipped.
+        orig_resolve = Path.resolve
+        loop_a_path = self.ext / "loop-a"
+        for trigger_strict in (False, True):
+            def _fake_resolve_loop(p_obj: Path, strict: bool = False, _ts=trigger_strict):
+                if p_obj == loop_a_path and strict is _ts:
+                    raise RuntimeError(f"Symlink loop from {p_obj}")
+                return orig_resolve(p_obj, strict=strict)
+
+            with mock.patch.object(Path, "resolve", autospec=True, side_effect=_fake_resolve_loop):
+                c_rt, o_rt, _ = _run_cli([*base_args, "discover"])
+            self.assertEqual(c_rt, 0, o_rt)
+            rt_names = {s["name"] for s in o_rt["skills"]}
+            self.assertIn("real-ext", rt_names)
+            self.assertNotIn("loop-a", rt_names)
+
+        # 1c. Security fail-closed on external top-level entry lstat and internal symlink strict resolution (EPERM/EACCES/EIO).
+        orig_lstat = os.lstat
+        real_ext_entry = (self.ext / "real-ext").resolve()
+        inner_alias_entry = self.ext / "inner-alias"
+        err_cases = (
+            (PermissionError, errno.EPERM, "Operation not permitted", "PERMISSION_DENIED"),
+            (PermissionError, errno.EACCES, "Permission denied", "PERMISSION_DENIED"),
+            (OSError, errno.EIO, "Input/output error", "IO_ERROR"),
+        )
+        for exc_cls, err_no, err_msg, expected_reason in err_cases:
+            def _fake_ext_lstat(p, *args, _t=real_ext_entry, _cls=exc_cls, _e=err_no, _m=err_msg, **kwargs):
+                if os.path.abspath(os.fspath(p)) == str(_t):
+                    raise _cls(_e, _m, str(p))
+                return orig_lstat(p, *args, **kwargs)
+
+            with mock.patch("os.lstat", side_effect=_fake_ext_lstat):
+                c_ls, o_ls, _ = _run_cli([*base_args, "discover"])
+            self.assertEqual((c_ls, o_ls["reason"]), (1, expected_reason))
+
+            def _fake_inner_strict(p_obj: Path, strict: bool = False, _t=inner_alias_entry, _cls=exc_cls, _e=err_no, _m=err_msg):
+                if p_obj == _t and strict:
+                    raise _cls(_e, _m, str(p_obj))
+                return orig_resolve(p_obj, strict=strict)
+
+            with mock.patch.object(Path, "resolve", autospec=True, side_effect=_fake_inner_strict):
+                c_sr, o_sr, _ = _run_cli([*base_args, "discover"])
+            self.assertEqual((c_sr, o_sr["reason"]), (1, expected_reason))
+
+        if os.geteuid() != 0:
+            inner_locked_parent = self.ext / "nested_locked"
+            inner_locked_sub = inner_locked_parent / "sub"
+            inner_locked_sub.mkdir(parents=True)
+            (inner_locked_sub / "SKILL.md").write_text("---\nname: inner-locked\n---\n", encoding="utf-8")
+            inner_locked_link = self.ext / "inner-locked-link"
+            inner_locked_link.symlink_to(Path("nested_locked") / "sub")
+            try:
+                inner_locked_parent.chmod(0o000)
+                c_il, o_il, _ = _run_cli([*base_args, "discover"])
+                self.assertEqual((c_il, o_il["reason"]), (1, "PERMISSION_DENIED"))
+            finally:
+                inner_locked_parent.chmod(0o755)
+                inner_locked_link.unlink()
+                shutil.rmtree(inner_locked_parent)
 
         # 2a. Security non-regression: top-level escaping directory symlink in library/skills MUST still fail closed.
         lib_escape = self.lib / "skills" / "lib-escape"
