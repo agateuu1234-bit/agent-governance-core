@@ -281,6 +281,11 @@ class TestWrapperAndUnverifiedShell(unittest.TestCase):
             ("bash -c 'omp --print", 2, False, CATEGORY_MALFORMED),
             ("timeout 5 bash -c 'omp --print", 2, False, CATEGORY_MALFORMED),
             ("env -S 'omp --print", 2, False, CATEGORY_MALFORMED),
+            ('env FOO="a b" omp --print \'unclosed', 2, False, CATEGORY_MALFORMED),
+            ('env -i FOO="a b" bash -c \'BAR="c d" ./run_review.sh', 2, False, CATEGORY_MALFORMED),
+            ("timeout --bogus 5 ./run_review.sh 'unclosed", 2, False, CATEGORY_MALFORMED),
+            ("timeout --bogus 5 python3 scripts/review.py 'unclosed", 2, False, CATEGORY_MALFORMED),
+            ("timeout --bogus 5 bash -c 'omp --print", 2, False, CATEGORY_MALFORMED),
         ]
         for cmd, ec, exp_attempt, exp_cat in cases:
             ev = _ev(1, command=cmd, exit_code=ec, command_output_preview="Verdict: PASS")
@@ -304,6 +309,9 @@ class TestWrapperAndUnverifiedShell(unittest.TestCase):
             "omp --print> out.txt",
             "env -S 'omp --print'",
             "env --split-string='omp --print'",
+            'env FOO="a b" omp --print \'unclosed',
+            "timeout --bogus 5 ./run_review.sh 'unclosed",
+            "timeout --bogus 5 python3 scripts/review.py 'unclosed",
         ):
             direct_evts = [
                 _ev(1, ts="2026-12-24T10:00:00Z", command="omp --print", exit_code=0, command_output_preview="Verdict: PASS"),
@@ -315,7 +323,17 @@ class TestWrapperAndUnverifiedShell(unittest.TestCase):
         # Negative controls: quoted '>' remains clean direct PASS; malformed non-reviewer stays non_reviewer
         a_qgt = assess_reviewer_event(_ev(1, command='omp --print "a>b"', exit_code=0, command_output_preview="Verdict: PASS"), verdict_fn=extract_review_verdict)
         self.assertEqual((a_qgt.category, a_qgt.shell_unverified, a_qgt.executed, a_qgt.verdict_verified), (CATEGORY_DIRECT, False, True, True))
-        for neg_mal in ("bash -c 'echo omp --print", "python3 -c 'print(\"PASS\"", "bash -O review.sh 'unclosed", "time -p echo \"omp --print", "env -S 'echo omp --print'"):
+        for neg_mal in (
+            "bash -c 'echo omp --print",
+            "python3 -c 'print(\"PASS\"",
+            "bash -O review.sh 'unclosed",
+            'time -p echo "omp --print',
+            "env -S 'echo omp --print'",
+            'env FOO="a b" echo "omp --print',
+            'timeout --bogus 5 echo "omp --print',
+            "timeout --bogus 5 cat ./run_review.sh 'unclosed",
+            "timeout --bogus 5 python3 -c 'print(\"PASS\"",
+        ):
             a_nm = assess_reviewer_event(_ev(1, command=neg_mal, exit_code=2), verdict_fn=extract_review_verdict)
             self.assertEqual(a_nm.category, CATEGORY_NON_REVIEWER, neg_mal)
         # Disallow matching through env -S

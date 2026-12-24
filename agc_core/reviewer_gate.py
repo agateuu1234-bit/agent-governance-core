@@ -1,20 +1,14 @@
 """Threat-model-scoped passive reviewer command gate (P2B-P03-STD / P0-3).
-Owner-Approved Passive Threat Model (2026-12-24):
-- In Scope: honest, non-obfuscated agent commands (strict direct allowlist omp/agy/codex,
-  preflight filtering, wrapper separation, fail-closed U for ordinary compound/redirection/
-  expansion/launcher/malformed reviewer commands, independent disallow_command_regex).
-- Out of Scope: adversarial shell obfuscation (ANSI-C/octal/hex/unicode/backslash splicing,
-  dynamic command-head/variable/glob/brace/Zsh-EQUALS/IFS/alias/indirect-eval/nested multi-
-  shell obfuscation), which belongs to OS/sandbox/runtime execve layers.
-"""
+Owner-Approved Passive Threat Model (2026-12-24): In Scope: honest non-obfuscated agent
+commands (direct allowlist omp/agy/codex, preflight, wrapper separation, fail-closed U for
+compound/redirection/expansion/launcher/malformed commands, independent disallow_command_regex).
+Out of Scope: adversarial shell obfuscation (ANSI-C/octal/hex/unicode/backslash splicing,
+dynamic command-head/variable/glob/brace/Zsh-EQUALS/IFS/alias/indirect-eval/nested multi-shell)."""
 from __future__ import annotations
-from dataclasses import dataclass
-from pathlib import Path
-import re, shlex
-from typing import Any, Callable
+from dataclasses import dataclass; from pathlib import Path; import re, shlex; from typing import Any, Callable
 CATEGORY_DIRECT, CATEGORY_WRAPPER, CATEGORY_PREFLIGHT, CATEGORY_MALFORMED, CATEGORY_NON_REVIEWER = "direct", "wrapper", "preflight", "malformed", "non_reviewer"
 _ENV_RE, _PY_RE, _SCRIPT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$", re.DOTALL), re.compile(r"^python(?:3(?:\.\d+)?)?$"), re.compile(r"(?:^|[/_-])(?:review|reviewer|audit|auditor)(?:[._-]|$)", re.IGNORECASE)
-_RAW_ENV_RE, _R_TGT = re.compile(r"""^(?:[A-Za-z_][A-Za-z0-9_]*=(?:"(?:\\.|[^"\\])*"|'[^']*'|[^\s'"]*)+\s+)+"""), r"""(?:&\d+|&-|\s*(?:"(?:\\.|[^"\\])*"|'[^']*'|[^\s><|&;()])+)"""
+_R_TGT = r"""(?:&\d+|&-|\s*(?:"(?:\\.|[^"\\])*"|'[^']*'|[^\s><|&;()])+)"""
 _OP_REDIR_RE, _FD_REDIR_RE = re.compile(r"(?:&>>?|>>|>\|?|<>|<<?)" + _R_TGT), re.compile(r"(?:\{[A-Za-z_][A-Za-z0-9_]*\}|\d+)(?:>>|>\|?|<>|<<?)" + _R_TGT)
 _SCRIPT_EXTS, _PRE_FLAGS = frozenset(".sh .bash .zsh .py .mjs .js .ts .rb .pl".split()), frozenset("--help -h --version -v".split())
 _SHELLS, _DIRECT_SHELLS, _SHELL_KW = frozenset("sh bash zsh dash ksh".split()), frozenset("sh bash zsh".split()), frozenset("if then elif else fi do done while until for case esac !".split())
@@ -23,9 +17,8 @@ _NONEXEC, _GIT_RO, _GIT_EXEC = frozenset("echo printf cat head tail grep wc cut 
 _PY_NOARG, _SH_NOARG = frozenset("-B -E -I -O -OO -P -S -s -u -v -q -b -bb -d -i -x".split()), frozenset("-e -u -x -v -f -n -l --login --noprofile --norc --posix".split())
 _DENIED_TOKS = ("rejected by user", "approval denied", "user denied", "user rejected", "declined by user", "command rejected", "not approved by user")
 _LAUNCHERS = {k: (frozenset(a.split()), frozenset(n.split())) for k, a, n in (
-    ("env", "-u --unset -C --chdir -S --split-string", "-i -0 -v --ignore-environment --null --debug"), ("timeout", "-k --kill-after -s --signal", "-f -v -p --foreground --preserve-status --verbose"),
-    ("time", "-o --output -f --format", "-p -l -v -a --portability --verbose --append"), ("sudo", "-u -g -C -h -p -r -t -U", "-A -b -E -H -i -k -K -l -n -P -S -s -v"),
-    ("nice", "-n --adjustment", ""), ("ionice", "-c -n -p -P -u", "-t"), ("stdbuf", "-i --input -o --output -e --error", ""), ("nohup", "", ""), ("command", "", "-p"), ("exec", "-a", "-c -l"), ("builtin", "", ""),
+    ("env", "-u --unset -C --chdir -S --split-string", "-i -0 -v --ignore-environment --null --debug"), ("timeout", "-k --kill-after -s --signal", "-f -v -p --foreground --preserve-status --verbose"), ("time", "-o --output -f --format", "-p -l -v -a --portability --verbose --append"),
+    ("sudo", "-u -g -C -h -p -r -t -U", "-A -b -E -H -i -k -K -l -n -P -S -s -v"), ("nice", "-n --adjustment", ""), ("ionice", "-c -n -p -P -u", "-t"), ("stdbuf", "-i --input -o --output -e --error", ""), ("nohup", "", ""), ("command", "", "-p"), ("exec", "-a", "-c -l"), ("builtin", "", ""),
 )}
 _INLINE_HAZARDS, _RANK = frozenset("><$`(){}!"), {CATEGORY_NON_REVIEWER: 0, CATEGORY_PREFLIGHT: 1, CATEGORY_WRAPPER: 2, CATEGORY_MALFORMED: 3, CATEGORY_DIRECT: 4}
 _UNEXEC_MAP = {CATEGORY_MALFORMED: "malformed_unverified", CATEGORY_WRAPPER: "wrapper_unverified", CATEGORY_PREFLIGHT: "preflight_filtered", CATEGORY_NON_REVIEWER: "non_reviewer"}
@@ -40,14 +33,12 @@ def _before_dd(args: list[str]) -> list[str]: return args[:args.index("--")] if 
 def _has_flag(args: list[str], names: frozenset[str], *, eq: bool = False) -> bool:
     return any(t in names or (eq and any(t.startswith(f + "=") for f in names)) for t in _before_dd(args))
 def _step_quote(ch: str, sq: bool, dq: bool, esc: bool) -> tuple[bool, bool, bool, bool]:
-    if esc: return sq, dq, False, True
-    if sq: return (ch != "'"), False, False, True
+    if esc or sq: return ((sq, dq, False, True) if esc else (ch != "'", False, False, True))
     if dq: return False, (ch != '"'), (ch == "\\"), True
     return ((ch == "'"), (ch == '"'), (ch == "\\"), True) if ch in "\\'\"" else (False, False, False, False)
 def _is_profile(name: str, allowed: frozenset[str] | None, extra: frozenset[str] | None) -> bool:
     if not (low := name.strip().lower()): return False
-    if allowed is not None: return low in allowed
-    if extra and low in extra: return True
+    if allowed is not None or (extra and low in extra): return (low in allowed) if allowed is not None else True
     toks = {t for t in re.split(r"[^a-z0-9]+", low) if t}; return bool(toks & _POS_PROFS) and not bool(toks & _NEG_PROFS)
 def _opt_vals(args: list[str], names: frozenset[str]) -> tuple[list[str], bool]:
     vals, head, i = [], _before_dd(args), 0
@@ -147,27 +138,38 @@ def _env_split_str(tokens: list[str]) -> str | None:
         elif _ENV_RE.match(tok): i += 1
         else: break
     return None
-def _shell_c(tokens: list[str], *, join_tail: bool = False) -> str | None:
+def _shell_c(tokens: list[str]) -> str | None:
     if not tokens or _prog(tokens[0]) not in _SHELLS: return None
     head, i = _before_dd(tokens[1:]), 0
     while i < len(head):
         if (t := head[i]) in {"-o", "+o", "-O", "+O"}: i += 2
-        elif t.startswith("-") and len(t) >= 2 and "c" in t[1:] and t[1:].isalpha(): return (" ".join(head[i + 1:]) if join_tail else head[i + 1]) if i + 1 < len(head) else None
+        elif t.startswith("-") and len(t) >= 2 and "c" in t[1:] and t[1:].isalpha(): return head[i + 1] if i + 1 < len(head) else None
         elif t.startswith("-"): i += 1
         else: break
     return None
-def _classify_malformed(raw: str, depth: int = 0) -> tuple[str, str | None, bool]:
-    if depth > 3 or not (rest := _RAW_ENV_RE.sub("", raw.lstrip()).lstrip("({! \t")): return CATEGORY_NON_REVIEWER, None, False
-    parts = rest.split(); h = _prog(parts[0])
-    if h in {"omp", "agy", "codex"}: return CATEGORY_MALFORMED, h, True
-    if _is_wrapper(parts): return CATEGORY_MALFORMED, "wrapper", True
-    if (tail := _shell_c(parts, join_tail=True)): return _classify_malformed(tail.lstrip("'\""), depth + 1)
-    if h in _LAUNCHERS:
-        if (env_s := _env_split_str(parts)) is not None: return _classify_malformed(env_s[4:].lstrip("'\""), depth + 1)
-        unw, opaque = _unwrap_launcher(parts)
-        if unw and not opaque: return _classify_malformed(" ".join(unw).lstrip("'\""), depth + 1)
-        if (m := re.search(r"(?:^|\s)(omp|agy|codex)\b", rest)): return CATEGORY_MALFORMED, m.group(1), True
+def _malformed_tokens(raw: str) -> list[str]:
+    toks, buf, sq, dq, esc = [], [], False, False, False
+    for ch in raw:
+        sq, dq, esc, q = _step_quote(ch, sq, dq, esc)
+        if not q and ch.isspace():
+            if buf: toks.append("".join(buf)); buf = []
+        else: buf.append(ch)
+    return toks + (["".join(buf)] if buf else [])
+def _malformed_launcher(parts: list[str], depth: int) -> tuple[str, str | None, bool]:
+    if (env_s := _env_split_str(parts)) is not None: return _classify_malformed(env_s[4:].lstrip("'\""), depth + 1)
+    unw, opaque = _unwrap_launcher(parts)
+    for sub in ([unw[k:] for k in range(len(unw))] if (unw and opaque) else ([unw] if unw else [])):
+        if opaque and _prog(sub[0]) in _NONEXEC: break
+        c, t, u = _classify_malformed_toks(sub, depth + 1)
+        if c == CATEGORY_MALFORMED or not opaque: return c, t, u
     return CATEGORY_NON_REVIEWER, None, False
+def _classify_malformed_toks(tokens: list[str], depth: int) -> tuple[str, str | None, bool]:
+    if depth > 4 or not (parts := _strip_env(tokens)): return CATEGORY_NON_REVIEWER, None, False
+    if (h := _prog(parts[0])) in {"omp", "agy", "codex"}: return CATEGORY_MALFORMED, h, True
+    if _is_wrapper(parts): return CATEGORY_MALFORMED, "wrapper", True
+    if (tail := _shell_c(parts)) is not None: return _classify_malformed(tail.lstrip("'\""), depth + 1)
+    return _malformed_launcher(parts, depth) if h in _LAUNCHERS else (CATEGORY_NON_REVIEWER, None, False)
+def _classify_malformed(raw: str, depth: int = 0) -> tuple[str, str | None, bool]: return _classify_malformed_toks(_malformed_tokens(raw.lstrip("({! \t")), depth)
 def _strip_redirs(seg: str) -> str:
     out, sq, dq, esc, i = [], False, False, False, 0
     while i < len(seg):
@@ -192,6 +194,7 @@ def _classify_tree(tokens: list[str], allowed: frozenset[str] | None, extra: fro
     if depth < 4 and (unw_res := _unwrap_launcher(toks))[0] is not None:
         unw, opaque = unw_res
         for sub in ([unw[k:] for k in range(len(unw))] if opaque else [unw]):
+            if opaque and _prog(sub[0]) in _NONEXEC: break
             c, t, _ = _classify_tree(sub, allowed, extra, depth=depth + 1, unv=True)
             if c in {CATEGORY_DIRECT, CATEGORY_WRAPPER, CATEGORY_MALFORMED} or not opaque: return c, t, c in {CATEGORY_DIRECT, CATEGORY_WRAPPER, CATEGORY_MALFORMED}
         return CATEGORY_NON_REVIEWER, None, False
@@ -220,8 +223,7 @@ def _classify_shell(cmd: str, allowed: frozenset[str] | None, extra: frozenset[s
 def _is_direct_shell(items: list[str]) -> bool: return len(items) == 3 and _prog(items[0]) in _DIRECT_SHELLS and items[1] in {"-c", "-lc"}
 def _classify_ev(ev: dict[str, Any], allowed: frozenset[str] | None, extra: frozenset[str] | None) -> tuple[str, str | None, bool]:
     if isinstance(ev.get("direct_argv"), list) and ev["direct_argv"]:
-        items = [str(x) for x in ev["direct_argv"]]
-        return _classify_shell(items[2], allowed, extra) if _is_direct_shell(items) else _classify_tree(items, allowed, extra, depth=0, unv=bool(_ENV_RE.match(items[0])))
+        items = [str(x) for x in ev["direct_argv"]]; return _classify_shell(items[2], allowed, extra) if _is_direct_shell(items) else _classify_tree(items, allowed, extra, depth=0, unv=bool(_ENV_RE.match(items[0])))
     return _classify_shell(str(ev.get("command") or ""), allowed, extra)
 def _unexec_src(cat: str, denied: bool, unv: bool, res_obs: bool, ec: Any, is_err: bool) -> str:
     if denied or (unv and cat in {CATEGORY_DIRECT, CATEGORY_WRAPPER}): return "approval_denied" if denied else "shell_unverified"
@@ -246,8 +248,7 @@ def _is_nonexec(toks: list[str]) -> bool:
     if p in {"rg", "git"}: return (not _has_flag(args, frozenset({"--pre"}), eq=True)) if p == "rg" else _is_git_ro(args)
     return bool(_PY_RE.match(p)) and next((a.startswith("-c") for a in args if a == "--" or not a.startswith("-") or a.startswith("-c")), False)
 def _plain_argv(items: list[str]) -> tuple[list[str], str] | None:
-    p = _prog(items[0]); ok_l = p == "command" and len(items) >= 2 and items[1] in {"-v", "-V"}
-    return None if (_ENV_RE.match(items[0]) or (p in (_SHELLS | set(_LAUNCHERS)) and not ok_l)) else (items, " ".join(items))
+    p = _prog(items[0]); return None if (_ENV_RE.match(items[0]) or (p in (_SHELLS | set(_LAUNCHERS)) and not (p == "command" and len(items) >= 2 and items[1] in {"-v", "-V"}))) else (items, " ".join(items))
 def _single_tokens(ev: dict[str, Any]) -> tuple[list[str], str] | None:
     if isinstance(ev.get("direct_argv"), list) and ev["direct_argv"]:
         if not _is_direct_shell((items := [str(x) for x in ev["direct_argv"]])): return _plain_argv(items)
