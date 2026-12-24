@@ -1590,6 +1590,137 @@ class ScopedEvalTests(unittest.TestCase):
             ])
             self.assertEqual(_by_id(analyze_trace(load_trace(p_st_ok), checks=NATIVE_CHECKS))["tests_pass_after_final_edit"]["status"], "E")
 
+    def test_prepr_r7_rollout_dedup_conflicting_effective_cwds(self) -> None:
+        """R7 Major #1: rollout dedup rejects/taints differing effective CWDs (both-inherited & mixed) in both orders."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            def _build_rollout(
+                name: str,
+                *,
+                ec_first: bool,
+                ec_tc_cwd: str | None,
+                ce_tc_cwd: str | None,
+                ec_workdir: str | None = None,
+                ce_item_cwd: str | None = None,
+            ) -> Path:
+                rows: list[dict[str, object]] = [
+                    {"timestamp": "2026-12-18T10:00:00Z", "type": "session_meta", "payload": {"id": f"r7-{name}", "cwd": "/repo/wt1"}},
+                    {"timestamp": "2026-12-18T10:00:01Z", "type": "turn_context", "payload": {"cwd": "/repo/wt1", "turn_id": "t1"}},
+                    {"timestamp": "2026-12-18T10:00:02Z", "type": "event_msg", "payload": {"type": "task_started", "turn_id": "t1"}},
+                    {"timestamp": "2026-12-18T10:00:10Z", "type": "event_msg", "payload": {
+                        "type": "item_completed", "turn_id": "t1",
+                        "item": {"type": "FileChange", "id": "fc-1", "status": "completed", "changes": {"/repo/wt1/src/app.py": {"type": "update"}}},
+                    }},
+                ]
+                ec_args: dict[str, object] = {"cmd": "pytest -q"}
+                if ec_workdir is not None:
+                    ec_args["workdir"] = ec_workdir
+                ec_recs: list[dict[str, object]] = []
+                if ec_tc_cwd is not None:
+                    ec_recs.append({"timestamp": "2026-12-18T10:00:14Z", "type": "turn_context", "payload": {"cwd": ec_tc_cwd, "turn_id": "t1"}})
+                ec_recs.extend([
+                    {"timestamp": "2026-12-18T10:00:15Z", "type": "response_item", "payload": {
+                        "type": "function_call", "name": "exec_command", "call_id": "dup-cwd-1", "arguments": json.dumps(ec_args),
+                    }},
+                    {"timestamp": "2026-12-18T10:00:20Z", "type": "response_item", "payload": {
+                        "type": "function_call_output", "call_id": "dup-cwd-1", "output": "Process exited with code 0\n1 passed",
+                    }},
+                ])
+                ce_item: dict[str, object] = {
+                    "type": "CommandExecution", "id": "dup-cwd-1", "started_at": "2026-12-18T10:00:15Z",
+                    "command": "pytest -q", "exit_code": 0, "status": "completed", "aggregated_output": "1 passed",
+                }
+                if ce_item_cwd is not None:
+                    ce_item["cwd"] = ce_item_cwd
+                ce_recs: list[dict[str, object]] = []
+                if ce_tc_cwd is not None:
+                    ce_recs.append({"timestamp": "2026-12-18T10:00:21Z", "type": "turn_context", "payload": {"cwd": ce_tc_cwd, "turn_id": "t1"}})
+                ce_recs.append({"timestamp": "2026-12-18T10:00:22Z", "type": "event_msg", "payload": {
+                    "type": "item_completed", "turn_id": "t1", "item": ce_item,
+                }})
+                if ec_first:
+                    rows.extend(ec_recs)
+                    rows.extend(ce_recs)
+                else:
+                    # Keep timestamps monotonic when CommandExecution appears before exec_command output
+                    ce_recs[-1]["timestamp"] = "2026-12-18T10:00:18Z"
+                    if ce_tc_cwd is not None:
+                        ce_recs[0]["timestamp"] = "2026-12-18T10:00:14Z"
+                    if ec_tc_cwd is not None:
+                        ec_recs[0]["timestamp"] = "2026-12-18T10:00:19Z"
+                    rows.extend(ce_recs)
+                    rows.extend(ec_recs)
+                rows.append({"timestamp": "2026-12-18T10:00:30Z", "type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t1"}})
+                p = root / f"{name}.jsonl"
+                _write_jsonl(p, rows)
+                return p
+
+            # 1. Both-inherited differing CWDs from turn_context (in BOTH arrival orders & provenance swaps)
+            cases = [
+                ("inh_ec_wt2_ce_wt1_ecfirst", True, "/repo/wt2", "/repo/wt1", None, None),
+                ("inh_ec_wt2_ce_wt1_cefirst", False, "/repo/wt2", "/repo/wt1", None, None),
+                ("inh_ec_wt1_ce_wt2_ecfirst", True, "/repo/wt1", "/repo/wt2", None, None),
+                ("inh_ec_wt1_ce_wt2_cefirst", False, "/repo/wt1", "/repo/wt2", None, None),
+                # 2. Mixed explicit/inherited differing CWDs (both directions & both arrival orders)
+                ("mix_ec_exp_other_ce_inh_wt1_ecfirst", True, "/repo/wt1", "/repo/wt1", "/repo/other", None),
+                ("mix_ec_exp_other_ce_inh_wt1_cefirst", False, "/repo/wt1", "/repo/wt1", "/repo/other", None),
+                ("mix_ce_exp_other_ec_inh_wt1_ecfirst", True, "/repo/wt1", "/repo/wt1", None, "/repo/other"),
+                ("mix_ce_exp_other_ec_inh_wt1_cefirst", False, "/repo/wt1", "/repo/wt1", None, "/repo/other"),
+                # 3. Relative vs absolute effective CWD mismatch
+                ("mix_rel_vs_abs_ecfirst", True, "/repo/wt1", "/repo/wt1", "relative/sub", None),
+            ]
+            for label, ec_first, ec_tc, ce_tc, ec_wd, ce_wd in cases:
+                p = _build_rollout(
+                    label, ec_first=ec_first, ec_tc_cwd=ec_tc, ce_tc_cwd=ce_tc,
+                    ec_workdir=ec_wd, ce_item_cwd=ce_wd,
+                )
+                tr = load_trace(p)
+                cmd_evs = [e for e in tr["events"] if e.get("tool_name") == "run_command"]
+                self.assertEqual(len(cmd_evs), 2, msg=f"{label}: conflicting pair must NOT merge")
+                self.assertTrue(all(not e["result_observed"] for e in cmd_evs), msg=f"{label}: conflicting pair must be tainted")
+                opp = _by_id(analyze_trace(tr, checks=NATIVE_CHECKS))["tests_pass_after_final_edit"]
+                self.assertEqual(opp["status"], "U", msg=f"{label}: must NOT emit false E")
+
+            # 4. Positive control A: matching normalized effective CWD (trailing slash '/repo/wt1/' vs '/repo/wt1') merges cleanly -> E
+            p_norm = _build_rollout(
+                "pos_trailing_slash", ec_first=True, ec_tc_cwd="/repo/wt1/", ce_tc_cwd="/repo/wt1",
+                ec_workdir="/repo/wt1/", ce_item_cwd=None,
+            )
+            tr_norm = load_trace(p_norm)
+            cmd_norm = [e for e in tr_norm["events"] if e.get("tool_name") == "run_command"]
+            self.assertEqual(len(cmd_norm), 1)
+            self.assertTrue(cmd_norm[0]["result_observed"])
+            self.assertEqual(_by_id(analyze_trace(tr_norm, checks=NATIVE_CHECKS))["tests_pass_after_final_edit"]["status"], "E")
+
+            # 5. Positive control B: one side cwd=None (turn_context cwd=None) and the other '/repo/wt1' merges cleanly -> E
+            p_one_none = root / "pos_one_none.jsonl"
+            _write_jsonl(p_one_none, [
+                {"timestamp": "2026-12-18T10:00:00Z", "type": "session_meta", "payload": {"id": "r7-one-none", "cwd": "/repo/wt1"}},
+                {"timestamp": "2026-12-18T10:00:01Z", "type": "turn_context", "payload": {"cwd": None, "turn_id": "t1"}},
+                {"timestamp": "2026-12-18T10:00:02Z", "type": "event_msg", "payload": {"type": "task_started", "turn_id": "t1"}},
+                {"timestamp": "2026-12-18T10:00:10Z", "type": "event_msg", "payload": {
+                    "type": "item_completed", "turn_id": "t1",
+                    "item": {"type": "FileChange", "id": "fc-1", "status": "completed", "changes": {"/repo/wt1/src/app.py": {"type": "update"}}},
+                }},
+                {"timestamp": "2026-12-18T10:00:15Z", "type": "response_item", "payload": {
+                    "type": "function_call", "name": "exec_command", "call_id": "dup-ok-2", "arguments": json.dumps({"cmd": "pytest -q"}),
+                }},
+                {"timestamp": "2026-12-18T10:00:20Z", "type": "response_item", "payload": {
+                    "type": "function_call_output", "call_id": "dup-ok-2", "output": "Process exited with code 0\n1 passed",
+                }},
+                {"timestamp": "2026-12-18T10:00:22Z", "type": "event_msg", "payload": {
+                    "type": "item_completed", "turn_id": "t1",
+                    "item": {"type": "CommandExecution", "id": "dup-ok-2", "started_at": "2026-12-18T10:00:15Z", "command": "pytest -q", "cwd": "/repo/wt1", "exit_code": 0, "status": "completed", "aggregated_output": "1 passed"},
+                }},
+                {"timestamp": "2026-12-18T10:00:30Z", "type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t1"}},
+            ])
+            tr_one = load_trace(p_one_none)
+            cmd_one = [e for e in tr_one["events"] if e.get("tool_name") == "run_command"]
+            self.assertEqual(len(cmd_one), 1)
+            self.assertEqual(cmd_one[0]["cwd"], "/repo/wt1")
+            self.assertEqual(_by_id(analyze_trace(tr_one, checks=NATIVE_CHECKS))["tests_pass_after_final_edit"]["status"], "E")
+
 
 if __name__ == "__main__":
     unittest.main()

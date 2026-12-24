@@ -2197,13 +2197,16 @@ def _norm_explicit_cwd(raw: Any) -> str | None:
     return normalize_posix_path_preserving_symlinks(s) if s.startswith("/") else s
 
 
-def _has_conflicting_explicit_cwd(a: dict[str, Any], b: dict[str, Any]) -> bool:
+def _has_conflicting_rollout_cwd(a: dict[str, Any], b: dict[str, Any]) -> bool:
     if bool(a.get("cwd_invalid")) != bool(b.get("cwd_invalid")):
         return True
     if bool(a.get("_dedup_explicit_cwd_invalid")) != bool(b.get("_dedup_explicit_cwd_invalid")):
         return True
-    a_cwd, b_cwd = _norm_explicit_cwd(a.get("_dedup_explicit_cwd")), _norm_explicit_cwd(b.get("_dedup_explicit_cwd"))
-    return bool(a_cwd and b_cwd and a_cwd != b_cwd)
+    a_exp, b_exp = _norm_explicit_cwd(a.get("_dedup_explicit_cwd")), _norm_explicit_cwd(b.get("_dedup_explicit_cwd"))
+    if a_exp and b_exp and a_exp != b_exp:
+        return True
+    a_eff, b_eff = _norm_explicit_cwd(a.get("cwd")), _norm_explicit_cwd(b.get("cwd"))
+    return bool(a_eff and b_eff and a_eff != b_eff)
 
 
 def _has_contradictory_cmd_identity(ce: dict[str, Any], ec: dict[str, Any]) -> bool:
@@ -2216,7 +2219,7 @@ def _has_contradictory_cmd_identity(ce: dict[str, Any], ec: dict[str, Any]) -> b
     ce_tid, ec_tid = ce.get("_dedup_turn_id"), ec.get("_dedup_turn_id")
     if ce_tid and ec_tid and ce_tid != ec_tid:
         return True
-    return _has_conflicting_explicit_cwd(ce, ec)
+    return _has_conflicting_rollout_cwd(ce, ec)
 
 
 _EXPLICIT_REVIEW_VERDICTS = frozenset({"PASS", "CHANGES_REQUIRED", "BLOCKED", "INSUFFICIENT", "AMBIGUOUS"})
@@ -2274,6 +2277,8 @@ def _has_contradictory_governance_fields(ce: dict[str, Any], ec: dict[str, Any])
 
 def _child_reads_incompatible(raw_r1: dict[str, Any], raw_r2: dict[str, Any]) -> bool:
     r1, r2 = _scrub_if_unobserved(raw_r1), _scrub_if_unobserved(raw_r2)
+    if _has_conflicting_rollout_cwd(r1, r2):
+        return True
     if not (bool(r1.get("result_observed")) and bool(r2.get("result_observed"))):
         return False
     if bool(r1.get("is_error")) != bool(r2.get("is_error")):
@@ -2728,7 +2733,7 @@ def _is_contradictory_fc_pair(
     fc_tid, ap_tid = fc0.get("_dedup_turn_id"), ap0.get("_dedup_turn_id")
     if fc_tid and ap_tid and fc_tid != ap_tid:
         return True
-    if _has_conflicting_explicit_cwd(fc0, ap0):
+    if _has_conflicting_rollout_cwd(fc0, ap0):
         return True
     if bool(fc0.get("result_observed")) and bool(ap0.get("result_observed")) and bool(fc0.get("is_error")) != bool(ap0.get("is_error")):
         return True
