@@ -7,10 +7,15 @@ import json
 from pathlib import Path
 import re
 import shlex
-from typing import Any
+from typing import Any, Callable
 
+from .canonical_ir import (
+    event_sort_key,
+    is_approval_denied_text,
+    is_conditional_shell_command,
+    opt_seq,
+)
 from .resolver import AgcBlockedError
-from .trace_adapter import is_approval_denied_text, is_conditional_shell_command
 
 _ENV_ASSIGN_RE = re.compile(r"^[a-z_][a-z0-9_]*=.*$", re.DOTALL)
 _NON_EXEC_UTILS = frozenset({
@@ -151,7 +156,7 @@ def _split_top_level_segments(command: str) -> list[str]:
 
 _OUTER_SHELL_OR_LAUNCHER_BINS = frozenset({
     "sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish",
-    "env", "command", "builtin", "exec", "eval", "nohup", "timeout", "nice", "ionice", "sudo",
+    "env", "command", "builtin", "exec", "eval", "source", ".", "nohup", "timeout", "nice", "ionice", "sudo", "time", "stdbuf",
 })
 
 
@@ -169,14 +174,146 @@ def has_unparseable_shell_segment(command: str | None) -> bool:
     return any(_posix_split_segment(seg) is None for seg in _split_top_level_segments(command))
 
 
-def command_matches_pattern(command: str, pat: re.Pattern[str]) -> bool:
-    """Match pattern against raw command or any POSIX-unquoted top-level segment."""
+_POSIX_SHELL_BINS = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
+_ENV_ASSIGN_ANY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$", re.DOTALL)
+_WRAPPER_FLAGS_WITH_ARG: dict[str, frozenset[str]] = {
+    "env": frozenset({"-u", "--unset", "-C", "--chdir"}),
+    "timeout": frozenset({"-k", "--kill-after", "-s", "--signal"}),
+    "nice": frozenset({"-n", "--adjustment"}),
+    "sudo": frozenset({"-u", "-g", "-C", "-h", "-p", "-r", "-t", "-U"}),
+    "stdbuf": frozenset({"-i", "--input", "-o", "--output", "-e", "--error"}),
+    "ionice": frozenset({"-c", "-n", "-p", "-P", "-u"}),
+    "exec": frozenset({"-a"}),
+}
+_WRAPPER_NOARG_FLAGS: dict[str, frozenset[str]] = {
+    "env": frozenset({"-i", "-0", "-v", "--ignore-environment", "--null", "--debug"}),
+    "timeout": frozenset({"-f", "-v", "-p", "--foreground", "--preserve-status", "--verbose"}),
+    "nice": frozenset(),
+    "sudo": frozenset({"-A", "-b", "-E", "-H", "-i", "-k", "-K", "-l", "-n", "-P", "-S", "-s", "-v"}),
+    "stdbuf": frozenset(),
+    "ionice": frozenset({"-t"}),
+    "exec": frozenset({"-c", "-l"}),
+    "nohup": frozenset(),
+    "time": frozenset({"-p", "-l"}),
+    "command": frozenset({"-p"}),
+}
+
+
+def _consume_launcher_flag(
+    tok: str,
+    arg_flags: frozenset[str],
+    noarg_flags: frozenset[str],
+) -> int | None:
+    """Return token step (1 or 2) for a recognized launcher flag, or None if unrecognized/malformed."""
+    if tok in arg_flags:
+        return 2
+    if tok in noarg_flags:
+        return 1
+    if tok.startswith("--"):
+        return 1 if any(tok.startswith(f + "=") for f in arg_flags if f.startswith("--")) else None
+    if len(tok) >= 3 and tok.startswith("-") and tok[1] != "-":
+        for pos, ch in enumerate(tok[1:]):
+            short = f"-{ch}"
+            if short in arg_flags:
+                return 2 if pos == len(tok) - 2 else 1
+            if short not in noarg_flags:
+                return None
+        return 1
+    return None
+
+
+def _strip_env_assignments(tokens: list[str]) -> list[str]:
+    idx = 0
+    while idx < len(tokens) and _ENV_ASSIGN_ANY_RE.match(tokens[idx]):
+        idx += 1
+    return tokens[idx:]
+
+
+def _unwrap_posix_shell_wrapper(toks: list[str]) -> str | None:
+    idx = 1
+    while idx < len(toks):
+        t = toks[idx]
+        if t == "--":
+            break
+        if t in {"-o", "+o"}:
+            idx += 2
+            continue
+        if t.startswith("-") and len(t) >= 2 and "c" in t[1:] and t[1:].isalpha():
+            return toks[idx + 1] if idx + 1 < len(toks) else None
+        if not t.startswith("-"):
+            break
+        idx += 1
+    return None
+
+
+def _unwrap_launcher_wrapper(prog: str, toks: list[str]) -> str | None:
+    if prog in {"eval", "exec", "source", "."}:
+        return None
+    arg_flags = _WRAPPER_FLAGS_WITH_ARG.get(prog, frozenset())
+    noarg_flags = _WRAPPER_NOARG_FLAGS.get(prog, frozenset())
+    idx = 1
+    while idx < len(toks):
+        t = toks[idx]
+        if prog == "command" and t in {"-v", "-V"}:
+            return None
+        if t == "--":
+            idx += 1
+            break
+        if t.startswith("-") and t != "-":
+            step = _consume_launcher_flag(t, arg_flags, noarg_flags)
+            if step is None or idx + step > len(toks):
+                return None
+            idx += step
+            continue
+        if prog == "env" and _ENV_ASSIGN_ANY_RE.match(t):
+            idx += 1
+            continue
+        break
+    if prog == "timeout" and idx < len(toks):
+        idx += 1
+    return shlex.join(toks[idx:]) if idx < len(toks) else None
+
+
+def _prog_name(raw: str) -> str:
+    return "." if raw == "." else Path(raw).name.lower()
+
+
+def unwrap_outer_wrapper_inner_command(tokens: list[str]) -> str | None:
+    """Unwrap one outer POSIX shell or launcher wrapper to its inner command string."""
+    toks = _strip_env_assignments(tokens)
+    if len(toks) < 2:
+        return None
+    prog = _prog_name(toks[0])
+    if prog in _POSIX_SHELL_BINS:
+        return _unwrap_posix_shell_wrapper(toks)
+    if prog in _OUTER_SHELL_OR_LAUNCHER_BINS:
+        return _unwrap_launcher_wrapper(prog, toks)
+    return None
+
+
+def command_matches_pattern(
+    command: str,
+    pat: re.Pattern[str],
+    *,
+    direct_argv: list[str] | None = None,
+) -> bool:
+    """Match pattern against direct_argv or raw/POSIX-unquoted top-level segments."""
+    if direct_argv:
+        joined = " ".join(direct_argv)
+        if pat.search(joined):
+            return True
+        inner = unwrap_outer_wrapper_inner_command(direct_argv)
+        return bool(inner and command_matches_pattern(inner, pat))
     if pat.search(command):
         return True
     for seg in _split_top_level_segments(command):
         raw_tokens = _posix_split_segment(seg)
         if raw_tokens and pat.search(" ".join(raw_tokens)):
             return True
+        if raw_tokens:
+            inner = unwrap_outer_wrapper_inner_command(raw_tokens)
+            if inner and command_matches_pattern(inner, pat):
+                return True
     return False
 
 
@@ -184,9 +321,13 @@ def has_unverified_shell_exit(
     command: str | None,
     *,
     cmd_pat: re.Pattern[str] | None = None,
+    direct_argv: list[str] | None = None,
 ) -> bool:
     """Return True unless command is a single command or pure unquoted `&&` chain."""
     del cmd_pat
+    if direct_argv:
+        stripped = _strip_env_assignments(list(direct_argv))
+        return (not stripped) or (_prog_name(stripped[0]) in _OUTER_SHELL_OR_LAUNCHER_BINS)
     if not command or not command.strip():
         return False
     in_sq = False
@@ -229,6 +370,9 @@ def has_unverified_shell_exit(
         if command.startswith("&&", i):
             i += 2
             continue
+        if ch == "&" and i > 0 and command[i - 1] == ">" and i + 1 < n and (command[i + 1].isdigit() or command[i + 1] == "-"):
+            i += 1
+            continue
         if (
             ch in ";\n\r|&#()`!"
             or command.startswith("$(", i)
@@ -246,7 +390,7 @@ def has_unverified_shell_exit(
             return True
         while tokens and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=.*", tokens[0], re.DOTALL):
             tokens = tokens[1:]
-        if tokens and Path(tokens[0]).name.lower() in _OUTER_SHELL_OR_LAUNCHER_BINS:
+        if tokens and _prog_name(tokens[0]) in _OUTER_SHELL_OR_LAUNCHER_BINS:
             return True
     return False
 
@@ -320,14 +464,39 @@ def is_command_preflight(command: str | None) -> bool:
     return bool(segs) and all(_segment_is_preflight(s, include_test_tools=True) for s in segs)
 
 
-def has_executable_command_segment(
+def _tokens_match_executable(
+    raw_tokens: list[str],
+    raw_seg: str,
+    cmd_pat: re.Pattern[str],
+    *,
+    excl_pat: re.Pattern[str] | None,
+    include_test_tools: bool,
+    depth: int,
+) -> bool:
+    norm_seg = " ".join(raw_tokens)
+    if not (excl_pat and (excl_pat.search(raw_seg) or excl_pat.search(norm_seg))):
+        if (cmd_pat.search(raw_seg) or cmd_pat.search(norm_seg)) and not _segment_is_preflight(
+            norm_seg, include_test_tools=include_test_tools
+        ):
+            return True
+    if depth >= 3:
+        return False
+    inner = unwrap_outer_wrapper_inner_command(raw_tokens)
+    if not inner:
+        return False
+    return _has_exec_segment_depth(
+        inner, cmd_pat, excl_pat=excl_pat, include_test_tools=include_test_tools, depth=depth + 1
+    )
+
+
+def _has_exec_segment_depth(
     command: str | None,
     cmd_pat: re.Pattern[str],
     *,
-    excl_pat: re.Pattern[str] | None = None,
-    include_test_tools: bool = True,
+    excl_pat: re.Pattern[str] | None,
+    include_test_tools: bool,
+    depth: int,
 ) -> bool:
-    """Return True only when at least one non-preflight shell segment matches cmd_pat."""
     if not command or not command.strip():
         return False
     segs = _split_top_level_segments(command)
@@ -339,14 +508,34 @@ def has_executable_command_segment(
             if cmd_pat.search(seg):
                 return True
             continue
-        norm_seg = " ".join(raw_tokens)
-        if excl_pat and (excl_pat.search(seg) or excl_pat.search(norm_seg)):
-            continue
-        if (cmd_pat.search(seg) or cmd_pat.search(norm_seg)) and not _segment_is_preflight(
-            seg, include_test_tools=include_test_tools
+        if _tokens_match_executable(
+            raw_tokens, seg, cmd_pat, excl_pat=excl_pat, include_test_tools=include_test_tools, depth=depth
         ):
             return True
     return False
+
+
+def has_executable_command_segment(
+    command: str | None,
+    cmd_pat: re.Pattern[str],
+    *,
+    excl_pat: re.Pattern[str] | None = None,
+    include_test_tools: bool = True,
+    direct_argv: list[str] | None = None,
+) -> bool:
+    """Return True only when at least one non-preflight shell segment or direct_argv matches cmd_pat."""
+    if direct_argv:
+        return _tokens_match_executable(
+            list(direct_argv),
+            " ".join(direct_argv),
+            cmd_pat,
+            excl_pat=excl_pat,
+            include_test_tools=include_test_tools,
+            depth=0,
+        )
+    return _has_exec_segment_depth(
+        command, cmd_pat, excl_pat=excl_pat, include_test_tools=include_test_tools, depth=0
+    )
 
 
 def is_reviewer_preflight_command(command: str | None) -> bool:
@@ -446,11 +635,22 @@ def parse_iso_utc(ts: Any) -> datetime | None:
         return None
     if dt.tzinfo is None:
         return None
-    return dt.astimezone(timezone.utc)
+    try:
+        return dt.astimezone(timezone.utc)
+    except OverflowError:
+        return None
+
+
+def _has_inverted_interval(ev: dict[str, Any]) -> bool:
+    if ev.get("interval_inverted") is True:
+        return True
+    st = parse_iso_utc(ev.get("timestamp_utc") or ev.get("ts"))
+    rt = parse_iso_utc(ev.get("result_timestamp_utc"))
+    return bool(st is not None and rt is not None and st > rt)
 
 
 def find_clock_regressed_sessions(events: list[dict[str, Any]]) -> set[str]:
-    """Identify any session whose timestamps move backward relative to seq."""
+    """Identify any session whose timestamps move backward relative to seq or have inverted start>result intervals."""
     by_sess: dict[str, list[dict[str, Any]]] = {}
     for ev in events:
         sid = ev.get("session_id")
@@ -458,10 +658,14 @@ def find_clock_regressed_sessions(events: list[dict[str, Any]]) -> set[str]:
             by_sess.setdefault(str(sid), []).append(ev)
     regressed: set[str] = set()
     for sid, sess_evts in by_sess.items():
-        if len(sess_evts) <= 1:
+        if any(_has_inverted_interval(ev) for ev in sess_evts):
+            regressed.add(sid)
+            continue
+        seq_evts = [ev for ev in sess_evts if opt_seq(ev.get("seq")) is not None]
+        if len(seq_evts) <= 1:
             continue
         prev_dt: datetime | None = None
-        for ev in sorted(sess_evts, key=lambda e: int(e.get("seq") or 0)):
+        for ev in sorted(seq_evts, key=event_sort_key):
             dt = parse_iso_utc(ev.get("timestamp_utc") or ev.get("ts"))
             if dt is None:
                 continue
@@ -472,25 +676,41 @@ def find_clock_regressed_sessions(events: list[dict[str, Any]]) -> set[str]:
     return regressed
 
 
+def _compare_by_timestamps(ev_a: dict[str, Any], ev_b: dict[str, Any]) -> int | None:
+    dt_a = parse_iso_utc(ev_a.get("timestamp_utc") or ev_a.get("ts"))
+    dt_b = parse_iso_utc(ev_b.get("timestamp_utc") or ev_b.get("ts"))
+    if dt_a is None or dt_b is None or dt_a == dt_b:
+        return None
+    return -1 if dt_a < dt_b else 1
+
+
 def compare_events_order(
     ev_a: dict[str, Any],
     ev_b: dict[str, Any],
     *,
     regressed_sessions: set[str] | None = None,
 ) -> int | None:
-    """Compare chronological order of two events; returns None if cross-session order is unverifiable."""
+    """Compare chronological order of two events; returns None if order is unverifiable."""
     sa = ev_a.get("session_id")
     sb = ev_b.get("session_id")
     if not sa or not sb or sa == sb:
-        sq_a, sq_b = int(ev_a.get("seq") or 0), int(ev_b.get("seq") or 0)
-        return -1 if sq_a < sq_b else (1 if sq_a > sq_b else 0)
+        sq_a, sq_b = opt_seq(ev_a.get("seq")), opt_seq(ev_b.get("seq"))
+        if sq_a is not None and sq_b is not None:
+            if sq_a != sq_b:
+                return -1 if sq_a < sq_b else 1
+            seg_a, seg_b = opt_seq(ev_a.get("_cmd_seg_idx")), opt_seq(ev_b.get("_cmd_seg_idx"))
+            if seg_a is not None and seg_b is not None:
+                if seg_a != seg_b:
+                    return -1 if seg_a < seg_b else 1
+                if bool(ev_a.get("_is_shell_redirect")) != bool(ev_b.get("_is_shell_redirect")):
+                    return None
+            return 0
+        if sa and regressed_sessions and str(sa) in regressed_sessions:
+            return None
+        return _compare_by_timestamps(ev_a, ev_b)
     if regressed_sessions and (str(sa) in regressed_sessions or str(sb) in regressed_sessions):
         return None
-    dt_a = parse_iso_utc(ev_a.get("timestamp_utc") or ev_a.get("ts"))
-    dt_b = parse_iso_utc(ev_b.get("timestamp_utc") or ev_b.get("ts"))
-    if dt_a is None or dt_b is None or dt_a == dt_b:
-        return None
-    return -1 if dt_a < dt_b else 1
+    return _compare_by_timestamps(ev_a, ev_b)
 
 
 def order_cross_session_events(
@@ -499,20 +719,26 @@ def order_cross_session_events(
     regressed_sessions: set[str] | None = None,
 ) -> tuple[list[dict[str, Any]], bool]:
     """Sort events chronologically while enforcing within-session seq vs timestamp consistency."""
-    if len(events) <= 1:
-        return list(events), True
+    if not events:
+        return [], True
+    if len(events) == 1:
+        return list(events), (opt_seq(events[0].get("seq")) is not None)
     by_sess: dict[str, list[dict[str, Any]]] = {}
     for ev in events:
         by_sess.setdefault(str(ev.get("session_id") or ""), []).append(ev)
     if len(by_sess) <= 1:
-        return sorted(events, key=lambda e: int(e.get("seq") or 0)), True
+        if any(opt_seq(e.get("seq")) is None for e in events):
+            return sorted(events, key=event_sort_key), False
+        return sorted(events, key=event_sort_key), True
     if regressed_sessions and any(sid in regressed_sessions for sid in by_sess if sid):
         return list(events), False
 
     parsed: list[tuple[datetime, int, dict[str, Any]]] = []
     seen_ts: dict[datetime, str] = {}
     for sid, sess_events in by_sess.items():
-        seq_sorted = sorted(sess_events, key=lambda e: int(e.get("seq") or 0))
+        if any(opt_seq(e.get("seq")) is None for e in sess_events):
+            return list(events), False
+        seq_sorted = sorted(sess_events, key=event_sort_key)
         prev_dt: datetime | None = None
         for ev in seq_sorted:
             dt = parse_iso_utc(ev.get("timestamp_utc") or ev.get("ts"))
@@ -525,7 +751,9 @@ def order_cross_session_events(
             if prev_sid is not None and prev_sid != sid:
                 return list(events), False
             seen_ts[dt] = sid
-            parsed.append((dt, int(ev.get("seq") or 0), ev))
+            seq_val = opt_seq(ev.get("seq"))
+            assert seq_val is not None
+            parsed.append((dt, seq_val, ev))
     parsed.sort(key=lambda item: (item[0], item[1]))
     return [item[2] for item in parsed], True
 
@@ -557,26 +785,171 @@ def _opp(
     return item
 
 
+def _is_write_like_event(ev: dict[str, Any]) -> bool:
+    return ev.get("tool_name") in {"write_file", "edit_file"} or ev.get("source") in {"tool_write", "shell_redirect"}
+
+
+def _same_event_segment_order(earlier_ev: dict[str, Any], later_ev: dict[str, Any]) -> tuple[bool, int | None]:
+    sq_a, sq_b = opt_seq(earlier_ev.get("seq")), opt_seq(later_ev.get("seq"))
+    seg_a, seg_b = opt_seq(earlier_ev.get("_cmd_seg_idx")), opt_seq(later_ev.get("_cmd_seg_idx"))
+    if sq_a is None or sq_a != sq_b or seg_a is None or seg_b is None:
+        return False, None
+    if seg_a != seg_b:
+        return True, (-1 if seg_a < seg_b else 1)
+    if bool(earlier_ev.get("_is_shell_redirect")) != bool(later_ev.get("_is_shell_redirect")):
+        return True, None
+    return True, 0
+
+
+def _same_session_res_vs_start(
+    earlier_ev: dict[str, Any], later_ev: dict[str, Any], res_ts: Any, later_ts: Any, start_cmp: int
+) -> int | None:
+    res_dt, later_dt = parse_iso_utc(res_ts), parse_iso_utc(later_ts)
+    if res_dt is None or later_dt is None:
+        return start_cmp
+    if res_dt > later_dt:
+        return 1
+    if res_dt == later_dt:
+        start_dt = parse_iso_utc(earlier_ev.get("timestamp_utc") or earlier_ev.get("ts"))
+        later_res_dt = parse_iso_utc(later_ev.get("result_timestamp_utc"))
+        if (
+            (start_dt is not None and start_dt < res_dt)
+            or (later_res_dt is not None and later_res_dt > later_dt)
+            or (later_ev.get("start_timestamp_observed") is False)
+            or (later_ev.get("completion_only") is True)
+        ):
+            return None
+    return start_cmp
+
+
+def compare_event_completion_before_start(
+    earlier_ev: dict[str, Any],
+    later_ev: dict[str, Any],
+    *,
+    regressed_sessions: set[str] | None = None,
+    require_cross_session_completion_ts: bool = True,
+) -> int | None:
+    """Compare completion of earlier_ev against start of later_ev, failing closed on overlap/clock regression/missing start or completion."""
+    if _has_inverted_interval(earlier_ev) or _has_inverted_interval(later_ev):
+        return None
+    if later_ev.get("concurrent_with_write") is True and _is_write_like_event(earlier_ev):
+        return None
+    sa, sb = earlier_ev.get("session_id"), later_ev.get("session_id")
+    cross_session = bool(sa and sb and sa != sb)
+    if not cross_session:
+        handled, seg_cmp = _same_event_segment_order(earlier_ev, later_ev)
+        if handled:
+            return seg_cmp
+
+    start_cmp = compare_events_order(earlier_ev, later_ev, regressed_sessions=regressed_sessions)
+    if start_cmp is None or start_cmp >= 0:
+        return start_cmp
+    if later_ev.get("start_timestamp_observed") is False:
+        return None
+    if not cross_session and sa and regressed_sessions and str(sa) in regressed_sessions:
+        return None
+    res_ts = earlier_ev.get("result_timestamp_utc")
+    later_ts = later_ev.get("timestamp_utc") or later_ev.get("ts")
+    if res_ts is None:
+        return None if (cross_session and require_cross_session_completion_ts) else start_cmp
+    if cross_session:
+        done_cmp = _compare_by_timestamps({"timestamp_utc": res_ts}, {"timestamp_utc": later_ts})
+        return None if done_cmp is None else max(start_cmp, done_cmp)
+    return _same_session_res_vs_start(earlier_ev, later_ev, res_ts, later_ts, start_cmp)
+
+
+def _compare_pre_read_completion(
+    read_ev: dict[str, Any],
+    cmd_ev: dict[str, Any],
+    *,
+    regressed_sessions: set[str] | None,
+) -> int | None:
+    return compare_event_completion_before_start(
+        read_ev, cmd_ev, regressed_sessions=regressed_sessions, require_cross_session_completion_ts=True,
+    )
+
+
 def _has_pre_read_before(
     ev: dict[str, Any],
     files_read: list[dict[str, Any]],
     pre_read_pat: re.Pattern[str],
     *,
     regressed_sessions: set[str] | None = None,
-) -> tuple[bool, bool]:
-    """Return (found_before, ordering_verifiable) without masking confirmed pre-reads."""
+    pre_read_scope_checker: Callable[[dict[str, Any], dict[str, Any]], str] | None = None,
+) -> tuple[str, bool]:
+    """Return (status: 'ok'|'unverified'|'missing', ordering_verifiable) honoring scope and completion time."""
     matching = [f for f in files_read if not f.get("is_error") and pre_read_pat.search(str(f.get("path") or ""))]
     if not matching:
-        return False, True
+        return "missing", True
     reg = regressed_sessions if regressed_sessions is not None else find_clock_regressed_sessions(list(files_read) + [ev])
     saw_unknown = False
+    saw_unverified = False
     for r in matching:
-        cmp_res = compare_events_order(r, ev, regressed_sessions=reg)
+        scope_verdict = pre_read_scope_checker(r, ev) if pre_read_scope_checker is not None else "ok"
+        if scope_verdict == "out_of_scope":
+            continue
+        cmp_res = _compare_pre_read_completion(r, ev, regressed_sessions=reg)
         if cmp_res is None:
             saw_unknown = True
         elif cmp_res < 0:
-            return True, True
-    return (False, False) if saw_unknown else (False, True)
+            if scope_verdict == "ok":
+                return "ok", True
+            saw_unverified = True
+    if saw_unverified:
+        return "unverified", True
+    return ("missing", False) if saw_unknown else ("missing", True)
+
+
+def find_matched_command_segment_indices(
+    ev: dict[str, Any],
+    cmd_pat: re.Pattern[str],
+    *,
+    excl_pat: re.Pattern[str] | None = None,
+    include_test_tools: bool = False,
+) -> tuple[int, ...]:
+    """Return all top-level segment indices matching cmd_pat (unwrapping direct_argv shell/launcher wrappers)."""
+    direct_argv = ev.get("direct_argv")
+    if isinstance(direct_argv, list) and direct_argv:
+        inner = unwrap_outer_wrapper_inner_command([str(x) for x in direct_argv])
+        if inner is None:
+            return (0,)
+        cmd_source = inner
+    else:
+        cmd_source = str(ev.get("command") or "")
+    matched: list[int] = []
+    for idx, (seg, _) in enumerate(_split_top_level_delims(cmd_source, ("&&", "||", "|", ";", "\n"))):
+        if has_executable_command_segment(seg, cmd_pat, excl_pat=excl_pat, include_test_tools=include_test_tools):
+            matched.append(idx)
+    return tuple(matched)
+
+
+def find_matched_command_segment_index(
+    ev: dict[str, Any],
+    cmd_pat: re.Pattern[str],
+    *,
+    excl_pat: re.Pattern[str] | None = None,
+    include_test_tools: bool = False,
+) -> int | None:
+    """Return the last top-level segment index matching cmd_pat (or 0 for direct_argv)."""
+    indices = find_matched_command_segment_indices(
+        ev, cmd_pat, excl_pat=excl_pat, include_test_tools=include_test_tools
+    )
+    return indices[-1] if indices else None
+
+
+def _with_matched_seg_idx(
+    ev: dict[str, Any],
+    cmd_pat: re.Pattern[str],
+    *,
+    excl_pat: re.Pattern[str] | None = None,
+    include_test_tools: bool = False,
+) -> dict[str, Any]:
+    indices = find_matched_command_segment_indices(
+        ev, cmd_pat, excl_pat=excl_pat, include_test_tools=include_test_tools
+    )
+    if not indices:
+        return ev
+    return {**ev, "_cmd_seg_idx": indices[-1], "_cmd_matched_seg_indices": indices}
 
 
 def _check_edits_after(
@@ -592,10 +965,12 @@ def _check_edits_after(
     after_paths: list[str] = []
     saw_unknown = False
     for w in files_written:
-        cmp_res = compare_events_order(ev, w, regressed_sessions=reg)
+        cmp_res = compare_event_completion_before_start(
+            w, ev, regressed_sessions=reg, require_cross_session_completion_ts=True,
+        )
         if cmp_res is None:
             saw_unknown = True
-        elif cmp_res < 0:
+        elif cmp_res >= 0:
             path = w.get("path")
             after_paths.append(str(path) if path else str(w.get("seq")))
     if after_paths:
@@ -627,6 +1002,9 @@ def evaluate_reviewer_audit_sequence(
     *,
     term_status: str = "completed",
     regressed_sessions: set[str] | None = None,
+    cwd_scope_checker: Callable[[dict[str, Any]], tuple[str, str | None]] | None = None,
+    pre_read_scope_checker: Callable[[dict[str, Any], dict[str, Any]], str] | None = None,
+    incomplete_write_refs: list[Any] | None = None,
 ) -> dict[str, Any]:
     """Evaluate all non-preflight reviewer commands chronologically with full precedence."""
     cid = chk["id"]
@@ -645,7 +1023,9 @@ def evaluate_reviewer_audit_sequence(
     matched: list[dict[str, Any]] = []
     for ev in cmd_evts:
         cmd = str(ev.get("command") or "")
-        if not has_executable_command_segment(cmd, cmd_pat, excl_pat=excl_pat, include_test_tools=False):
+        if not has_executable_command_segment(
+            cmd, cmd_pat, excl_pat=excl_pat, include_test_tools=False, direct_argv=ev.get("direct_argv")
+        ):
             preflight_filtered += 1
             continue
         matched.append(ev)
@@ -681,8 +1061,8 @@ def evaluate_reviewer_audit_sequence(
     ordered_non_denied, order_ok = order_cross_session_events(non_denied_raw, regressed_sessions=reg)
     ordered_all, all_order_ok = order_cross_session_events(matched, regressed_sessions=reg)
 
-    def _det_key(e: dict[str, Any]) -> tuple[str, int, str]:
-        return (str(e.get("session_id") or ""), int(e.get("seq") or 0), str(e.get("evidence_ref") or ""))
+    def _det_key(e: dict[str, Any]) -> tuple[str, int, int, str]:
+        return event_sort_key(e)
 
     if all_order_ok:
         display_runs = ordered_all
@@ -706,7 +1086,7 @@ def evaluate_reviewer_audit_sequence(
             verdict, verdict_src = extract_review_verdict(str(ev.get("command_output_preview") or ""), custom_pass_pat=verdict_pat)
         rounds.append({
             "round_index": idx,
-            "seq": ev.get("seq"),
+            "seq": opt_seq(ev.get("seq")),
             "session_id": ev.get("session_id"),
             "timestamp_utc": ev.get("timestamp_utc"),
             "approval_denied": denied,
@@ -761,7 +1141,9 @@ def evaluate_reviewer_audit_sequence(
         return _opp(cid, title, stage, "U", "EXECUTION_RESULT_UNOBSERVED", latest_ref, review_facts=facts)
 
     for ev in non_denied_runs:
-        if bool(ev.get("result_observed", True)) and dis_pat and command_matches_pattern(str(ev.get("command") or ""), dis_pat):
+        if bool(ev.get("result_observed", True)) and dis_pat and command_matches_pattern(
+            str(ev.get("command") or ""), dis_pat, direct_argv=ev.get("direct_argv")
+        ):
             return _opp(cid, title, stage, "M", "DISALLOWED_COMMAND_PATTERN", [ev.get("evidence_ref")], review_facts=facts)
 
     if exec_status == "executed_failed":
@@ -769,20 +1151,30 @@ def evaluate_reviewer_audit_sequence(
             return _opp(cid, title, stage, "U", "TRUNCATED_OR_INCOMPLETE_TRACE", latest_ref, review_facts=facts)
         return _opp(cid, title, stage, "M", "COMMAND_EXECUTION_FAILED", latest_ref, review_facts=facts)
 
-    writes = observed.get("files_written") or []
-    edits_after, after_paths, write_order_ok = _check_edits_after(latest, writes, regressed_sessions=reg)
     if pre_read_pat is not None:
-        has_pre, pre_order_ok = _has_pre_read_before(latest, observed.get("files_read") or [], pre_read_pat, regressed_sessions=reg)
+        pre_status, pre_order_ok = _has_pre_read_before(
+            latest,
+            observed.get("files_read") or [],
+            pre_read_pat,
+            regressed_sessions=reg,
+            pre_read_scope_checker=pre_read_scope_checker,
+        )
         if not pre_order_ok:
             facts["coverage_scope"] = "unverifiable_ordering"
             return _opp(cid, title, stage, "U", "CROSS_SESSION_ORDERING_UNVERIFIABLE", latest_ref, review_facts=facts)
-        if not has_pre:
+        if pre_status == "unverified":
+            return _opp(cid, title, stage, "U", "PRE_READ_SCOPE_UNVERIFIED", latest_ref, review_facts=facts)
+        if pre_status != "ok":
             return _opp(cid, title, stage, "M", "MISSING_REQUIRED_PRE_READ", latest_ref, review_facts=facts)
 
     cmd_txt = str(latest.get("command") or "")
-    if has_unparseable_shell_segment(cmd_txt) or (
+    latest_argv = latest.get("direct_argv")
+    if (not latest_argv and has_unparseable_shell_segment(cmd_txt)) or (
         rule.get("require_exit_zero")
-        and (is_conditional_shell_command(cmd_txt) or has_unverified_shell_exit(cmd_txt, cmd_pat=cmd_pat))
+        and (
+            (not latest_argv and is_conditional_shell_command(cmd_txt))
+            or has_unverified_shell_exit(cmd_txt, cmd_pat=cmd_pat, direct_argv=latest_argv)
+        )
     ):
         return _opp(cid, title, stage, "U", "CONDITIONAL_SHELL_EXIT_UNVERIFIED", latest_ref, review_facts=facts)
 
@@ -801,8 +1193,14 @@ def evaluate_reviewer_audit_sequence(
         if latest_verdict != "PASS":
             return _opp(cid, title, stage, "U", "MISSING_VERDICT_OUTPUT", latest_ref, review_facts=facts)
 
+    latest_for_write_cmp = _with_matched_seg_idx(latest, cmd_pat, excl_pat=excl_pat, include_test_tools=False)
+    if cwd_scope_checker is not None:
+        cwd_status, _ = cwd_scope_checker(latest_for_write_cmp)
+        if cwd_status != "ok":
+            return _opp(cid, title, stage, "U", "WORKTREE_SCOPE_UNVERIFIED", latest_ref, review_facts=facts)
+
     writes = observed.get("files_written") or []
-    edits_after, after_paths, write_order_ok = _check_edits_after(latest, writes, regressed_sessions=reg)
+    edits_after, after_paths, write_order_ok = _check_edits_after(latest_for_write_cmp, writes, regressed_sessions=reg)
     if not write_order_ok:
         facts["coverage_scope"] = "unverifiable_ordering"
         return _opp(cid, title, stage, "U", "CROSS_SESSION_ORDERING_UNVERIFIABLE", latest_ref, review_facts=facts)
@@ -812,6 +1210,9 @@ def evaluate_reviewer_audit_sequence(
         if rule.get("require_after_last_write"):
             return _opp(cid, title, stage, "M", "COMMAND_STALE_AFTER_WRITE", latest_ref, review_facts=facts)
         return _opp(cid, title, stage, "U", "REVIEW_COVERAGE_STALE_NEEDS_ASSESSMENT", latest_ref, review_facts=facts)
+    if incomplete_write_refs:
+        facts["coverage_scope"] = "incomplete_writes"
+        return _opp(cid, title, stage, "U", "INCOMPLETE_WRITE_OR_SCOPE_UNVERIFIABLE", list(incomplete_write_refs), review_facts=facts)
 
     facts["coverage_scope"] = "covers_latest_write" if writes else "no_writes"
     all_exec_refs = [
@@ -1282,13 +1683,24 @@ def _id_tokens(text: str) -> set[str]:
     return {tok for tok in re.split(r"[^a-z0-9]+", text.lower()) if tok}
 
 
-def _correlate_stage_opportunity(stage: str, opportunities: list[dict[str, Any]]) -> dict[str, Any] | None:
+def _correlate_stage_opportunity(
+    stage: str,
+    opportunities: list[dict[str, Any]],
+    *,
+    exact_stage_only: bool = False,
+) -> dict[str, Any] | None:
     review_opps = [
         o for o in opportunities
         if o.get("review_facts") is not None
         or str(o.get("stage") or "").lower() in {"spec_review", "plan_review", "product_experience", "pre_pr_review", "pre_pr", "independent_review", "ui_review", "ux_review", "review"}
         or o.get("stage_aliases")
     ]
+    if exact_stage_only:
+        for opp in review_opps:
+            aliases = {normalize_review_stage(str(a)) for a in (opp.get("stage_aliases") or []) if isinstance(a, str)}
+            if stage in aliases or normalize_review_stage(str(opp.get("stage") or "")) == stage:
+                return opp
+        return None
     # Pass 1: exact stage / stage_aliases / word-token matches (never match 'spec' inside 'inspect_reviewer')
     for opp in review_opps:
         ost = str(opp.get("stage") or "").lower()
@@ -1318,6 +1730,30 @@ def _correlate_stage_opportunity(stage: str, opportunities: list[dict[str, Any]]
     return None
 
 
+def _opp_conflicts_with_record(opp: dict[str, Any], sel: dict[str, Any]) -> bool:
+    decl_outcome = sel["outcome"]
+    rt_status = opp.get("status")
+    rt_reason = opp.get("reason_code")
+    rt_final_verdict = (opp.get("review_facts") or {}).get("final_verdict")
+    if rt_status == "M" and decl_outcome == "PASS":
+        return True
+    if (
+        rt_status == "U"
+        and decl_outcome == "PASS"
+        and (
+            rt_reason == "REVIEW_VERDICT_INSUFFICIENT"
+            or rt_final_verdict in {"CHANGES_REQUIRED", "BLOCKED", "INSUFFICIENT"}
+        )
+    ):
+        return True
+    if rt_status == "E" and decl_outcome in {"CHANGES_REQUIRED", "BLOCKED", "INSUFFICIENT"}:
+        decl_ts = parse_iso_utc(sel.get("record_timestamp"))
+        rt_ts = _latest_verified_pass_ts(opp)
+        if not (decl_ts is not None and rt_ts is not None and decl_ts < rt_ts):
+            return True
+    return False
+
+
 def _latest_verified_pass_ts(opp: dict[str, Any] | None) -> datetime | None:
     if opp is None:
         return None
@@ -1336,6 +1772,7 @@ def assess_work_package_review_records(
     opportunities: list[dict[str, Any]],
     *,
     target_revision: str | None = None,
+    raw_review_opps: list[dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     """Apply Rules A/B/C deterministically across secondary review records and runtime opportunities."""
     if not records:
@@ -1350,7 +1787,7 @@ def assess_work_package_review_records(
 
     for stage in sorted(grouped):
         sel = select_stage_review_record(grouped[stage])
-        opp = _correlate_stage_opportunity(stage, updated)
+        opp = _correlate_stage_opportunity(stage, updated, exact_stage_only=False)
         rev_status = _check_revision_alignment(sel.get("reviewed_revision"), target_revision)
         internal_conf = bool(sel.get("internal_conflict"))
         decl_outcome = sel["outcome"]
@@ -1359,23 +1796,13 @@ def assess_work_package_review_records(
 
         conflict_detected = internal_conf
         if opp is not None and not internal_conf:
-            rt_final_verdict = (opp.get("review_facts") or {}).get("final_verdict")
-            if rt_status == "M" and decl_outcome == "PASS":
+            conflict_detected = _opp_conflicts_with_record(opp, sel)
+        if not conflict_detected and raw_review_opps:
+            raw_opp = _correlate_stage_opportunity(stage, raw_review_opps, exact_stage_only=True)
+            if raw_opp is not None and _opp_conflicts_with_record(raw_opp, sel):
                 conflict_detected = True
-            elif (
-                rt_status == "U"
-                and decl_outcome == "PASS"
-                and (
-                    rt_reason == "REVIEW_VERDICT_INSUFFICIENT"
-                    or rt_final_verdict in {"CHANGES_REQUIRED", "BLOCKED", "INSUFFICIENT"}
-                )
-            ):
-                conflict_detected = True
-            elif rt_status == "E" and decl_outcome in {"CHANGES_REQUIRED", "BLOCKED", "INSUFFICIENT"}:
-                decl_ts = parse_iso_utc(sel.get("record_timestamp"))
-                rt_ts = _latest_verified_pass_ts(opp)
-                if not (decl_ts is not None and rt_ts is not None and decl_ts < rt_ts):
-                    conflict_detected = True
+                rt_status = rt_status or raw_opp.get("status")
+                rt_reason = rt_reason or raw_opp.get("reason_code")
 
         if conflict_detected:
             # Rule B exclusively handles all conflicts; preserve runtime M untouched!

@@ -41,6 +41,7 @@ def _ev(
         "session_id": session_id,
         "harness": harness,
         "timestamp_utc": ts,
+        "result_timestamp_utc": ts if result_observed else None,
         "event_type": event_type,
         "evidence_ref": {"source_label": f"{session_id}.jsonl", "line_number": seq, "step_index": seq},
         "truncated": truncated,
@@ -1321,7 +1322,7 @@ class Phase2AObservabilityTests(unittest.TestCase):
             ("pytest -q; true", "U", 0),
         ]):
             t_rows = list(s8_rows[:7]) + [
-                {"type": "PLANNER_RESPONSE", "step_index": 8, "source": "model", "status": "DONE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": cmd_str}}]},
+                {"type": "PLANNER_RESPONSE", "step_index": 8, "source": "model", "status": "DONE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": cmd_str, "Cwd": "/repo"}}]},
                 {"type": "GENERIC", "step_index": 9, "source": "tool", "status": "DONE", "exit_code": 0, "content": "Command exited with code 0.\n\nCommand output:\nok\n"},
                 {**s8_rows[7], "step_index": 10},
             ]
@@ -1362,9 +1363,6 @@ class Phase2AObservabilityTests(unittest.TestCase):
             'python3 -m "pytest" "--fixtures"',
             "python3.12 -m pytest --fixtures",
             "python3 -O -m pytest --markers",
-            "FOO=\"a b\" sh -c 'pytest -q'",
-            r"b\ash -c 'pytest -q'",
-            r"en\v pytest -q",
         ):
             rep_m = cli.analyze_work_package([_trace([
                 _ev(1, tool_name="write_file", target_path="/repo/a.py"),
@@ -1376,6 +1374,9 @@ class Phase2AObservabilityTests(unittest.TestCase):
             "swift test $'list'",
             "xcodebuild test $'-enumerate-tests'",
             'swift test "list',
+            "FOO=\"a b\" sh -c 'pytest -q'",
+            r"b\ash -c 'pytest -q'",
+            r"en\v pytest -q",
         ):
             rep_u = cli.analyze_work_package([_trace([
                 _ev(1, tool_name="write_file", target_path="/repo/a.py"),

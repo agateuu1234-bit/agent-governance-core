@@ -28,6 +28,7 @@ from .config_adapter import (
     restore_adapter,
     verify_adapter,
 )
+from .emit_redactor import redact_payload, redact_text
 from .resolver import (
     AgcBlockedError,
     compact_load_payload,
@@ -72,12 +73,32 @@ def _read_task_raw(args: argparse.Namespace) -> str:
     return sys.stdin.read()
 
 
-def _build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="agc", description="AGC Core — Lightweight Governance Resolver CLI.")
+class _RedactingArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser that redacts home paths on error/usage streams when requested."""
+
+    def __init__(self, *args: Any, redact_paths: bool = False, **kwargs: Any) -> None:
+        self._redact_paths = redact_paths
+        super().__init__(*args, **kwargs)
+
+    def _print_message(self, message: str, file: Any = None) -> None:
+        if message and self._redact_paths:
+            message = redact_text(message)
+        super()._print_message(message, file)
+
+
+def _build_parser(*, redact_paths: bool = False) -> argparse.ArgumentParser:
+    def _subparser_factory(**kwargs: Any) -> _RedactingArgumentParser:
+        return _RedactingArgumentParser(redact_paths=redact_paths, **kwargs)
+
+    p = _RedactingArgumentParser(
+        prog="agc",
+        description="AGC Core — Lightweight Governance Resolver CLI.",
+        redact_paths=redact_paths,
+    )
     p.add_argument("--library", type=Path, default=None, help="Path to the central governance library directory.")
     p.add_argument("--source-root", action="append", default=[], help="Trusted external root mapping as alias=/abs/path.")
     p.add_argument("--profile", type=Path, default=None, help="Optional agc-profile/v1 JSON path.")
-    sub = p.add_subparsers(dest="cmd", required=True)
+    sub = p.add_subparsers(dest="cmd", required=True, parser_class=_subparser_factory)
 
     p_res = sub.add_parser("resolve", help="Resolve workflows and skills for a structured task proposal.")
     p_res.add_argument("--task-json", help="Inline task JSON object.")
@@ -99,7 +120,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_disc.add_argument("--query", help="Case-insensitive keyword filter across name, description, domains, and tags.")
 
     p_sk = sub.add_parser("skill", help="Manage centrally owned third-party skills in the central library.")
-    sk_sub = p_sk.add_subparsers(dest="skill_cmd", required=True)
+    sk_sub = p_sk.add_subparsers(dest="skill_cmd", required=True, parser_class=_subparser_factory)
     sk_sub.add_parser("list", help="List centrally discoverable skills with ownership state.")
 
     p_srch = sk_sub.add_parser("search", help="Search central skills or an external repository.")
@@ -142,7 +163,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ver.add_argument("skill", nargs="?", help="Optional single skill name to verify.")
 
     p_ad = sub.add_parser("adapter", help="Inspect, render, preview, deploy, verify, and restore agent config adapters.")
-    ad_sub = p_ad.add_subparsers(dest="adapter_cmd", required=True)
+    ad_sub = p_ad.add_subparsers(dest="adapter_cmd", required=True, parser_class=_subparser_factory)
 
     def _add_common_adapter_flags(sp: argparse.ArgumentParser, include_scope: bool = True) -> None:
         sp.add_argument("--agent", required=True, help="Target adapter agent (antigravity|codex).")
@@ -241,6 +262,9 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Optional normalized review-routing record file (JSON or Markdown, repeatable).",
     )
     p_an.add_argument("--target-revision", default=None, help="Expected target revision SHA for work-package review alignment.")
+    p_an.add_argument("--project-root", default=None, help="Optional explicit project root path for scoped worktree verification.")
+    p_an.add_argument("--window-start", default=None, help="Optional inclusive UTC ISO-8601 window start boundary.")
+    p_an.add_argument("--window-end", default=None, help="Optional exclusive UTC ISO-8601 window end boundary.")
     p_an.add_argument("--redact-paths", action="store_true", help="Replace local home directory prefixes with <HOME>.")
     p_an.add_argument("--output", type=Path, default=None, help="Optional output file path.")
     return p
@@ -414,8 +438,9 @@ def _run_analyze_cmd(
 ) -> int:
     checks = load_checkpack(args.checks) if args.checks is not None else None
     declared = _build_declared_context(lib_res, roots, profile_path)
+    # Canonical-internal analysis: ALWAYS load canonical raw traces unredacted.
     traces = [
-        load_trace(inp, harness=args.harness, fmt=args.format, redact_paths=bool(args.redact_paths))
+        load_trace(inp, harness=args.harness, fmt=args.format, redact_paths=False)
         for inp in args.input
     ]
     if args.work_package:
@@ -436,6 +461,9 @@ def _run_analyze_cmd(
             governance_mode=args.governance_mode,
             review_records=review_records,
             target_revision=args.target_revision,
+            project_root=args.project_root,
+            window_start=args.window_start,
+            window_end=args.window_end,
         )
     else:
         reports = [
@@ -448,21 +476,42 @@ def _run_analyze_cmd(
                 roots=roots or None,
                 profile_path=profile_path,
                 governance_mode=args.governance_mode,
+                project_root=args.project_root,
+                window_start=args.window_start,
+                window_end=args.window_end,
             )
             for tr in traces
         ]
         payload = reports[0] if len(reports) == 1 else {**aggregate_reports(reports), "reports": reports}
+    # Redact-on-emit: redact structured payload ONCE before JSON or Markdown rendering.
+    if args.redact_paths:
+        payload = redact_payload(payload)
     if args.output_format == "markdown":
-        _write_text_output(render_markdown_report(payload), args.output)
+        rendered = render_markdown_report(payload)
+        if args.redact_paths:
+            rendered = redact_text(rendered)
+        _write_text_output(rendered, args.output)
         return 0
     _write_text_output(json.dumps(payload, indent=2), args.output)
     return 0
 
 
+def _has_redact_paths_flag(raw_argv: list[str]) -> bool:
+    for tok in raw_argv:
+        if tok == "--":
+            break
+        if len(tok) >= 3 and "--redact-paths".startswith(tok):
+            return True
+    return False
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint."""
-    parser = _build_parser()
-    args = parser.parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    redact_requested = _has_redact_paths_flag(raw_argv)
+    parser = _build_parser(redact_paths=redact_requested)
+    args = parser.parse_args(raw_argv)
+    redact_requested = bool(getattr(args, "redact_paths", False))
     if args.cmd not in {"adapter", "trace", "analyze"} and args.library is None:
         parser.error("the following arguments are required: --library")
     try:
@@ -524,8 +573,16 @@ def main(argv: list[str] | None = None) -> int:
             return _emit(payload, code)
         return _emit(discover_skills(lib_res, roots, args.domain, args.harness, args.query), 0)
     except AgcBlockedError as exc:
+        err_payload: dict[str, Any] = {
+            "status": "BLOCKED",
+            "reason": exc.reason,
+            "is_authorization_or_pass": False,
+            **exc.extra,
+        }
+        if redact_requested:
+            err_payload = redact_payload(err_payload)
         return _emit(
-            {"status": "BLOCKED", "reason": exc.reason, "is_authorization_or_pass": False, **exc.extra},
+            err_payload,
             exc.code,
             compact=bool(getattr(args, "compact", False)),
         )

@@ -252,7 +252,7 @@ class AnalyticsTests(unittest.TestCase):
         f1b_trace["events"][-1]["text_preview"] = None
         f1b_trace["events"][-1]["command_output_preview"] = "Verdict: PASS"
 
-        f1b_report = analyze_trace(f1b_trace, checks=_dev_checkpack())
+        f1b_report = analyze_trace(f1b_trace, checks=_dev_checkpack(), roots={"library": Path("/gov")})
         by_id = _opp_by_id(f1b_report)
         self.assertEqual(by_id["snapshot_persistence"]["status"], "E")
         self.assertEqual(by_id["resolved_workflows_read"]["status"], "E")

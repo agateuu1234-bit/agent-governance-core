@@ -5,6 +5,8 @@
 *.pem
 *secret*
 *token*
+!agc_core/token_metering.py
+!tests/test_token_metering.py
 
 # Raw captures and unredacted execution logs
 *.raw.jsonl

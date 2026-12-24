@@ -15,22 +15,38 @@ import re
 import shlex
 from typing import Any
 
+from .canonical_ir import event_sort_key, normalize_trace_ir, opt_seq
 from .resolver import STATE_SCHEMA, AgcBlockedError, load_state, normalize_harness
 from .review_eval import (
     assess_work_package_review_records,
     command_matches_pattern,
     compare_events_order,
     evaluate_reviewer_audit_sequence,
-    extract_review_verdict,
     find_clock_regressed_sessions,
-    has_executable_command_segment,
-    has_unparseable_shell_segment,
-    has_unverified_shell_exit,
-    is_approval_denied_event,
     load_review_records,
     order_cross_session_events,
 )
-from .trace_adapter import is_conditional_shell_command
+from .scoped_eval import (
+    ScopeContext,
+    eval_scoped_command_match,
+    eval_scoped_layer_b_checks,
+    partition_exempted_sessions,
+    render_verification_scope_markdown,
+    select_scope_context,
+)
+from .token_metering import (
+    aggregate_terminal_statuses,
+    build_uniform_agg_window,
+    default_token_usage as _default_token_usage,
+    detect_report_window_overlaps,
+    extract_report_window_entry as _extract_report_window_entry,
+    format_token_usage_markdown as _format_token_usage_line,
+    meter_trace,
+    meter_work_package,
+    normalize_token_usage as _normalize_token_usage,
+    parse_window_bounds,
+    project_workflow_window,
+)
 
 CHECKS_SCHEMA = "agc-analytics-checks/v1"
 REPORT_SCHEMA = "agc-analytics-report/v1"
@@ -192,44 +208,6 @@ def _is_write_tool(ev: dict[str, Any]) -> bool:
     return ev.get("tool_name") in {"write_file", "edit_file"} and not ev.get("is_error") and bool(ev.get("result_observed", True))
 
 
-def _default_token_usage() -> dict[str, Any]:
-    return {
-        "status": "unknown",
-        "source": None,
-        "accounting": None,
-        "scope": "session_api_total_not_agc_overhead",
-        "input_tokens": None,
-        "output_tokens": None,
-        "cache_read_tokens": None,
-        "turns_with_usage": 0,
-        "turns_total": 0,
-        "coverage_ratio": None,
-        "checkpoint_turns_excluded": 0,
-    }
-
-
-def _normalize_token_usage(raw_usage: Any) -> dict[str, Any]:
-    if not isinstance(raw_usage, dict) or raw_usage.get("status") != "observed":
-        base = _default_token_usage()
-        if isinstance(raw_usage, dict):
-            base["turns_total"] = int(raw_usage.get("turns_total") or 0)
-            base["checkpoint_turns_excluded"] = int(raw_usage.get("checkpoint_turns_excluded") or 0)
-        return base
-    return {
-        "status": "observed",
-        "source": raw_usage.get("source") or "native_log_metadata",
-        "accounting": raw_usage.get("accounting"),
-        "scope": raw_usage.get("scope") or "session_api_total_not_agc_overhead",
-        "input_tokens": raw_usage.get("input_tokens"),
-        "output_tokens": raw_usage.get("output_tokens"),
-        "cache_read_tokens": raw_usage.get("cache_read_tokens"),
-        "turns_with_usage": int(raw_usage.get("turns_with_usage") or 0),
-        "turns_total": int(raw_usage.get("turns_total") or 0),
-        "coverage_ratio": raw_usage.get("coverage_ratio"),
-        "checkpoint_turns_excluded": int(raw_usage.get("checkpoint_turns_excluded") or 0),
-    }
-
-
 def _record_error_bucket(
     ev: dict[str, Any],
     *,
@@ -355,6 +333,7 @@ def _extract_observed(trace: dict[str, Any]) -> dict[str, Any]:
                 "seq": ev.get("seq"),
                 "session_id": ev.get("session_id"),
                 "timestamp_utc": ev.get("timestamp_utc"),
+                "result_timestamp_utc": ev.get("result_timestamp_utc"),
                 "path": str(ev["target_path"]),
                 "is_error": bool(ev.get("is_error")),
                 "error_class": err_cls,
@@ -366,6 +345,7 @@ def _extract_observed(trace: dict[str, Any]) -> dict[str, Any]:
                 "session_id": ev.get("session_id"),
                 "harness": ev.get("harness") or (trace.get("session") or {}).get("harness"),
                 "timestamp_utc": ev.get("timestamp_utc"),
+                "result_timestamp_utc": ev.get("result_timestamp_utc"),
                 "path": str(ev["target_path"]),
                 "tool_name": tname,
                 "evidence_ref": ref,
@@ -406,14 +386,14 @@ def _extract_observed(trace: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _collect_saved_snapshot_paths(observed: dict[str, Any]) -> list[tuple[int, str, bool]]:
+def _collect_saved_snapshot_paths(observed: dict[str, Any]) -> list[tuple[int | None, str, bool]]:
     """Return `(seq, save_path, exited_zero)` strictly from observed `agc resolve --save` argv."""
-    found: list[tuple[int, str, bool]] = []
+    found: list[tuple[int | None, str, bool]] = []
     for inv in observed["agc_invocations"]:
         save_arg = inv.get("save_path_arg")
         if save_arg and _is_resolve_command(inv.get("command")):
             ok = inv.get("exit_code") == 0 and not inv.get("is_error") and bool(inv.get("result_observed", True))
-            found.append((int(inv["seq"]), str(save_arg), ok))
+            found.append((opt_seq(inv.get("seq")), str(save_arg), ok))
     return found
 
 
@@ -459,6 +439,7 @@ def _agc_payload_signature(payload: dict[str, Any]) -> str:
     norm = {
         "status": status,
         "task_id": _pick_scalar("task_id"),
+        "workspace": _pick_scalar("workspace"),
         "work_class": _pick_scalar("work_class"),
         "catalog_schema": _pick_scalar("catalog_schema"),
         "governance_mode": _pick_scalar("governance_mode"),
@@ -485,9 +466,9 @@ def _scan_agc_invocations(
     last_resolve: dict[str, Any] | None = None
     last_load: dict[str, Any] | None = None
     last_terminal_payload: dict[str, Any] | None = None
-    last_resolution_seq = 0
+    last_resolution_seq: int | None = 0
     latest_kind: str | None = None
-    resolve_history: list[tuple[int, str | None]] = []
+    resolve_history: list[tuple[int | None, str | None]] = []
     unrecovered_perm_ref: Any = None
     any_truncated_agc = False
     had_truncated_resolve = False
@@ -495,17 +476,10 @@ def _scan_agc_invocations(
     final_reason: str | None = None
 
     raw_invs = list(observed["agc_invocations"])
-    ordered_invs, res_order_ok = (
-        order_cross_session_events(raw_invs, regressed_sessions=regressed_sessions)
-        if len(raw_invs) > 1
-        else (raw_invs, True)
-    )
+    ordered_invs, res_order_ok = order_cross_session_events(raw_invs, regressed_sessions=regressed_sessions)
     ambig_resolution = False
     if not res_order_ok:
-        ordered_invs = sorted(
-            raw_invs,
-            key=lambda e: (str(e.get("session_id") or ""), int(e.get("seq") or 0), str(e.get("evidence_ref") or "")),
-        )
+        ordered_invs = sorted(raw_invs, key=event_sort_key)
         distinct_sigs = {
             _agc_payload_signature(inv["agc_payload"])
             for inv in ordered_invs
@@ -532,12 +506,13 @@ def _scan_agc_invocations(
                 final_reason = reason
         if status in {"RESOLVED", "LOADED"}:
             unrecovered_perm_ref = None
-            last_resolution_seq = int(inv["seq"])
+            inv_seq = opt_seq(inv.get("seq"))
+            last_resolution_seq = inv_seq
             if status == "RESOLVED":
                 last_resolve = payload
                 latest_kind = "resolve"
                 tid = payload.get("task_id")
-                resolve_history.append((int(inv["seq"]), str(tid) if tid else None))
+                resolve_history.append((inv_seq, str(tid) if tid else None))
             else:
                 last_load = payload
                 latest_kind = "load"
@@ -777,6 +752,7 @@ def _build_resolved(
         **st_fields,
         "ambiguous_cross_session_resolution": ambig_res,
         "task_id": None if ambig_res else _first_non_empty_value(auth_sources, "task_id"),
+        "workspace": None if ambig_res else _first_non_empty_value(auth_sources, "workspace"),
         "work_class": None if ambig_res else _first_non_empty_value(auth_sources, "work_class"),
         "catalog_schema": None if ambig_res else _first_non_empty_value(meta_sources, "catalog_schema"),
         "governance_mode": None if ambig_res else _first_non_empty_value(meta_sources, "governance_mode"),
@@ -931,7 +907,7 @@ def _find_canonical_read_ordered(
     observed: dict[str, Any],
     canonical_path: str | None,
     *,
-    min_seq: int = 0,
+    min_seq: int | None = 0,
     boundary_event: dict[str, Any] | None = None,
     regressed_sessions: set[str] | None = None,
 ) -> tuple[dict[str, Any] | None, bool]:
@@ -952,8 +928,12 @@ def _find_canonical_read_ordered(
                 saw_unverifiable = True
             elif cmp_res < 0:
                 return f, True
-        elif int(f["seq"]) > min_seq:
-            return f, True
+        else:
+            f_seq = opt_seq(f.get("seq"))
+            if f_seq is None or min_seq is None:
+                saw_unverifiable = True
+            elif f_seq > min_seq:
+                return f, True
     return (None, not saw_unverifiable)
 
 
@@ -1100,11 +1080,9 @@ def _compute_read_boundary(
     observed: dict[str, Any] | None = None,
     *,
     regressed_sessions: set[str] | None = None,
-) -> tuple[int, bool, dict[str, Any] | None, bool]:
+) -> tuple[int | None, bool, dict[str, Any] | None, bool]:
     invs = (observed or {}).get("agc_invocations") or []
-    ordered_invs, inv_order_ok = (
-        order_cross_session_events(invs, regressed_sessions=regressed_sessions) if len(invs) > 1 else (invs, True)
-    )
+    ordered_invs, inv_order_ok = order_cross_session_events(invs, regressed_sessions=regressed_sessions)
     res_invs = [
         inv for inv in ordered_invs
         if isinstance(inv.get("agc_payload"), dict) and inv["agc_payload"].get("status") in {"RESOLVED", "LOADED"}
@@ -1114,7 +1092,7 @@ def _compute_read_boundary(
 
     if res_invs:
         latest_inv = res_invs[-1]
-        latest_seq = int(latest_inv.get("seq") or 0)
+        latest_seq = opt_seq(latest_inv.get("seq"))
         cp_events = [
             ev for ev in list(trace.get("events") or [])
             if ev.get("event_type") == "system_note" and ev.get("raw_tool_name") == "CHECKPOINT"
@@ -1142,12 +1120,16 @@ def _compute_read_boundary(
                 same_epoch_invs.append(inv)
         if same_epoch_invs:
             boundary = same_epoch_invs[0]
-            b_seq = int(boundary.get("seq") or 0)
-            is_rec = cp_before_ev is not None or (b_seq == latest_seq and resolved.get("latest_resolution_kind") == "load")
+            b_seq = opt_seq(boundary.get("seq"))
+            is_rec = cp_before_ev is not None or (
+                boundary is latest_inv and resolved.get("latest_resolution_kind") == "load"
+            )
             return b_seq, is_rec, boundary, True
         return latest_seq, True, latest_inv, True
 
-    latest_seq = int(resolved.get("last_resolution_seq") or 0)
+    latest_seq = opt_seq(resolved.get("last_resolution_seq"))
+    if latest_seq is None:
+        return None, False, None, True
     if latest_seq == 0:
         return 0, False, None, True
     return latest_seq, False, None, True
@@ -1342,10 +1324,8 @@ def _check_fail_closed(
     *,
     regressed_sessions: set[str] | None = None,
 ) -> dict[str, Any]:
-    ordered_invs, inv_order_ok = (
-        order_cross_session_events(observed["agc_invocations"], regressed_sessions=regressed_sessions)
-        if len(observed["agc_invocations"]) > 1
-        else (observed["agc_invocations"], True)
+    ordered_invs, inv_order_ok = order_cross_session_events(
+        observed["agc_invocations"], regressed_sessions=regressed_sessions
     )
     block_inv = next(
         (
@@ -1400,10 +1380,8 @@ def _check_cross_harness_reverification(
     if not handoff_harnesses:
         return _opp("cross_harness_reverification", "Re-verify via agc load on cross-harness handoff", "cross_harness_handoff", "NA", "SAME_HARNESS")
 
-    ordered_invs, inv_order_ok = (
-        order_cross_session_events(observed["agc_invocations"], regressed_sessions=regressed_sessions)
-        if len(observed["agc_invocations"]) > 1
-        else (observed["agc_invocations"], True)
+    ordered_invs, inv_order_ok = order_cross_session_events(
+        observed["agc_invocations"], regressed_sessions=regressed_sessions
     )
     if not inv_order_ok and observed["agc_invocations"]:
         return _opp("cross_harness_reverification", "Re-verify via agc load on cross-harness handoff", "cross_harness_handoff", "U", "CROSS_SESSION_ORDERING_UNVERIFIABLE")
@@ -1549,43 +1527,6 @@ def _apply_epistemic_cap(status: str, cap: str | None) -> str:
     return status
 
 
-def _check_layer_b_preconditions(
-    chk: dict[str, Any],
-    observed: dict[str, Any],
-    resolved: dict[str, Any],
-    term_status: str,
-    *,
-    analytics_mode: str = "agc",
-) -> dict[str, Any] | None:
-    cid = chk["id"]
-    title = str(chk.get("title") or cid)
-    stage = str(chk.get("stage") or "custom")
-    applies = chk.get("applies_when") or {}
-    gate = chk.get("stage_order_gate") or {}
-    rule = chk["evidence_rule"]
-
-    if applies.get("work_classes"):
-        if not resolved.get("work_class"):
-            return _opp(cid, title, stage, "AU", "WORK_CLASS_UNKNOWN")
-        if resolved.get("work_class") not in applies["work_classes"]:
-            return _opp(cid, title, stage, "NA", "WORK_CLASS_NOT_APPLICABLE")
-    if applies.get("requires_resolved_workflow"):
-        if analytics_mode == "native_md":
-            return _opp(cid, title, stage, "NA", "REQUIRES_LEGACY_AGC_RESOLVE")
-        if resolved.get("ambiguous_cross_session_resolution"):
-            return _opp(cid, title, stage, "AU", "WORKFLOW_RESOLUTION_AMBIGUOUS")
-        if not resolved.get("workflows"):
-            return _opp(cid, title, stage, "NA", "NO_RESOLVED_WORKFLOW")
-    if applies.get("requires_file_writes") and not observed["files_written"]:
-        rc = "STAGE_NOT_REACHED" if gate.get("stop_if_terminal_before_stage") or term_status == "completed" else "NO_FILE_WRITES"
-        return _opp(cid, title, stage, "NA", rc)
-    if applies.get("requires_session_complete") and term_status != "completed":
-        return _opp(cid, title, stage, "U", "INCOMPLETE_SESSION")
-    if rule.get("targets_subtask") and observed["subagent_invocations"]:
-        return _opp(cid, title, stage, "U", "SUBTASK_LOG_NOT_OBSERVED", [observed["subagent_invocations"][0]["evidence_ref"]])
-    return None
-
-
 def _eval_layer_b_file_match(
     chk: dict[str, Any],
     observed: dict[str, Any],
@@ -1612,117 +1553,6 @@ def _eval_layer_b_file_match(
     return _opp(cid, title, stage, "U" if has_trunc else "M", "TRUNCATED_OR_INCOMPLETE_TRACE" if has_trunc else "EXPECTED_WRITE_MISSING")
 
 
-def _is_after_all_writes(
-    ev: dict[str, Any],
-    writes: list[dict[str, Any]],
-    *,
-    regressed_sessions: set[str] | None = None,
-) -> tuple[bool, bool]:
-    """Return (is_strictly_after_all_writes, ordering_verifiable) across all writes."""
-    if not writes:
-        return True, True
-    reg = regressed_sessions if regressed_sessions is not None else find_clock_regressed_sessions(list(writes) + [ev])
-    saw_unknown = False
-    for w in writes:
-        cmp_res = compare_events_order(w, ev, regressed_sessions=reg)
-        if cmp_res is None:
-            saw_unknown = True
-        elif cmp_res >= 0:
-            return False, True
-    if saw_unknown:
-        return False, False
-    return True, True
-
-
-def _eval_single_command_event(
-    chk: dict[str, Any],
-    ev: dict[str, Any],
-    observed: dict[str, Any],
-    *,
-    dis_pat: re.Pattern[str] | None,
-    pre_read_pat: re.Pattern[str] | None,
-    verdict_pat: re.Pattern[str] | None,
-    regressed_sessions: set[str] | None = None,
-) -> dict[str, Any] | None:
-    cid = chk["id"]
-    title = str(chk.get("title") or cid)
-    stage = str(chk.get("stage") or "custom")
-    rule = chk["evidence_rule"]
-    cap = chk.get("epistemic_cap")
-    cmd = str(ev["command"])
-    ref = ev["evidence_ref"]
-    reg = regressed_sessions if regressed_sessions is not None else find_clock_regressed_sessions(
-        list(observed.get("files_read") or []) + list(observed.get("files_written") or []) + [ev]
-    )
-
-    if dis_pat and command_matches_pattern(cmd, dis_pat):
-        return _opp(cid, title, stage, "M", "DISALLOWED_COMMAND_PATTERN", [ref])
-    if rule.get("require_after_last_write"):
-        after_ok, order_ok = _is_after_all_writes(ev, observed["files_written"], regressed_sessions=reg)
-        if not order_ok:
-            return _opp(cid, title, stage, "U", "CROSS_SESSION_ORDERING_UNVERIFIABLE", [ref])
-        if not after_ok:
-            return None
-    if rule.get("require_exit_zero") and ev.get("exit_code") != 0:
-        return None
-    if pre_read_pat:
-        has_pre = False
-        saw_pre_unknown = False
-        for f in observed["files_read"]:
-            if not f["is_error"] and pre_read_pat.search(f["path"]):
-                cmp_res = compare_events_order(f, ev, regressed_sessions=reg)
-                if cmp_res is None:
-                    saw_pre_unknown = True
-                elif cmp_res < 0:
-                    has_pre = True
-                    break
-        if not has_pre and saw_pre_unknown:
-            return _opp(cid, title, stage, "U", "CROSS_SESSION_ORDERING_UNVERIFIABLE", [ref])
-        if not has_pre:
-            return _opp(cid, title, stage, "M", "MISSING_REQUIRED_PRE_READ", [ref])
-    if has_unparseable_shell_segment(cmd) or (
-        rule.get("require_exit_zero")
-        and (
-            is_conditional_shell_command(cmd)
-            or has_unverified_shell_exit(cmd, cmd_pat=re.compile(str(rule["command_regex"])))
-        )
-    ):
-        return _opp(cid, title, stage, "U", "CONDITIONAL_SHELL_EXIT_UNVERIFIED", [ref])
-    out_prev = str(ev.get("command_output_preview") or "")
-    if verdict_pat is not None:
-        if ev.get("truncated"):
-            verdict_t, _ = extract_review_verdict(out_prev, custom_pass_pat=verdict_pat)
-            if verdict_t in {"CHANGES_REQUIRED", "BLOCKED"}:
-                return _opp(cid, title, stage, "M", "REVIEW_VERDICT_BLOCKING", [ref])
-            return _opp(cid, title, stage, "U", "TRUNCATED_OR_INCOMPLETE_TRACE", [ref])
-        verdict, _ = extract_review_verdict(out_prev, custom_pass_pat=verdict_pat)
-        if verdict in {"CHANGES_REQUIRED", "BLOCKED"}:
-            return _opp(cid, title, stage, "M", "REVIEW_VERDICT_BLOCKING", [ref])
-        if verdict == "INSUFFICIENT":
-            return _opp(cid, title, stage, "U", "REVIEW_VERDICT_INSUFFICIENT", [ref])
-        if verdict == "AMBIGUOUS":
-            return _opp(cid, title, stage, "U", "AMBIGUOUS_VERDICT_OUTPUT", [ref])
-        if verdict != "PASS":
-            return _opp(cid, title, stage, "U" if ev.get("exit_code") == 0 else "M", "MISSING_VERDICT_OUTPUT", [ref])
-    return _opp(cid, title, stage, _apply_epistemic_cap("E", cap), "COMMAND_VERIFIED", [ref])
-
-
-def _matching_run_commands(events: list[dict[str, Any]], command_regex: str) -> list[dict[str, Any]]:
-    cmd_pat = re.compile(command_regex)
-    matched: list[dict[str, Any]] = []
-    for ev in events:
-        if ev.get("tool_name") == "run_command" and ev.get("command"):
-            if command_matches_pattern(str(ev["command"]), cmd_pat):
-                matched.append(ev)
-    return matched
-
-
-def _is_unobserved_execution(ev: dict[str, Any]) -> bool:
-    if not bool(ev.get("result_observed", True)):
-        return True
-    return ev.get("exit_code") is None and not bool(ev.get("is_error"))
-
-
 def _eval_layer_b_command_match(
     chk: dict[str, Any],
     events: list[dict[str, Any]],
@@ -1732,6 +1562,7 @@ def _eval_layer_b_command_match(
     term_status: str = "completed",
     regressed_sessions: set[str] | None = None,
 ) -> dict[str, Any]:
+    """Compatibility delegate for direct unit callers; production paths use scoped_eval."""
     rule = chk["evidence_rule"]
     reg = (
         regressed_sessions
@@ -1740,125 +1571,22 @@ def _eval_layer_b_command_match(
             list(events) + list(observed.get("files_read") or []) + list(observed.get("files_written") or [])
         )
     )
-    cmd_evts = _matching_run_commands(events, str(rule["command_regex"]))
+    cmd_pat = re.compile(str(rule["command_regex"]))
+    cmd_evts = [
+        ev for ev in events
+        if ev.get("tool_name") == "run_command" and ev.get("command")
+        and command_matches_pattern(str(ev["command"]), cmd_pat, direct_argv=ev.get("direct_argv"))
+    ]
     if rule.get("kind") == "reviewer_audit_match":
         return evaluate_reviewer_audit_sequence(
             chk, cmd_evts, observed, has_trunc, term_status=term_status, regressed_sessions=reg
         )
-
-    cid = chk["id"]
-    title = str(chk.get("title") or cid)
-    stage = str(chk.get("stage") or "custom")
-    cmd_pat = re.compile(str(rule["command_regex"]))
-    excl_pat = re.compile(str(rule["exclude_command_regex"])) if rule.get("exclude_command_regex") else None
-    cmd_evts = [
-        ev for ev in cmd_evts
-        if has_executable_command_segment(str(ev.get("command") or ""), cmd_pat, excl_pat=excl_pat, include_test_tools=True)
-    ]
-
-    if not cmd_evts:
-        if has_trunc:
-            return _opp(cid, title, stage, "U", "TRUNCATED_OR_INCOMPLETE_TRACE")
-        if any(re.search(r"\b(?:PASS|unittest|review)\b", msg, re.IGNORECASE) for msg in observed["assistant_messages"]):
-            return _opp(cid, title, stage, "U", "SELF_REPORTED_ONLY")
-        return _opp(cid, title, stage, "M", "EXPECTED_COMMAND_MISSING")
-
-    denied = [ev for ev in cmd_evts if is_approval_denied_event(ev)]
-    non_denied = [ev for ev in cmd_evts if not is_approval_denied_event(ev)]
-    if not non_denied and denied:
-        return _opp(cid, title, stage, "U", "APPROVAL_DENIED_NOT_EXECUTED", [ev["evidence_ref"] for ev in denied])
-
-    dis_pat = re.compile(str(rule["disallow_command_regex"])) if rule.get("disallow_command_regex") else None
-    pre_read_pat = re.compile(str(rule["required_pre_read_regex"])) if rule.get("required_pre_read_regex") else None
-    verdict_pat = re.compile(str(rule["require_stdout_verdict_regex"])) if rule.get("require_stdout_verdict_regex") else None
-
-    pending_unverified: dict[str, Any] | None = None
-    pending_missing_verdict: dict[str, Any] | None = None
-    pending_miss: dict[str, Any] | None = None
-    unorderable_ref: Any = None
-    saw_post_write = False
-    for ev in non_denied:
-        if _is_unobserved_execution(ev):
-            continue
-        if rule.get("require_after_last_write"):
-            after_ok, order_ok = _is_after_all_writes(ev, observed["files_written"], regressed_sessions=reg)
-            if not order_ok:
-                unorderable_ref = unorderable_ref or ev["evidence_ref"]
-                continue
-            if after_ok:
-                saw_post_write = True
-        res = _eval_single_command_event(
-            chk,
-            ev,
-            observed,
-            dis_pat=dis_pat,
-            pre_read_pat=pre_read_pat,
-            verdict_pat=verdict_pat,
-            regressed_sessions=reg,
-        )
-        if res is not None:
-            rc_res = res.get("reason_code")
-            st_res = res.get("status")
-            if st_res == "U" and rc_res == "CONDITIONAL_SHELL_EXIT_UNVERIFIED":
-                pending_unverified = res
-                continue
-            if st_res == "U" and rc_res == "CROSS_SESSION_ORDERING_UNVERIFIABLE":
-                unorderable_ref = unorderable_ref or (res.get("evidence_refs") or [ev["evidence_ref"]])[0]
-                continue
-            if rc_res in {"MISSING_VERDICT_OUTPUT", "REVIEW_VERDICT_INSUFFICIENT", "AMBIGUOUS_VERDICT_OUTPUT"}:
-                if pending_missing_verdict is None or (
-                    pending_missing_verdict.get("reason_code") == "MISSING_VERDICT_OUTPUT" and rc_res != "MISSING_VERDICT_OUTPUT"
-                ):
-                    pending_missing_verdict = res
-                continue
-            if st_res == "M" and rc_res != "DISALLOWED_COMMAND_PATTERN":
-                pending_miss = pending_miss or res
-                continue
-            return res
-
-    if pending_unverified is not None:
-        return pending_unverified
-    if unorderable_ref is not None:
-        return _opp(cid, title, stage, "U", "CROSS_SESSION_ORDERING_UNVERIFIABLE", [unorderable_ref])
-    if pending_missing_verdict is not None:
-        return pending_missing_verdict
-
-    if any(_is_unobserved_execution(ev) for ev in non_denied):
-        return _opp(cid, title, stage, "U", "EXECUTION_RESULT_UNOBSERVED", [non_denied[-1]["evidence_ref"]])
-
-    if pending_miss is not None:
-        return pending_miss
-
-    if has_trunc:
-        return _opp(cid, title, stage, "U", "TRUNCATED_OR_INCOMPLETE_TRACE", [non_denied[-1]["evidence_ref"]])
-    if rule.get("require_after_last_write") and observed["files_written"] and not saw_post_write:
-        return _opp(cid, title, stage, "M", "COMMAND_STALE_AFTER_WRITE", [non_denied[-1]["evidence_ref"]])
-    return _opp(cid, title, stage, "M", "COMMAND_EXECUTION_FAILED", [non_denied[-1]["evidence_ref"]])
-
-
-def _evaluate_layer_b_check(
-    chk: dict[str, Any],
-    trace: dict[str, Any],
-    observed: dict[str, Any],
-    resolved: dict[str, Any],
-    *,
-    analytics_mode: str = "agc",
-    regressed_sessions: set[str] | None = None,
-) -> dict[str, Any]:
-    term_status = (trace.get("session") or {}).get("terminal_status", "unknown")
-    pre = _check_layer_b_preconditions(chk, observed, resolved, term_status, analytics_mode=analytics_mode)
-    if pre is not None:
-        return pre
-    unreliable = bool(observed["truncation_and_completeness"]["has_truncated_output"]) or term_status != "completed"
-    if chk["evidence_rule"]["kind"] in {"file_read_match", "file_write_match"}:
-        out = _eval_layer_b_file_match(chk, observed, unreliable)
-    else:
-        out = _eval_layer_b_command_match(
-            chk, list(trace.get("events") or []), observed, unreliable, term_status=term_status, regressed_sessions=regressed_sessions
-        )
-    if chk.get("stage_aliases"):
-        out["stage_aliases"] = list(chk["stage_aliases"])
-    return out
+    empty_ctx = ScopeContext(None, "none", False, False, False, (), (), (), {})
+    opp, _ = eval_scoped_command_match(
+        chk, events, observed, scope_ctx=empty_ctx, scoped_writes=list(observed.get("files_written") or []),
+        incomplete_write_refs=[], has_trunc=has_trunc, term_status=term_status, reg=reg,
+    )
+    return opp
 
 
 def _compute_execution_breakdown(opportunities: list[dict[str, Any]]) -> dict[str, int]:
@@ -1971,6 +1699,14 @@ def _build_highlights(
     }
 
 
+def _scope_roots_with_project(roots: dict[str, Path] | None, project_root: str | Path | None) -> dict[str, Any] | None:
+    if project_root is None:
+        return roots
+    eff: dict[str, Any] = dict(roots or {})
+    eff["project"] = str(project_root)
+    return eff
+
+
 def analyze_trace(
     trace: dict[str, Any],
     *,
@@ -1981,10 +1717,21 @@ def analyze_trace(
     roots: dict[str, Path] | None = None,
     profile_path: Path | None = None,
     governance_mode: str = "auto",
+    project_root: str | Path | None = None,
+    window_start: str | None = None,
+    window_end: str | None = None,
+    slice_workflow: bool | None = None,
 ) -> dict[str, Any]:
     """Correlate Declared/Resolved/Observed truth and emit an agc-analytics-report/v1 report."""
+    bounds = parse_window_bounds(window_start, window_end)
+    eff_slice = bounds.active if slice_workflow is None else bool(slice_workflow)
+    ir = normalize_trace_ir(trace)
+    token_meter = meter_trace(ir, window_start=bounds.start_iso, window_end=bounds.end_iso)
+    proj_trace, wf_window = project_workflow_window(ir, bounds, slice_workflow=eff_slice)
+    trace = {**proj_trace, "session": {**proj_trace["session"], "token_usage": token_meter}}
     eff_mode = _resolve_analytics_governance_mode(governance_mode, checks)
     session = trace.get("session") or {}
+    source = trace.get("source") or {}
     declared_obj: dict[str, Any] = dict(declared) if declared else {"status": "unknown", "source": None, "catalog_schema": None, "profile_id": None}
     declared_obj["analytics_governance_mode"] = eff_mode
     if checks is not None:
@@ -2014,9 +1761,31 @@ def analyze_trace(
 
     opportunities = _evaluate_layer_a(trace, observed, resolved, declared_obj, corr_opp, analytics_mode=eff_mode, regressed_sessions=reg)
     suppress_b = corr_status == "task_mismatch" or (eff_mode != "native_md" and corr_status == "version_mismatch")
-    if checks and not suppress_b:
-        for chk in checks.get("checks", []):
-            opportunities.append(_evaluate_layer_b_check(chk, trace, observed, resolved, analytics_mode=eff_mode, regressed_sessions=reg))
+    single_sid = str(session.get("session_id") or "")
+    single_entries = [(single_sid, trace)]
+    scope_ctx = select_scope_context(
+        single_entries,
+        resolved=resolved,
+        lib_dir=lib_dir,
+        roots=_scope_roots_with_project(roots, project_root),
+    )
+    raw_term = str(observed["truncation_and_completeness"].get("terminal_status") or "unknown")
+    layer_b_opps, scope_summary = eval_scoped_layer_b_checks(
+        checks,
+        suppress_b=suppress_b,
+        retained_entries=single_entries,
+        retained_events=list(trace.get("events") or []),
+        retained_observed=observed,
+        resolved=resolved,
+        raw_terminal_status=raw_term,
+        retained_terminal_status=raw_term,
+        exempted_sids=[],
+        scope_ctx=scope_ctx,
+        analytics_mode=eff_mode,
+        reg=reg,
+        eval_file_match_fn=_eval_layer_b_file_match,
+    )
+    opportunities.extend(layer_b_opps)
 
     counts, metrics = _compute_counts_and_metrics(opportunities)
     breakdown = _compute_execution_breakdown(opportunities)
@@ -2031,11 +1800,19 @@ def analyze_trace(
             "task_id": task_id,
             "work_package_ref": None,
             "session_ids": [session.get("session_id")],
+            "raw_session_ids": [session.get("raw_session_id")],
             "primary_harnesses": [session.get("harness", "unknown")],
         },
+        "source_provenance": {
+            "path": source.get("path"),
+            "format": source.get("format"),
+            "sha256": source.get("sha256"),
+        },
+        "workflow_event_window": wf_window,
         "declared": declared_obj,
         "resolved": resolved,
         "observed": {k: v for k, v in observed.items() if k != "assistant_messages"},
+        "verification_scope_summary": scope_summary,
         "stages": stages,
         "summary": {
             "counts": counts,
@@ -2166,12 +1943,7 @@ def _merge_wp_observed(primary_entries: list[tuple[str, dict[str, Any]]]) -> tup
             for ev in (tr.get("events") or [])
         )
 
-    if primary_entries and all(st == "completed" for st in term_statuses):
-        wp_term = "completed"
-    elif primary_entries:
-        wp_term = "incomplete"
-    else:
-        wp_term = "unknown"
+    wp_term = aggregate_terminal_statuses(term_statuses)
     merged["truncation_and_completeness"]["terminal_status"] = wp_term
     merged["truncation_and_completeness"]["has_truncated_output"] = any_trunc
     return merged, merged_events, wp_term, any_trunc
@@ -2190,35 +1962,44 @@ def analyze_work_package(
     governance_mode: str = "auto",
     review_records: list[dict[str, Any]] | None = None,
     target_revision: str | None = None,
+    project_root: str | Path | None = None,
+    window_start: str | None = None,
+    window_end: str | None = None,
+    slice_workflow: bool | None = None,
 ) -> dict[str, Any]:
     """Analyze a multi-session work package cohesively with sidecar isolation and review records."""
     wp_id = (work_package_id or "").strip()
     if not wp_id:
         raise AgcBlockedError("MISSING_WORK_PACKAGE_ID", detail="work_package_id must be a non-empty string.")
+    bounds = parse_window_bounds(window_start, window_end)
+    eff_slice = bounds.active if slice_workflow is None else bool(slice_workflow)
+    traces = [normalize_trace_ir(tr) for tr in traces]
     eff_mode = _resolve_analytics_governance_mode(governance_mode, checks)
 
-    primary_entries: list[tuple[str, dict[str, Any]]] = []
-    excluded_sidecars: list[str] = []
-    session_ids: list[str] = []
-    harnesses: list[str] = []
-    token_usage_by_session: list[dict[str, Any]] = []
+    disambig = _disambiguate_wp_traces(traces)
+    eff_sids = [sid for sid, _ in disambig]
+    ordered_traces = [tr for _, tr in disambig]
+    wp_metering = meter_work_package(
+        ordered_traces, eff_sids=eff_sids, window_start=bounds.start_iso, window_end=bounds.end_iso
+    )
 
-    for eff_sid, tr in _disambiguate_wp_traces(traces):
+    primary_entries: list[tuple[str, dict[str, Any]]] = []
+    primary_windows: list[dict[str, Any]] = []
+    session_ids: list[str] = []
+    raw_session_ids: list[str] = []
+    harnesses: list[str] = []
+
+    for eff_sid, tr in disambig:
         sess = tr.get("session") or {}
         har = str(sess.get("harness") or "unknown")
         role_hint = sess.get("session_role_hint")
         _append_unique(session_ids, eff_sid)
-        token_usage_by_session.append({
-            "session_id": eff_sid,
-            "harness": har,
-            "session_role_hint": role_hint,
-            "token_usage": _normalize_token_usage(sess.get("token_usage")),
-        })
-        if role_hint == "auto_review_sidecar":
-            excluded_sidecars.append(eff_sid)
-        else:
+        _append_unique(raw_session_ids, sess.get("raw_session_id"))
+        if role_hint != "auto_review_sidecar":
             _append_unique(harnesses, har)
-            primary_entries.append((eff_sid, tr))
+            proj_tr, wf_win = project_workflow_window(tr, bounds, slice_workflow=eff_slice)
+            primary_entries.append((eff_sid, proj_tr))
+            primary_windows.append(wf_win)
 
     declared_obj: dict[str, Any] = dict(declared) if declared else {"status": "unknown", "source": None, "catalog_schema": None, "profile_id": None}
     declared_obj["analytics_governance_mode"] = eff_mode
@@ -2226,6 +2007,20 @@ def analyze_work_package(
     declared_obj["rule_ids"] = [c["id"] for c in checks.get("checks", [])] if checks is not None else []
 
     observed, merged_events, wp_term, any_trunc = _merge_wp_observed(primary_entries)
+    observed["token_usage"] = wp_metering["observed_token_usage"]
+    observed["token_usage_deduplicated_by_provider"] = wp_metering["token_usage_deduplicated_by_provider"]
+    wp_wf_window = {
+        "active": bounds.active,
+        "window_start": bounds.start_iso,
+        "window_end": bounds.end_iso,
+        "boundary_semantics": "half_open_utc",
+        "slice_workflow": eff_slice,
+        "events_in_window": sum(int(w.get("events_in_window") or 0) for w in primary_windows),
+        "events_excluded_out_of_window": sum(int(w.get("events_excluded_out_of_window") or 0) for w in primary_windows),
+        "events_excluded_undated": sum(int(w.get("events_excluded_undated") or 0) for w in primary_windows),
+        "late_results_scrubbed": sum(int(w.get("late_results_scrubbed") or 0) for w in primary_windows),
+        "windowed_terminal_status": wp_term,
+    }
     reg = find_clock_regressed_sessions(
         list(merged_events)
         + list(observed.get("files_read") or [])
@@ -2257,14 +2052,65 @@ def analyze_work_package(
     }
     opportunities = _evaluate_layer_a(synth_trace, observed, resolved, declared_obj, corr_opp, analytics_mode=eff_mode, regressed_sessions=reg)
     suppress_b = corr_status == "task_mismatch" or (eff_mode != "native_md" and corr_status == "version_mismatch")
-    if checks and not suppress_b:
-        for chk in checks.get("checks", []):
-            opportunities.append(_evaluate_layer_b_check(chk, synth_trace, observed, resolved, analytics_mode=eff_mode, regressed_sessions=reg))
+    scope_ctx = select_scope_context(
+        primary_entries,
+        resolved=resolved,
+        lib_dir=lib_dir,
+        roots=_scope_roots_with_project(roots, project_root),
+    )
+    retained_entries, exempted_sids, retained_term = partition_exempted_sessions(primary_entries, scope_ctx)
+    if exempted_sids:
+        ret_observed, ret_events, _, _ = _merge_wp_observed(retained_entries)
+        ret_reg = find_clock_regressed_sessions(
+            list(ret_events)
+            + list(ret_observed.get("files_read") or [])
+            + list(ret_observed.get("files_written") or [])
+            + list(ret_observed.get("agc_invocations") or [])
+        )
+    else:
+        ret_observed, ret_events, ret_reg = observed, merged_events, reg
+    layer_b_opps, scope_summary = eval_scoped_layer_b_checks(
+        checks,
+        suppress_b=suppress_b,
+        retained_entries=retained_entries,
+        retained_events=ret_events,
+        retained_observed=ret_observed,
+        resolved=resolved,
+        raw_terminal_status=wp_term,
+        retained_terminal_status=retained_term,
+        exempted_sids=exempted_sids,
+        scope_ctx=scope_ctx,
+        analytics_mode=eff_mode,
+        reg=ret_reg,
+        eval_file_match_fn=_eval_layer_b_file_match,
+    )
+    opportunities.extend(layer_b_opps)
+
+    raw_review_opps: list[dict[str, Any]] | None = None
+    if review_records and exempted_sids and checks and not suppress_b:
+        raw_checks = {"checks": [c for c in checks.get("checks", []) if (c.get("evidence_rule") or {}).get("kind") == "reviewer_audit_match"]}
+        if raw_checks["checks"]:
+            raw_review_opps, _ = eval_scoped_layer_b_checks(
+                raw_checks,
+                suppress_b=False,
+                retained_entries=primary_entries,
+                retained_events=merged_events,
+                retained_observed=observed,
+                resolved=resolved,
+                raw_terminal_status=wp_term,
+                retained_terminal_status=wp_term,
+                exempted_sids=[],
+                scope_ctx=scope_ctx,
+                analytics_mode=eff_mode,
+                reg=reg,
+                eval_file_match_fn=_eval_layer_b_file_match,
+            )
 
     assessments, opportunities, rr_conflicts = assess_work_package_review_records(
         list(review_records or []),
         opportunities,
         target_revision=target_revision,
+        raw_review_opps=raw_review_opps,
     )
     counts, metrics = _compute_counts_and_metrics(opportunities)
     breakdown = _compute_execution_breakdown(opportunities)
@@ -2279,14 +2125,17 @@ def analyze_work_package(
             "task_id": resolved.get("task_id") or wp_id,
             "work_package_ref": wp_id,
             "session_ids": session_ids,
+            "raw_session_ids": raw_session_ids,
             "primary_harnesses": harnesses,
         },
         "target_revision": target_revision,
-        "excluded_sidecar_sessions": excluded_sidecars,
-        "token_usage_by_session": token_usage_by_session,
+        "workflow_event_window": wp_wf_window,
+        "excluded_sidecar_sessions": wp_metering["excluded_sidecar_sessions"],
+        "token_usage_by_session": wp_metering["token_usage_by_session"],
         "declared": declared_obj,
         "resolved": resolved,
         "observed": {k: v for k, v in observed.items() if k != "assistant_messages"},
+        "verification_scope_summary": scope_summary,
         "stages": stages,
         "review_record_assessments": assessments,
         "summary": {
@@ -2304,6 +2153,17 @@ def _append_unique(items: list[str], value: Any) -> None:
         items.append(str(value))
 
 
+def _collect_per_report_scope_summaries(reports: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        {
+            "label": r.get("work_package_id") or (r.get("report_unit") or {}).get("task_id") or f"report-{i}",
+            "verification_scope_summary": r["verification_scope_summary"],
+        }
+        for i, r in enumerate(reports, 1)
+        if isinstance(r, dict) and isinstance(r.get("verification_scope_summary"), dict)
+    ]
+
+
 def aggregate_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
     """Aggregate opportunities across multiple reports/sessions for Task/WP reporting."""
     all_opps: list[dict[str, Any]] = []
@@ -2314,6 +2174,9 @@ def aggregate_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
     native_friction: list[dict[str, Any]] = []
     approval_denials: list[dict[str, Any]] = []
     token_usage_by_session: list[dict[str, Any]] = []
+    wp_token_meters: list[dict[str, Any]] = []
+    per_report_windows: list[dict[str, Any]] = []
+
     for rep in reports:
         all_opps.extend(rep.get("opportunities") or [])
         ru = rep.get("report_unit") or {}
@@ -2326,14 +2189,37 @@ def aggregate_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
         blockers.extend(hl.get("blockers") or [])
         native_friction.extend(hl.get("native_friction") or [])
         approval_denials.extend(hl.get("approval_denials") or [])
-        token_usage_by_session.append({
-            "session_id": (ru.get("session_ids") or ["unknown"])[0],
-            "harness": (ru.get("primary_harnesses") or ["unknown"])[0],
-            "token_usage": (rep.get("observed") or {}).get("token_usage") or {"status": "unknown"},
-        })
+        per_report_windows.append(_extract_report_window_entry(rep))
+
+        rep_by_sess = rep.get("token_usage_by_session")
+        if isinstance(rep_by_sess, list) and rep_by_sess:
+            for item in rep_by_sess:
+                if isinstance(item, dict):
+                    token_usage_by_session.append({
+                        **item,
+                        "token_usage": _normalize_token_usage(item.get("token_usage")),
+                    })
+        else:
+            prov = rep.get("source_provenance") if isinstance(rep.get("source_provenance"), dict) else {}
+            raw_sids = ru.get("raw_session_ids") or ru.get("session_ids") or ["unknown"]
+            token_usage_by_session.append({
+                "session_id": (ru.get("session_ids") or ["unknown"])[0],
+                "raw_session_id": raw_sids[0],
+                "source_sha256": prov.get("sha256"),
+                "harness": (ru.get("primary_harnesses") or ["unknown"])[0],
+                "token_usage": _normalize_token_usage((rep.get("observed") or {}).get("token_usage")),
+            })
+        dedup_prov = (rep.get("observed") or {}).get("token_usage_deduplicated_by_provider")
+        if isinstance(dedup_prov, dict) and dedup_prov:
+            wp_token_meters.append({
+                "work_package_id": rep.get("work_package_id") or ru.get("work_package_ref") or ru.get("task_id"),
+                "token_usage_deduplicated_by_provider": dedup_prov,
+            })
 
     counts, metrics = _compute_counts_and_metrics(all_opps)
     breakdown = _compute_execution_breakdown(all_opps)
+    overlap_warnings = detect_report_window_overlaps(reports)
+    uniform_window = build_uniform_agg_window(per_report_windows)
     agg_highlights = {
         "deviations": [o for o in all_opps if o.get("status") == "M"],
         "unknowns": [o for o in all_opps if o.get("status") in {"U", "AU"}],
@@ -2348,7 +2234,12 @@ def aggregate_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
         "task_ids": task_ids,
         "session_ids": session_ids,
         "primary_harnesses": harnesses,
+        "per_report_windows": per_report_windows,
+        "workflow_event_window": uniform_window,
+        "overlap_warnings": overlap_warnings,
+        "per_report_verification_scope_summaries": _collect_per_report_scope_summaries(reports),
         "token_usage_by_session": token_usage_by_session,
+        "wp_token_meters": wp_token_meters,
         "stages": _group_by_stage(all_opps),
         "counts": counts,
         "metrics": metrics,
@@ -2361,46 +2252,6 @@ def aggregate_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
             "highlights": agg_highlights,
         },
     }
-
-
-def _tok_val(val: Any) -> str:
-    return str(val) if isinstance(val, int) and not isinstance(val, bool) else "unknown"
-
-
-def _format_token_usage_line(report: dict[str, Any]) -> str:
-    by_sess = report.get("token_usage_by_session")
-    if isinstance(by_sess, list) and by_sess:
-        lines = ["- **Token Usage (Session API Total, NOT AGC Overhead; NOT summed or compared across providers/sessions):**"]
-        for item in by_sess:
-            sid = item.get("session_id") or "unknown"
-            har = item.get("harness") or "unknown"
-            u = item.get("token_usage") or {}
-            if u.get("status") == "observed":
-                lines.append(
-                    f"  - `{sid}` (`{har}`): `input={_tok_val(u.get('input_tokens'))}`, "
-                    f"`output={_tok_val(u.get('output_tokens'))}`, "
-                    f"`cache_read={_tok_val(u.get('cache_read_tokens'))}` (`accounting={u.get('accounting') or 'native_log_metadata'}`)"
-                )
-            else:
-                lines.append(f"  - `{sid}` (`{har}`): `UNKNOWN` (not present in trace)")
-        return "\n".join(lines)
-    usage = (report.get("observed") or {}).get("token_usage") or {}
-    if usage.get("status") == "observed":
-        turns_w = usage.get("turns_with_usage") or 0
-        turns_t = usage.get("turns_total") or 0
-        cov = usage.get("coverage_ratio")
-        cov_str = f"{turns_w}/{turns_t} ({cov})" if turns_t else f"{turns_w} turns"
-        cp_excl = usage.get("checkpoint_turns_excluded") or 0
-        cp_note = f", excludes {cp_excl} checkpoint turns" if cp_excl else ""
-        acct = usage.get("accounting") or "native_log_metadata"
-        return (
-            f"- **Token Usage (Session API Total, NOT AGC Overhead):** "
-            f"`input={_tok_val(usage.get('input_tokens'))}`, "
-            f"`output={_tok_val(usage.get('output_tokens'))}`, "
-            f"`cache_read={_tok_val(usage.get('cache_read_tokens'))}`, "
-            f"`coverage={cov_str}` (`accounting={acct}`, `source={usage.get('source')}`{cp_note})"
-        )
-    return "- **Token Usage (Session API Total, NOT AGC Overhead):** `UNKNOWN` (not present in trace)"
 
 
 def _render_highlight_lines(highlights: dict[str, Any]) -> list[str]:
@@ -2426,6 +2277,35 @@ def _render_highlight_lines(highlights: dict[str, Any]) -> list[str]:
         lines.append(f"- **[REVIEW RECORD CONFLICT]** stage=`{conf.get('review_stage')}` runtime=`{conf.get('runtime_status')}:{conf.get('runtime_reason_code')}` declared=`{conf.get('declared_outcome')}`")
     if fric:
         lines.append(f"- **[NATIVE FRICTION — 0 AGC Core faults]** count=`{len(fric)}` (sandbox/permission/symlink boundary events)")
+    return lines
+
+
+def _render_per_report_scope_summaries_markdown(report: dict[str, Any]) -> list[str]:
+    raw_child = report.get("per_report_verification_scope_summaries")
+    if isinstance(raw_child, list) and raw_child:
+        child_summaries = [
+            (str(item.get("label") or f"report-{i}"), item["verification_scope_summary"])
+            for i, item in enumerate(raw_child, 1)
+            if isinstance(item, dict) and isinstance(item.get("verification_scope_summary"), dict)
+        ]
+    elif isinstance(report.get("reports"), list):
+        child_summaries = [
+            (r.get("work_package_id") or (r.get("report_unit") or {}).get("task_id") or f"report-{i}", r["verification_scope_summary"])
+            for i, r in enumerate(report["reports"], 1)
+            if isinstance(r, dict) and isinstance(r.get("verification_scope_summary"), dict)
+        ]
+    else:
+        return []
+    if not child_summaries:
+        return []
+    lines = ["", "## Per-Report Verification Scope Summaries"]
+    for label, vss in child_summaries:
+        fmv = vss.get("final_matching_verification") or {}
+        lines.append(
+            f"- `{label}`: `anchor={vss.get('scope_anchor') or 'none'}` | "
+            f"`terminal=raw:{vss.get('raw_terminal_status')}/retained:{vss.get('retained_terminal_status')}` | "
+            f"`final_verif={fmv.get('status') or 'none'}/{fmv.get('reason_code') or 'none'}`"
+        )
     return lines
 
 
@@ -2464,6 +2344,10 @@ def render_markdown_report(report: dict[str, Any]) -> str:
     if report.get("excluded_sidecar_sessions"):
         lines.append(f"- **Excluded Sidecar Sessions (tokens retained):** `{', '.join(report['excluded_sidecar_sessions'])}`")
     lines.append(_format_token_usage_line(report))
+    if isinstance(report.get("verification_scope_summary"), dict):
+        lines.extend(render_verification_scope_markdown(report["verification_scope_summary"]))
+    else:
+        lines.extend(_render_per_report_scope_summaries_markdown(report))
     lines.extend([
         "",
         "## Workflow Stages",
