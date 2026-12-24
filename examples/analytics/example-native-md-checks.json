@@ -73,7 +73,7 @@
       },
       "evidence_rule": {
         "kind": "reviewer_audit_match",
-        "command_regex": "\\b(?:omp|codex\\s+exec|agy\\s+--agent\\s+ro-reviewer)\\b",
+        "command_regex": "\\b(?:omp|codex\\s+(?:review|exec)|agy\\s+--agent(?:=|\\s+)\\S+)\\b",
         "disallow_command_regex": "codex\\s+exec\\s+-s\\s+read-only",
         "required_pre_read_regex": "review-models\\.ya?ml$",
         "require_exit_zero": true,

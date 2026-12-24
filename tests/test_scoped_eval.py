@@ -663,29 +663,30 @@ class ScopedEvalTests(unittest.TestCase):
             {"id": "rev_opt", "title": "Rev opt", "stage": "review", "applies_when": {"requires_file_writes": True, "requires_session_complete": True}, "evidence_rule": {"kind": "reviewer_audit_match", "command_regex": r"\bomp\b", "require_exit_zero": True, "require_pre_read_regex": r"review-models\.yaml$", "require_stdout_verdict_regex": r"\bPASS\b"}},
             {"id": "rev_req", "title": "Rev req", "stage": "review", "applies_when": {"requires_file_writes": True, "requires_session_complete": True}, "evidence_rule": {"kind": "reviewer_audit_match", "command_regex": r"\bomp\b", "require_exit_zero": True, "require_pre_read_regex": r"review-models\.yaml$", "require_stdout_verdict_regex": r"\bPASS\b", "require_after_last_write": True}},
         )
-        # 3a. Write BEFORE reviewer in same command -> E
+        # 3a. Write BEFORE reviewer in compound command -> U / CONDITIONAL_SHELL_EXIT_UNVERIFIED (P0-3 fail-closed compound)
         tr_rev_before = _trace([
             _ev(1, tool_name="read_file", target_path="/repo/wt1/review-models.yaml"),
             _ev(2, tool_name="run_command", command="echo x > src/app.py && omp --cwd /repo/wt1 --print", exit_code=0, command_output_preview="Verdict: PASS"),
         ], cwd="/repo/wt1")
         opps_rb = _by_id(analyze_trace(tr_rev_before, checks=rev_stale_chk))
-        self.assertEqual((opps_rb["rev_opt"]["status"], opps_rb["rev_req"]["status"]), ("E", "E"))
-        # 3b. Write AFTER reviewer in same command -> U (default) / M (require_after_last_write=True)
+        self.assertEqual((opps_rb["rev_opt"]["status"], opps_rb["rev_opt"]["reason_code"]), ("U", "CONDITIONAL_SHELL_EXIT_UNVERIFIED"))
+        self.assertEqual((opps_rb["rev_req"]["status"], opps_rb["rev_req"]["reason_code"]), ("U", "CONDITIONAL_SHELL_EXIT_UNVERIFIED"))
+        # 3b. Write AFTER reviewer in compound command -> U / CONDITIONAL_SHELL_EXIT_UNVERIFIED (P0-3 fail-closed compound)
         tr_rev_after = _trace([
             _ev(1, tool_name="read_file", target_path="/repo/wt1/review-models.yaml"),
             _ev(2, tool_name="run_command", command="omp --cwd /repo/wt1 --print && echo x > src/app.py", exit_code=0, command_output_preview="Verdict: PASS"),
         ], cwd="/repo/wt1")
         opps_ra = _by_id(analyze_trace(tr_rev_after, checks=rev_stale_chk))
-        self.assertEqual((opps_ra["rev_opt"]["status"], opps_ra["rev_opt"]["reason_code"]), ("U", "REVIEW_COVERAGE_STALE_NEEDS_ASSESSMENT"))
-        self.assertEqual((opps_ra["rev_req"]["status"], opps_ra["rev_req"]["reason_code"]), ("M", "COMMAND_STALE_AFTER_WRITE"))
-        # 3c. Same-segment reviewer redirect -> U / CROSS_SESSION_ORDERING_UNVERIFIABLE
+        self.assertEqual((opps_ra["rev_opt"]["status"], opps_ra["rev_opt"]["reason_code"]), ("U", "CONDITIONAL_SHELL_EXIT_UNVERIFIED"))
+        self.assertEqual((opps_ra["rev_req"]["status"], opps_ra["rev_req"]["reason_code"]), ("U", "CONDITIONAL_SHELL_EXIT_UNVERIFIED"))
+        # 3c. Same-segment reviewer redirect -> U / CONDITIONAL_SHELL_EXIT_UNVERIFIED (P0-3 fail-closed redirection)
         tr_rev_same = _trace([
             _ev(1, tool_name="read_file", target_path="/repo/wt1/review-models.yaml"),
             _ev(2, tool_name="run_command", command="omp --cwd /repo/wt1 --print > src/app.py", exit_code=0, command_output_preview="Verdict: PASS"),
         ], cwd="/repo/wt1")
         opps_rs = _by_id(analyze_trace(tr_rev_same, checks=rev_stale_chk))
-        self.assertEqual((opps_rs["rev_opt"]["status"], opps_rs["rev_opt"]["reason_code"]), ("U", "CROSS_SESSION_ORDERING_UNVERIFIABLE"))
-        self.assertEqual((opps_rs["rev_req"]["status"], opps_rs["rev_req"]["reason_code"]), ("U", "CROSS_SESSION_ORDERING_UNVERIFIABLE"))
+        self.assertEqual((opps_rs["rev_opt"]["status"], opps_rs["rev_opt"]["reason_code"]), ("U", "CONDITIONAL_SHELL_EXIT_UNVERIFIED"))
+        self.assertEqual((opps_rs["rev_req"]["status"], opps_rs["rev_req"]["reason_code"]), ("U", "CONDITIONAL_SHELL_EXIT_UNVERIFIED"))
 
         # Finding 4 (Major): contradictory explicit ev.cwd + `cd /repo/wt1` -> U; dynamic/malformed `--cwd` -> U
         tr_contra_cd = _trace([
@@ -698,18 +699,18 @@ class ScopedEvalTests(unittest.TestCase):
         rev_dyn_chk = _mk(
             {"id": "rev", "title": "Rev", "stage": "review", "applies_when": {"requires_file_writes": True, "requires_session_complete": True}, "evidence_rule": {"kind": "reviewer_audit_match", "command_regex": r"\bomp\b", "require_exit_zero": True, "require_pre_read_regex": r"review-models\.yaml$", "require_stdout_verdict_regex": r"\bPASS\b"}},
         )
-        for dyn_omp in (
-            "omp --cwd '$WT' --print",
-            'omp --cwd="$WT" --print',
-            "omp --cwd '' --print",
-            "omp --print --cwd",
-            "omp --cwd /repo/wt1 --print --cwd",
-            "omp --cwd /repo/wt1 --cwd '$WT' --print",
-            "omp --cwd /repo/wt1 --cwd /other --print",
-            "omp --cwd --print",
-            "omp --cwd=--print --print",
-            "omp --cwd /repo/wt1 --print && cd /other && omp --print",
-            "omp --cwd /other --print && omp --print",
+        for dyn_omp, exp_rc in (
+            ("omp --cwd '$WT' --print", "WORKTREE_SCOPE_UNVERIFIED"),
+            ('omp --cwd="$WT" --print', "CONDITIONAL_SHELL_EXIT_UNVERIFIED"),
+            ("omp --cwd '' --print", "WORKTREE_SCOPE_UNVERIFIED"),
+            ("omp --print --cwd", "WORKTREE_SCOPE_UNVERIFIED"),
+            ("omp --cwd /repo/wt1 --print --cwd", "WORKTREE_SCOPE_UNVERIFIED"),
+            ("omp --cwd /repo/wt1 --cwd '$WT' --print", "WORKTREE_SCOPE_UNVERIFIED"),
+            ("omp --cwd /repo/wt1 --cwd /other --print", "WORKTREE_SCOPE_UNVERIFIED"),
+            ("omp --cwd --print", "WORKTREE_SCOPE_UNVERIFIED"),
+            ("omp --cwd=--print --print", "WORKTREE_SCOPE_UNVERIFIED"),
+            ("omp --cwd /repo/wt1 --print && cd /other && omp --print", "CONDITIONAL_SHELL_EXIT_UNVERIFIED"),
+            ("omp --cwd /other --print && omp --print", "CONDITIONAL_SHELL_EXIT_UNVERIFIED"),
         ):
             tr_dyn = _trace([
                 _ev(1, tool_name="write_file", target_path="/repo/wt1/src/app.py"),
@@ -717,7 +718,7 @@ class ScopedEvalTests(unittest.TestCase):
                 _ev(3, tool_name="run_command", command=dyn_omp, exit_code=0, command_output_preview="Verdict: PASS"),
             ], cwd="/repo/wt1")
             opp_d = _by_id(analyze_trace(tr_dyn, checks=rev_dyn_chk))["rev"]
-            self.assertEqual((opp_d["status"], opp_d["reason_code"]), ("U", "WORKTREE_SCOPE_UNVERIFIED"), dyn_omp)
+            self.assertEqual((opp_d["status"], opp_d["reason_code"]), ("U", exp_rc), dyn_omp)
 
         # Multi-segment test command whose latest matched segment runs in /other -> U; post-test cd /other -> E
         tr_seg_bad = _trace([

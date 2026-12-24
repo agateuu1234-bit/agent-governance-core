@@ -22,9 +22,15 @@ from .review_eval import (
     command_matches_pattern,
     compare_events_order,
     evaluate_reviewer_audit_sequence,
+    extract_review_verdict,
     find_clock_regressed_sessions,
     load_review_records,
     order_cross_session_events,
+)
+from .reviewer_gate import (
+    CATEGORY_DIRECT,
+    CATEGORY_WRAPPER,
+    assess_reviewer_event,
 )
 from .scoped_eval import (
     ScopeContext,
@@ -251,13 +257,68 @@ def _record_error_bucket(
         })
 
 
+def _collect_checkpack_reviewer_profiles(checks: dict[str, Any] | None) -> frozenset[str] | None:
+    if not isinstance(checks, dict):
+        return None
+    profs: set[str] = set()
+    for chk in checks.get("checks") or []:
+        rule = chk.get("evidence_rule") if isinstance(chk, dict) else None
+        if not isinstance(rule, dict) or rule.get("kind") != "reviewer_audit_match":
+            continue
+        raw = rule.get("reviewer_profiles")
+        if isinstance(raw, (list, tuple, set)):
+            profs.update(str(p).strip().lower() for p in raw if str(p).strip())
+    return frozenset(profs) if profs else None
+
+
+def _append_reviewer_bucket(
+    ev: dict[str, Any],
+    entry: dict[str, Any],
+    *,
+    extra_reviewer_profiles: frozenset[str] | None,
+    reviewer_invocations: list[dict[str, Any]],
+    reviewer_wrapper_invocations: list[dict[str, Any]],
+    reviewer_denied_attempts: list[dict[str, Any]],
+) -> None:
+    assess = assess_reviewer_event(
+        ev,
+        extra_reviewer_profiles=extra_reviewer_profiles,
+        verdict_fn=extract_review_verdict,
+    )
+    if assess.category not in {CATEGORY_DIRECT, CATEGORY_WRAPPER}:
+        return
+    rev_entry = {
+        **entry,
+        "result_observed": bool(ev.get("result_observed", True)),
+        "category": assess.category,
+        "reviewer_tool": assess.reviewer_tool,
+        "shell_unverified": assess.shell_unverified,
+        "approval_denied": assess.approval_denied,
+        "executed": assess.executed,
+        "verdict": assess.canonical_verdict,
+        "verdict_source": assess.canonical_verdict_source,
+        "verdict_verified": assess.canonical_verdict_verified,
+    }
+    if ev.get("direct_argv") is not None:
+        rev_entry["direct_argv"] = ev.get("direct_argv")
+    if assess.approval_denied:
+        reviewer_denied_attempts.append(rev_entry)
+    elif assess.category == CATEGORY_DIRECT:
+        reviewer_invocations.append(rev_entry)
+    else:
+        reviewer_wrapper_invocations.append(rev_entry)
+
+
 def _record_command_artifact(
     ev: dict[str, Any],
     *,
     session_harness: str | None = None,
+    extra_reviewer_profiles: frozenset[str] | None = None,
     agc_invocations: list[dict[str, Any]],
     test_commands: list[dict[str, Any]],
     reviewer_invocations: list[dict[str, Any]],
+    reviewer_wrapper_invocations: list[dict[str, Any]],
+    reviewer_denied_attempts: list[dict[str, Any]],
 ) -> None:
     ref = ev.get("evidence_ref")
     err_cls = str(ev.get("error_class") or "none")
@@ -280,8 +341,9 @@ def _record_command_artifact(
             "evidence_ref": ref,
         })
         return
-    if ev.get("tool_name") == "run_command" and ev.get("command"):
-        cmd_str = str(ev["command"])
+    if ev.get("tool_name") == "run_command" and (ev.get("command") or ev.get("direct_argv")):
+        raw_argv = ev.get("direct_argv")
+        cmd_str = str(ev.get("command") or (" ".join(str(x) for x in raw_argv) if isinstance(raw_argv, list) else ""))
         entry = {
             "seq": ev.get("seq"),
             "session_id": ev.get("session_id"),
@@ -294,11 +356,21 @@ def _record_command_artifact(
         }
         if re.search(r"\b(?:unittest|pytest)\b", cmd_str):
             test_commands.append(entry)
-        if re.search(r"\b(?:omp|codex\s+exec|agy\s+--agent\s+ro-reviewer)\b", cmd_str):
-            reviewer_invocations.append(entry)
+        _append_reviewer_bucket(
+            ev,
+            entry,
+            extra_reviewer_profiles=extra_reviewer_profiles,
+            reviewer_invocations=reviewer_invocations,
+            reviewer_wrapper_invocations=reviewer_wrapper_invocations,
+            reviewer_denied_attempts=reviewer_denied_attempts,
+        )
 
 
-def _extract_observed(trace: dict[str, Any]) -> dict[str, Any]:
+def _extract_observed(
+    trace: dict[str, Any],
+    *,
+    extra_reviewer_profiles: frozenset[str] | None = None,
+) -> dict[str, Any]:
     tool_counts: dict[str, int] = {}
     files_read: list[dict[str, Any]] = []
     files_written: list[dict[str, Any]] = []
@@ -308,6 +380,8 @@ def _extract_observed(trace: dict[str, Any]) -> dict[str, Any]:
     quota_events: list[dict[str, Any]] = []
     approval_denied_events: list[dict[str, Any]] = []
     reviewer_invocations: list[dict[str, Any]] = []
+    reviewer_wrapper_invocations: list[dict[str, Any]] = []
+    reviewer_denied_attempts: list[dict[str, Any]] = []
     subagent_invocations: list[dict[str, Any]] = []
     test_commands: list[dict[str, Any]] = []
     assistant_messages: list[str] = []
@@ -356,9 +430,12 @@ def _extract_observed(trace: dict[str, Any]) -> dict[str, Any]:
         _record_command_artifact(
             ev,
             session_harness=(trace.get("session") or {}).get("harness"),
+            extra_reviewer_profiles=extra_reviewer_profiles,
             agc_invocations=agc_invocations,
             test_commands=test_commands,
             reviewer_invocations=reviewer_invocations,
+            reviewer_wrapper_invocations=reviewer_wrapper_invocations,
+            reviewer_denied_attempts=reviewer_denied_attempts,
         )
 
     session = trace.get("session") or {}
@@ -373,6 +450,8 @@ def _extract_observed(trace: dict[str, Any]) -> dict[str, Any]:
         "runtime_or_quota_events": quota_events,
         "approval_denied_events": approval_denied_events,
         "reviewer_invocations": reviewer_invocations,
+        "reviewer_wrapper_invocations": reviewer_wrapper_invocations,
+        "reviewer_denied_attempts": reviewer_denied_attempts,
         "subagent_invocations": subagent_invocations,
         "test_commands": test_commands,
         "assistant_messages": assistant_messages,
@@ -1571,15 +1650,15 @@ def _eval_layer_b_command_match(
             list(events) + list(observed.get("files_read") or []) + list(observed.get("files_written") or [])
         )
     )
-    cmd_pat = re.compile(str(rule["command_regex"]))
-    cmd_evts = [
-        ev for ev in events
-        if ev.get("tool_name") == "run_command" and ev.get("command")
-        and command_matches_pattern(str(ev["command"]), cmd_pat, direct_argv=ev.get("direct_argv"))
-    ]
     if rule.get("kind") == "reviewer_audit_match":
+        run_cmds = [
+            ev for ev in events
+            if ev.get("event_type") != "governance_cli"
+            and ev.get("tool_name") == "run_command"
+            and (ev.get("command") or ev.get("direct_argv"))
+        ]
         return evaluate_reviewer_audit_sequence(
-            chk, cmd_evts, observed, has_trunc, term_status=term_status, regressed_sessions=reg
+            chk, run_cmds, observed, has_trunc, term_status=term_status, regressed_sessions=reg
         )
     empty_ctx = ScopeContext(None, "none", False, False, False, (), (), (), {})
     opp, _ = eval_scoped_command_match(
@@ -1741,7 +1820,8 @@ def analyze_trace(
         declared_obj.setdefault("checks_id", None)
         declared_obj.setdefault("rule_ids", [])
 
-    observed = _extract_observed(trace)
+    extra_profiles = _collect_checkpack_reviewer_profiles(checks)
+    observed = _extract_observed(trace, extra_reviewer_profiles=extra_profiles)
     reg = find_clock_regressed_sessions(
         list(trace.get("events") or [])
         + list(observed.get("files_read") or [])
@@ -1872,7 +1952,11 @@ def _qualify_wp_item(item: Any, eff_sid: str, raw_sid: str, *, ensure_sid: bool 
     return out
 
 
-def _merge_wp_observed(primary_entries: list[tuple[str, dict[str, Any]]]) -> tuple[dict[str, Any], list[dict[str, Any]], str, bool]:
+def _merge_wp_observed(
+    primary_entries: list[tuple[str, dict[str, Any]]],
+    *,
+    extra_reviewer_profiles: frozenset[str] | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]], str, bool]:
     merged: dict[str, Any] = {
         "tool_counts": {},
         "files_read": [],
@@ -1883,6 +1967,8 @@ def _merge_wp_observed(primary_entries: list[tuple[str, dict[str, Any]]]) -> tup
         "runtime_or_quota_events": [],
         "approval_denied_events": [],
         "reviewer_invocations": [],
+        "reviewer_wrapper_invocations": [],
+        "reviewer_denied_attempts": [],
         "subagent_invocations": [],
         "test_commands": [],
         "assistant_messages": [],
@@ -1900,7 +1986,7 @@ def _merge_wp_observed(primary_entries: list[tuple[str, dict[str, Any]]]) -> tup
 
     for eff_sid, tr in primary_entries:
         raw_sid = str((tr.get("session") or {}).get("session_id") or "").strip()
-        obs = _extract_observed(tr)
+        obs = _extract_observed(tr, extra_reviewer_profiles=extra_reviewer_profiles)
         for k, v in obs["tool_counts"].items():
             merged["tool_counts"][k] = merged["tool_counts"].get(k, 0) + v
         for list_key in (
@@ -1912,11 +1998,21 @@ def _merge_wp_observed(primary_entries: list[tuple[str, dict[str, Any]]]) -> tup
             "runtime_or_quota_events",
             "approval_denied_events",
             "reviewer_invocations",
+            "reviewer_wrapper_invocations",
+            "reviewer_denied_attempts",
             "subagent_invocations",
             "test_commands",
             "assistant_messages",
         ):
-            if list_key in {"files_read", "files_written", "agc_invocations", "reviewer_invocations", "test_commands"}:
+            if list_key in {
+                "files_read",
+                "files_written",
+                "agc_invocations",
+                "reviewer_invocations",
+                "reviewer_wrapper_invocations",
+                "reviewer_denied_attempts",
+                "test_commands",
+            }:
                 merged[list_key].extend(
                     _qualify_wp_item(item, eff_sid, raw_sid, ensure_sid=True)
                     for item in obs[list_key]
@@ -2006,7 +2102,8 @@ def analyze_work_package(
     declared_obj["checks_id"] = checks.get("checks_id") if checks is not None else None
     declared_obj["rule_ids"] = [c["id"] for c in checks.get("checks", [])] if checks is not None else []
 
-    observed, merged_events, wp_term, any_trunc = _merge_wp_observed(primary_entries)
+    extra_profiles = _collect_checkpack_reviewer_profiles(checks)
+    observed, merged_events, wp_term, any_trunc = _merge_wp_observed(primary_entries, extra_reviewer_profiles=extra_profiles)
     observed["token_usage"] = wp_metering["observed_token_usage"]
     observed["token_usage_deduplicated_by_provider"] = wp_metering["token_usage_deduplicated_by_provider"]
     wp_wf_window = {
@@ -2060,7 +2157,7 @@ def analyze_work_package(
     )
     retained_entries, exempted_sids, retained_term = partition_exempted_sessions(primary_entries, scope_ctx)
     if exempted_sids:
-        ret_observed, ret_events, _, _ = _merge_wp_observed(retained_entries)
+        ret_observed, ret_events, _, _ = _merge_wp_observed(retained_entries, extra_reviewer_profiles=extra_profiles)
         ret_reg = find_clock_regressed_sessions(
             list(ret_events)
             + list(ret_observed.get("files_read") or [])
