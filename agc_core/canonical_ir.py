@@ -466,7 +466,10 @@ def _normalize_event(ev: dict[str, Any], eff_sid: str, harness: str) -> dict[str
         ev.get("timestamp_utc"), prior_status=ev.get("timestamp_status")
     )
     out["result_timestamp_utc"], _ = classify_timestamp(ev.get("result_timestamp_utc"))
-    out["cwd"] = _nonempty_str(ev.get("cwd"))
+    raw_cwd = ev.get("cwd")
+    out["cwd"] = _nonempty_str(raw_cwd)
+    if raw_cwd is not None and raw_cwd != "" and out["cwd"] is None:
+        out["cwd_invalid"] = True
     raw_argv = ev.get("direct_argv")
     out["direct_argv"] = [str(x) for x in raw_argv] if isinstance(raw_argv, list) and raw_argv else None
     ref = ev.get("evidence_ref")
@@ -771,6 +774,9 @@ def _build_norm_session(
                 out[key] = cleaned
             else:
                 out.pop(key, None)
+    raw_scwd = session_in.get("cwd")
+    if raw_scwd is not None and raw_scwd != "" and _nonempty_str(raw_scwd) is None:
+        out["cwd_invalid"] = True
     return out
 
 

@@ -1174,6 +1174,203 @@ class ScopedEvalTests(unittest.TestCase):
         md_agg = render_markdown_report(agg)
         self.assertIn("## Per-Report Verification Scope Summaries", md_agg)
 
+    def test_prepr_r5_rollout_dedup_governance_and_child_read_contradictions(self) -> None:
+        """R5 Critical #1: rollout dedup rejects conflicting agc_payload/child reads and preserves observed reads."""
+        from agc_core.trace_adapter import _dedup_rollout_events
+
+        # 1. Unequal observed agc_payload (different workspace/task_id) in BOTH arrival orders -> refused & scrubbed
+        pl_wt1 = json.dumps({"status": "RESOLVED", "task_id": "T-1", "workspace": "/repo/wt1", "is_authorization_or_pass": False, "workflows": [], "required_skills": [], "policy_docs": []})
+        pl_wt2 = json.dumps({"status": "RESOLVED", "task_id": "T-2", "workspace": "/repo/wt2", "is_authorization_or_pass": False, "workflows": [], "required_skills": [], "policy_docs": []})
+        for order in ("ec_first", "ce_first"):
+            ec_call = {"type": "response_item", "timestamp": "2026-12-18T10:00:05Z", "payload": {"type": "function_call", "name": "exec_command", "call_id": "agc-dup-1", "arguments": json.dumps({"cmd": "agc resolve --task-file /repo/task.json", "workdir": "/repo/wt1"})}}
+            ec_out = {"type": "response_item", "timestamp": "2026-12-18T10:00:06Z", "payload": {"type": "function_call_output", "call_id": "agc-dup-1", "output": f"Process exited with code 0\n{pl_wt2}"}}
+            ce_done = {"type": "event_msg", "timestamp": "2026-12-18T10:00:07Z", "payload": {"type": "item_completed", "turn_id": "t1", "item": {"id": "agc-dup-1", "type": "CommandExecution", "started_at": "2026-12-18T10:00:05Z", "command": "agc resolve --task-file /repo/task.json", "cwd": "/repo/wt1", "exit_code": 0, "status": "completed", "aggregated_output": pl_wt1}}}
+            body = [ec_call, ec_out, ce_done] if order == "ec_first" else [ce_done, ec_call, ec_out]
+            r_agc = self.tmp / f"r5_agc_conflict_{order}.jsonl"
+            _write_jsonl(r_agc, [
+                {"type": "session_meta", "timestamp": "2026-12-18T10:00:00Z", "payload": {"id": f"agc-{order}", "cwd": "/repo/wt1"}},
+                {"type": "event_msg", "timestamp": "2026-12-18T10:00:01Z", "payload": {"type": "task_started", "turn_id": "t1"}},
+                *body,
+                {"type": "event_msg", "timestamp": "2026-12-18T10:00:10Z", "payload": {"type": "task_complete", "turn_id": "t1"}},
+            ])
+            tr_agc = load_trace(r_agc)
+            cmd_evts = [e for e in tr_agc["events"] if e.get("call_id") == "agc-dup-1"]
+            self.assertEqual(len(cmd_evts), 2, msg=order)
+            for ev in cmd_evts:
+                self.assertFalse(ev["result_observed"], msg=order)
+                self.assertIsNone(ev["agc_payload"], msg=order)
+                self.assertIsNone(ev["exit_code"], msg=order)
+                self.assertTrue(ev["truncated"], msg=order)
+            rep_agc = analyze_trace(tr_agc, checks=NATIVE_CHECKS)
+            self.assertIsNone(rep_agc["resolved"]["workspace"], msg=order)
+
+        # 2. Differing observed governance_version on same-path child :read: in BOTH arrival orders -> refused & scrubbed
+        for order in ("ec_first", "ce_first"):
+            ec_call = {"type": "response_item", "timestamp": "2026-12-18T10:00:05Z", "payload": {"type": "function_call", "name": "exec_command", "call_id": "gv-dup-1", "arguments": json.dumps({"cmd": "cat /repo/wt1/agc-integration/SKILL.md", "workdir": "/repo/wt1"})}}
+            ec_out = {"type": "response_item", "timestamp": "2026-12-18T10:00:06Z", "payload": {"type": "function_call_output", "call_id": "gv-dup-1", "output": "Process exited with code 0\n---\nname: agc-integration\nversion: 2.1.0\n---\n"}}
+            ce_done = {"type": "event_msg", "timestamp": "2026-12-18T10:00:07Z", "payload": {"type": "item_completed", "turn_id": "t1", "item": {"id": "gv-dup-1", "type": "CommandExecution", "started_at": "2026-12-18T10:00:05Z", "command": "cat /repo/wt1/agc-integration/SKILL.md", "cwd": "/repo/wt1", "exit_code": 0, "status": "completed", "aggregated_output": "---\nname: agc-integration\nversion: 2.2.0\n---\n", "parsed_cmd": [{"type": "read", "path": "/repo/wt1/agc-integration/SKILL.md"}]}}}
+            body = [ec_call, ec_out, ce_done] if order == "ec_first" else [ce_done, ec_call, ec_out]
+            r_gv = self.tmp / f"r5_gv_conflict_{order}.jsonl"
+            _write_jsonl(r_gv, [
+                {"type": "session_meta", "timestamp": "2026-12-18T10:00:00Z", "payload": {"id": f"gv-{order}", "cwd": "/repo/wt1"}},
+                {"type": "event_msg", "timestamp": "2026-12-18T10:00:01Z", "payload": {"type": "task_started", "turn_id": "t1"}},
+                *body,
+                {"type": "event_msg", "timestamp": "2026-12-18T10:00:10Z", "payload": {"type": "task_complete", "turn_id": "t1"}},
+            ])
+            tr_gv = load_trace(r_gv)
+            self.assertEqual(tr_gv["session"]["governance_version"], "unknown", msg=order)
+            cmds = [e for e in tr_gv["events"] if e.get("tool_name") == "run_command" and e.get("call_id") == "gv-dup-1"]
+            reads = [e for e in tr_gv["events"] if e.get("tool_name") == "read_file" and str(e.get("target_path") or "").endswith("SKILL.md")]
+            self.assertEqual(len(cmds), 2, msg=order)
+            self.assertEqual(len(reads), 2, msg=order)
+            for ev in cmds + reads:
+                self.assertFalse(ev["result_observed"], msg=order)
+                self.assertIsNone(ev.get("observed_governance_version"), msg=order)
+
+        # 3. Observed vs unobserved duplicate child :read: (both CE-unobserved/EC-observed AND CE-observed/EC-unobserved)
+        #    -> compatible merge preserves result_observed=True & observed_governance_version; unobserved stale values scrubbed
+        for obs_side in ("ec_obs", "ce_obs"):
+            ce_obs_flag = obs_side == "ce_obs"
+            ec_obs_flag = obs_side == "ec_obs"
+            base_events = [
+                {
+                    "event_id": "evt-0001", "seq": 1, "session_id": "s1", "harness": "codex",
+                    "timestamp_utc": "2026-12-18T10:00:05Z", "result_timestamp_utc": "2026-12-18T10:00:07Z" if ce_obs_flag else None,
+                    "cwd": "/repo/wt1", "event_type": "tool_call", "tool_name": "run_command", "raw_tool_name": "CommandExecution",
+                    "call_id": "read-dup-1", "command": "cat /repo/wt1/agc-integration/SKILL.md",
+                    "result_observed": ce_obs_flag, "truncated": not ce_obs_flag, "exit_code": 0 if ce_obs_flag else 99,
+                    "is_error": False, "error_class": "none", "agc_payload": None if ce_obs_flag else {"stale": True},
+                    "agc_payload_truncated": False, "_dedup_op_key": "ce-1", "_dedup_turn_id": "t1",
+                },
+                {
+                    "event_id": "evt-0002", "seq": 2, "session_id": "s1", "harness": "codex",
+                    "timestamp_utc": "2026-12-18T10:00:05Z", "result_timestamp_utc": "2026-12-18T10:00:07Z" if ce_obs_flag else "2026-12-18T10:00:07Z",
+                    "cwd": "/repo/wt1", "event_type": "tool_call", "tool_name": "read_file", "raw_tool_name": "parsed_cmd_read",
+                    "call_id": "read-dup-1:read:1", "target_path": "/repo/wt1/agc-integration/SKILL.md",
+                    "result_observed": ce_obs_flag, "truncated": not ce_obs_flag, "is_error": False, "error_class": "none",
+                    "observed_governance_version": "V2.4.0" if ce_obs_flag else "V0.0.STALE",
+                    "_dedup_gov_ver": "V2.4.0" if ce_obs_flag else "V0.0.STALE", "_dedup_parent_op": "ce-1",
+                },
+                {
+                    "event_id": "evt-0003", "seq": 3, "session_id": "s1", "harness": "codex",
+                    "timestamp_utc": "2026-12-18T10:00:05Z", "result_timestamp_utc": "2026-12-18T10:00:06Z" if ec_obs_flag else None,
+                    "cwd": "/repo/wt1", "event_type": "tool_call", "tool_name": "run_command", "raw_tool_name": "exec_command",
+                    "call_id": "read-dup-1", "command": "cat /repo/wt1/agc-integration/SKILL.md",
+                    "result_observed": ec_obs_flag, "truncated": not ec_obs_flag, "exit_code": 0 if ec_obs_flag else 99,
+                    "is_error": False, "error_class": "none", "agc_payload": None if ec_obs_flag else {"stale": True},
+                    "agc_payload_truncated": False, "_dedup_op_key": "ec-1", "_dedup_turn_id": "t1",
+                },
+                {
+                    "event_id": "evt-0004", "seq": 4, "session_id": "s1", "harness": "codex",
+                    "timestamp_utc": "2026-12-18T10:00:05Z", "result_timestamp_utc": "2026-12-18T10:00:06Z" if ec_obs_flag else "2026-12-18T10:00:06Z",
+                    "cwd": "/repo/wt1", "event_type": "tool_call", "tool_name": "read_file", "raw_tool_name": "shell_read",
+                    "call_id": "read-dup-1:read:1", "target_path": "/repo/wt1/agc-integration/SKILL.md",
+                    "result_observed": ec_obs_flag, "truncated": not ec_obs_flag, "is_error": False, "error_class": "none",
+                    "observed_governance_version": "V2.4.0" if ec_obs_flag else "V0.0.STALE",
+                    "_dedup_gov_ver": "V2.4.0" if ec_obs_flag else "V0.0.STALE", "_dedup_parent_op": "ec-1",
+                },
+            ]
+            rebuilt, _, _, surv_gv = _dedup_rollout_events(base_events, [])
+            self.assertEqual(len(rebuilt), 2, msg=obs_side)
+            self.assertEqual(surv_gv, "V2.4.0", msg=obs_side)
+            merged_cmd, merged_read = rebuilt[0], rebuilt[1]
+            self.assertTrue(merged_cmd["result_observed"], msg=obs_side)
+            self.assertEqual(merged_cmd["exit_code"], 0, msg=obs_side)
+            self.assertIsNone(merged_cmd["agc_payload"], msg=obs_side)
+            self.assertTrue(merged_read["result_observed"], msg=obs_side)
+            self.assertEqual(merged_read["observed_governance_version"], "V2.4.0", msg=obs_side)
+
+        # 4. Unequal agc_payload_truncated on identical observed agc_payload -> refused & scrubbed
+        ev_trunc_conflict = [
+            {
+                "event_id": "evt-0001", "seq": 1, "session_id": "s1", "harness": "codex",
+                "timestamp_utc": "2026-12-18T10:00:05Z", "result_timestamp_utc": "2026-12-18T10:00:07Z",
+                "cwd": "/repo/wt1", "event_type": "governance_cli", "tool_name": "run_command", "raw_tool_name": "CommandExecution",
+                "call_id": "tr-dup-1", "command": "agc resolve", "result_observed": True, "truncated": False,
+                "exit_code": 0, "is_error": False, "error_class": "none", "agc_payload": {"status": "RESOLVED"},
+                "agc_payload_truncated": False, "_dedup_op_key": "ce-2", "_dedup_turn_id": "t1",
+            },
+            {
+                "event_id": "evt-0002", "seq": 2, "session_id": "s1", "harness": "codex",
+                "timestamp_utc": "2026-12-18T10:00:05Z", "result_timestamp_utc": "2026-12-18T10:00:06Z",
+                "cwd": "/repo/wt1", "event_type": "governance_cli", "tool_name": "run_command", "raw_tool_name": "exec_command",
+                "call_id": "tr-dup-1", "command": "agc resolve", "result_observed": True, "truncated": True,
+                "exit_code": 0, "is_error": False, "error_class": "none", "agc_payload": {"status": "RESOLVED"},
+                "agc_payload_truncated": True, "_dedup_op_key": "ec-2", "_dedup_turn_id": "t1",
+            },
+        ]
+        rebuilt_tr, _, _, _ = _dedup_rollout_events(ev_trunc_conflict, [])
+        self.assertEqual(len(rebuilt_tr), 2)
+        self.assertTrue(all(not e["result_observed"] and e["agc_payload"] is None for e in rebuilt_tr))
+
+    def test_prepr_r5_present_but_invalid_cwd_never_falls_back_to_session_cwd(self) -> None:
+        """R5 Major #2 & class-wide siblings: invalid ev['cwd'] fails closed to U instead of falling back to session.cwd."""
+        invalid_cwds: tuple[object, ...] = ("relative/sub", "$WT", "~/wt", "../other", "/repo/$WT", "   ", 123)
+
+        # 1. command_match: present-but-invalid ev['cwd'] with valid session.cwd='/repo/wt1' -> U / WORKTREE_SCOPE_UNVERIFIED
+        for bad_cwd in invalid_cwds:
+            tr = _trace([
+                _ev(1, ts="2026-12-18T10:01:00Z", cwd="/repo/wt1", tool_name="write_file", target_path="/repo/wt1/src/app.py"),
+                _ev(2, ts="2026-12-18T10:02:00Z", cwd=bad_cwd, tool_name="run_command", command="pytest -q", exit_code=0),  # type: ignore[arg-type]
+            ], cwd="/repo/wt1")
+            opp = _by_id(analyze_trace(tr, checks=NATIVE_CHECKS))["tests_pass_after_final_edit"]
+            self.assertEqual(opp["status"], "U", msg=f"bad_cwd={bad_cwd!r}")
+            self.assertEqual(opp["reason_code"], "WORKTREE_SCOPE_UNVERIFIED", msg=f"bad_cwd={bad_cwd!r}")
+
+        # 2. reviewer_audit_match: present-but-invalid ev['cwd'] -> U / WORKTREE_SCOPE_UNVERIFIED
+        for bad_cwd in invalid_cwds:
+            tr = _trace([
+                _ev(1, ts="2026-12-18T10:00:30Z", cwd="/repo/wt1", tool_name="read_file", target_path="/repo/wt1/review-models.yaml"),
+                _ev(2, ts="2026-12-18T10:01:00Z", cwd="/repo/wt1", tool_name="write_file", target_path="/repo/wt1/src/app.py"),
+                _ev(3, ts="2026-12-18T10:02:00Z", cwd=bad_cwd, tool_name="run_command", command="omp --print", exit_code=0, command_output_preview="Verdict: PASS"),  # type: ignore[arg-type]
+            ], cwd="/repo/wt1")
+            opp = _by_id(analyze_trace(tr, checks=NATIVE_CHECKS))["manifest_read_before_reviewer"]
+            self.assertEqual(opp["status"], "U", msg=f"bad_cwd={bad_cwd!r}")
+            self.assertEqual(opp["reason_code"], "WORKTREE_SCOPE_UNVERIFIED", msg=f"bad_cwd={bad_cwd!r}")
+
+        # 3. pre-read scope sibling: present-but-invalid read_ev['cwd'] (relative OR absolute path) -> U / PRE_READ_SCOPE_UNVERIFIED
+        for bad_cwd in ("relative/sub", "$WT", "~/wt", "   ", 123):
+            for read_target in ("review-models.yaml", "/repo/wt1/review-models.yaml"):
+                tr = _trace([
+                    _ev(1, ts="2026-12-18T10:00:30Z", cwd=bad_cwd, tool_name="read_file", target_path=read_target),  # type: ignore[arg-type]
+                    _ev(2, ts="2026-12-18T10:01:00Z", cwd="/repo/wt1", tool_name="write_file", target_path="/repo/wt1/src/app.py"),
+                    _ev(3, ts="2026-12-18T10:02:00Z", cwd="/repo/wt1", tool_name="run_command", command="omp --print", exit_code=0, command_output_preview="Verdict: PASS"),
+                ], cwd="/repo/wt1")
+                opp = _by_id(analyze_trace(tr, checks=NATIVE_CHECKS))["manifest_read_before_reviewer"]
+                self.assertEqual(opp["status"], "U", msg=f"bad_cwd={bad_cwd!r} target={read_target}")
+                self.assertEqual(opp["reason_code"], "PRE_READ_SCOPE_UNVERIFIED", msg=f"bad_cwd={bad_cwd!r} target={read_target}")
+
+        # 4. Write & disjoint exemption siblings: relative write with invalid ev['cwd'] -> U; incomplete session with invalid cwd -> NOT exempted
+        tr_bad_w = _trace([
+            _ev(1, ts="2026-12-18T10:01:00Z", cwd="   ", tool_name="write_file", target_path="src/app.py"),
+            _ev(2, ts="2026-12-18T10:02:00Z", cwd="/repo/wt1", tool_name="run_command", command="pytest -q", exit_code=0),
+        ], cwd="/repo/wt1")
+        rep_bad_w = analyze_trace(tr_bad_w, checks=NATIVE_CHECKS)
+        self.assertEqual(_by_id(rep_bad_w)["tests_pass_after_final_edit"]["status"], "U")
+        self.assertEqual(_by_id(rep_bad_w)["tests_pass_after_final_edit"]["reason_code"], "INCOMPLETE_WRITE_OR_SCOPE_UNVERIFIABLE")
+
+        s_main = _trace([
+            _ev(1, ts="2026-12-18T10:01:00Z", session_id="s_main", cwd="/repo/wt1", tool_name="write_file", target_path="/repo/wt1/src/app.py"),
+            _ev(2, ts="2026-12-18T10:02:00Z", session_id="s_main", cwd="/repo/wt1", tool_name="run_command", command="pytest -q", exit_code=0),
+        ], session_id="s_main", cwd="/repo/wt1")
+        s_bad_sib = _trace([
+            _ev(1, ts="2026-12-18T10:01:30Z", session_id="s_sib", cwd="$WT", tool_name="read_file", target_path="/outside/notes/a.md"),
+        ], session_id="s_sib", cwd="/outside/notes", terminal_status="incomplete")
+        wp_bad_sib = analyze_work_package([s_main, s_bad_sib], work_package_id="WP-BAD-SIB-CWD", checks=NATIVE_CHECKS)
+        self.assertEqual(wp_bad_sib["verification_scope_summary"]["exempted_incomplete_sessions"], [])
+
+        # 5. Positive control: absent ev['cwd'] (None or '') with valid session.cwd='/repo/wt1' still resolves to E
+        for absent_cwd in (None, ""):
+            tr_ok = _trace([
+                _ev(1, ts="2026-12-18T10:00:30Z", cwd=absent_cwd, tool_name="read_file", target_path="review-models.yaml"),
+                _ev(2, ts="2026-12-18T10:01:00Z", cwd=absent_cwd, tool_name="write_file", target_path="/repo/wt1/src/app.py"),
+                _ev(3, ts="2026-12-18T10:02:00Z", cwd=absent_cwd, tool_name="run_command", command="pytest -q", exit_code=0),
+                _ev(4, ts="2026-12-18T10:03:00Z", cwd=absent_cwd, tool_name="run_command", command="omp --print", exit_code=0, command_output_preview="Verdict: PASS"),
+            ], cwd="/repo/wt1")
+            by_id_ok = _by_id(analyze_trace(tr_ok, checks=NATIVE_CHECKS))
+            self.assertEqual(by_id_ok["tests_pass_after_final_edit"]["status"], "E", msg=f"absent_cwd={absent_cwd!r}")
+            self.assertEqual(by_id_ok["manifest_read_before_reviewer"]["status"], "E", msg=f"absent_cwd={absent_cwd!r}")
+
 
 if __name__ == "__main__":
     unittest.main()

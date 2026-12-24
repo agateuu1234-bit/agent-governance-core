@@ -95,6 +95,30 @@ class ScopeContext:
     disjoint_session_roots: tuple[str, ...]
     session_cwds: dict[str, str | None]
     anchor_aliases: tuple[str, ...] = ()
+    invalid_session_cwds: frozenset[str] = frozenset()
+
+
+def _resolve_optional_abs_cwd(raw: Any, *, invalid_flag: bool = False) -> tuple[str | None, bool]:
+    """Parse an optional absolute CWD; distinguish absent (None/'') from present-but-invalid."""
+    if invalid_flag:
+        return None, True
+    if raw is None or (isinstance(raw, str) and raw == ""):
+        return None, False
+    if not isinstance(raw, str):
+        return None, True
+    stripped = raw.strip()
+    if not stripped or not stripped.startswith("/") or any(ch in stripped for ch in ("$", "`", "\x00", "\n", "\r")):
+        return None, True
+    canon = norm_abs_path(stripped)
+    return (canon, False) if canon is not None else (None, True)
+
+
+def _resolve_event_cwd(ev: dict[str, Any], sess_cwd: str | None) -> tuple[str | None, str | None, bool]:
+    """Resolve (ev_cwd, effective_base_cwd, ev_cwd_invalid) without falling back on invalid ev.cwd."""
+    ev_cwd, invalid = _resolve_optional_abs_cwd(ev.get("cwd"), invalid_flag=bool(ev.get("cwd_invalid")))
+    if invalid:
+        return None, None, True
+    return ev_cwd, (ev_cwd if ev_cwd is not None else sess_cwd), False
 
 
 def norm_abs_path(raw: str | None, *, base_cwd: str | None = None) -> str | None:
@@ -705,11 +729,13 @@ def _collect_basis_stats(
         scwd = sess_cwds.get(sid)
         if is_valid_scope_root(scwd) and scwd not in basis_cwds:
             basis_cwds.append(scwd)  # type: ignore[arg-type]
-        wpaths = [
-            p for ev in (tr.get("events") or [])
-            if ev.get("tool_name") in _WRITE_TOOLS and not ev.get("is_error") and bool(ev.get("result_observed", True))
-            for p in [norm_abs_path(ev.get("target_path"), base_cwd=ev.get("cwd") or scwd)] if p
-        ]
+        wpaths: list[str] = []
+        for ev in tr.get("events") or []:
+            if ev.get("tool_name") in _WRITE_TOOLS and not ev.get("is_error") and bool(ev.get("result_observed", True)):
+                _, base_cwd, cwd_inv = _resolve_event_cwd(ev, scwd)
+                p = norm_abs_path(ev.get("target_path"), base_cwd=None if cwd_inv else base_cwd)
+                if p:
+                    wpaths.append(p)
         all_writes.extend(wpaths)
         if wpaths and is_valid_scope_root(scwd) and any(_path_strictly_within_any(wp, (scwd,)) for wp in wpaths) and scwd not in write_cwds:
             write_cwds.append(scwd)  # type: ignore[arg-type]
@@ -724,7 +750,14 @@ def select_scope_context(
     roots: dict[str, Path] | None,
 ) -> ScopeContext:
     """Select active worktree scope anchor, library roots, and disjoint sibling roots."""
-    sess_cwds = {sid: norm_abs_path((tr.get("session") or {}).get("cwd")) for sid, tr in primary_entries}
+    sess_cwds: dict[str, str | None] = {}
+    invalid_sess_cwds: set[str] = set()
+    for sid, tr in primary_entries:
+        sess = tr.get("session") or {}
+        scwd, scwd_inv = _resolve_optional_abs_cwd(sess.get("cwd"), invalid_flag=bool(sess.get("cwd_invalid")))
+        sess_cwds[sid] = scwd
+        if scwd_inv:
+            invalid_sess_cwds.add(sid)
     completed = [(sid, tr) for sid, tr in primary_entries if (tr.get("session") or {}).get("terminal_status") == "completed"]
     all_writes, write_cwds, basis_cwds = _collect_basis_stats(completed or primary_entries, sess_cwds)
 
@@ -747,7 +780,7 @@ def select_scope_context(
     return ScopeContext(
         anchor, anchor_src, anchor_explicit, anchor_owns, anchor_ambig,
         active_write_roots, _extract_library_roots(lib_dir, roots), disjoint, sess_cwds,
-        anchor_aliases,
+        anchor_aliases, frozenset(invalid_sess_cwds),
     )
 
 
@@ -788,7 +821,10 @@ def _event_allows_disjoint_exemption(
         return _is_benign_non_tool_event(ev), False
     if ev.get("event_type") == "governance_cli" or tname not in _STRUCTURED_FILE_TOOLS or (tname in _WRITE_TOOLS and ev.get("target_path") is None):
         return False, False
-    canon = norm_abs_path(ev.get("target_path"), base_cwd=ev.get("cwd") or sess_cwd)
+    _, base_cwd, cwd_inv = _resolve_event_cwd(ev, sess_cwd)
+    if cwd_inv:
+        return False, True
+    canon = norm_abs_path(ev.get("target_path"), base_cwd=base_cwd)
     return bool(canon and all(_paths_disjoint_resolved(canon, ar) for ar in active_roots)), True
 
 
@@ -821,7 +857,7 @@ def partition_exempted_sessions(
     retained: list[tuple[str, dict[str, Any]]] = []
     exempted: list[str] = []
     for sid, tr in primary_entries:
-        if can_exempt and _is_session_positively_disjoint(tr, active_roots, scope_ctx.session_cwds.get(sid)):
+        if can_exempt and sid not in scope_ctx.invalid_session_cwds and _is_session_positively_disjoint(tr, active_roots, scope_ctx.session_cwds.get(sid)):
             exempted.append(sid)
         else:
             retained.append((sid, tr))
@@ -867,7 +903,8 @@ def _record_structured_write(
     ev: dict[str, Any], scope_ctx: ScopeContext, scoped_writes: list[dict[str, Any]], incomplete_refs: list[Any]
 ) -> None:
     sid = str(ev.get("session_id") or "")
-    canon = norm_abs_path(ev.get("target_path"), base_cwd=ev.get("cwd") or scope_ctx.session_cwds.get(sid))
+    _, base_cwd, cwd_inv = _resolve_event_cwd(ev, scope_ctx.session_cwds.get(sid))
+    canon = norm_abs_path(ev.get("target_path"), base_cwd=None if cwd_inv else base_cwd)
     ref = ev.get("evidence_ref")
     if not bool(ev.get("result_observed", True)) or ev.get("target_path") is None or canon is None:
         if not (bool(ev.get("is_error")) and canon is not None and not _path_in_active_scope(canon, scope_ctx)):
@@ -886,9 +923,10 @@ def _record_shell_writes(
     ev: dict[str, Any], scope_ctx: ScopeContext, scoped_writes: list[dict[str, Any]], incomplete_refs: list[Any]
 ) -> None:
     sid = str(ev.get("session_id") or "")
+    _, base_cwd, cwd_inv = _resolve_event_cwd(ev, scope_ctx.session_cwds.get(sid))
     info = analyze_shell_command(
         ev.get("command"), direct_argv=ev.get("direct_argv"),
-        base_cwd=ev.get("cwd") or scope_ctx.session_cwds.get(sid),
+        base_cwd=None if cwd_inv else base_cwd,
         exit_code=ev.get("exit_code"), is_error=bool(ev.get("is_error")),
         result_observed=bool(ev.get("result_observed", True)),
     )
@@ -970,10 +1008,11 @@ def check_cwd_scope(
     match_seg_idx: int | None = None,
     match_seg_indices: tuple[int, ...] | None = None,
 ) -> tuple[str, str | None]:
-    """Verify matched command segment effective worktree scope; enforce Owner Ceiling #1 (cwd=None -> U)."""
-    ev_cwd = norm_abs_path(ev.get("cwd"))
+    """Verify matched command segment effective worktree scope; enforce Owner Ceiling #1 (cwd=None or invalid -> U)."""
     sess_cwd = scope_ctx.session_cwds.get(str(ev.get("session_id") or ""))
-    base_cwd = ev_cwd or sess_cwd
+    ev_cwd, base_cwd, ev_cwd_invalid = _resolve_event_cwd(ev, sess_cwd)
+    if ev_cwd_invalid:
+        return "unverified", None
     info = analyze_shell_command(ev.get("command"), direct_argv=ev.get("direct_argv"), base_cwd=base_cwd)
     eff_cwds, seg_unc = _resolve_segment_cwds(
         info, base_cwd, match_seg_idx=match_seg_idx, match_seg_indices=match_seg_indices,
@@ -988,7 +1027,10 @@ def check_cwd_scope(
 def check_pre_read_scope(scope_ctx: ScopeContext, read_ev: dict[str, Any], cmd_ev: dict[str, Any]) -> str:
     """Classify pre-read scope per Owner Ceiling #2: ok | out_of_scope | unverified."""
     del cmd_ev
-    read_cwd = norm_abs_path(read_ev.get("cwd")) or scope_ctx.session_cwds.get(str(read_ev.get("session_id") or ""))
+    sess_cwd = scope_ctx.session_cwds.get(str(read_ev.get("session_id") or ""))
+    _, read_cwd, rcwd_invalid = _resolve_event_cwd(read_ev, sess_cwd)
+    if rcwd_invalid:
+        return "unverified"
     rpath = norm_abs_path(read_ev.get("path"), base_cwd=read_cwd)
     if rpath is None:
         return "unverified"
@@ -1394,6 +1436,7 @@ def _collect_retained_reads(retained_events: list[dict[str, Any]]) -> list[dict[
             "timestamp_utc": ev.get("timestamp_utc"),
             "result_timestamp_utc": ev.get("result_timestamp_utc"),
             "cwd": ev.get("cwd"),
+            "cwd_invalid": bool(ev.get("cwd_invalid")),
             "path": str(ev["target_path"]), "is_error": bool(ev.get("is_error")),
             "error_class": str(ev.get("error_class") or "none"), "evidence_ref": ev.get("evidence_ref"),
         }

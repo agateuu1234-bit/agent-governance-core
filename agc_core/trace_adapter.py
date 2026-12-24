@@ -2122,24 +2122,100 @@ def _has_inverted_rollout_interval(ev: dict[str, Any]) -> bool:
     return bool(st is not None and rt is not None and st > rt)
 
 
-def _is_contradictory_rollout_pair(ce: dict[str, Any], ec: dict[str, Any]) -> bool:
+def _scrub_if_unobserved(ev: dict[str, Any]) -> dict[str, Any]:
+    if bool(ev.get("result_observed")):
+        return ev
+    scrubbed = scrub_unobserved_result(ev)
+    scrubbed.pop("_dedup_gov_ver", None)
+    scrubbed.pop("_dedup_full_verdict", None)
+    return scrubbed
+
+
+def _has_contradictory_governance_fields(ce: dict[str, Any], ec: dict[str, Any]) -> bool:
+    ce_pl, ec_pl = ce.get("agc_payload"), ec.get("agc_payload")
+    ce_tr, ec_tr = bool(ce.get("agc_payload_truncated")), bool(ec.get("agc_payload_truncated"))
+    if ce_pl is not None and ec_pl is not None:
+        if ce_pl != ec_pl or ce_tr != ec_tr:
+            return True
+    elif (ce_pl is not None) != (ec_pl is not None):
+        empty_side = ec if ce_pl is not None else ce
+        if str(empty_side.get("command_output_preview") or "").strip() and not bool(empty_side.get("agc_payload_truncated")):
+            return True
+    ce_cmd, ec_cmd = ce.get("agc_command"), ec.get("agc_command")
+    if ce_cmd is not None and ec_cmd is not None and ce_cmd != ec_cmd:
+        return True
+    ce_gv = ce.get("observed_governance_version") or ce.get("_dedup_gov_ver")
+    ec_gv = ec.get("observed_governance_version") or ec.get("_dedup_gov_ver")
+    return bool(ce_gv and ec_gv and ce_gv != ec_gv)
+
+
+def _child_reads_incompatible(raw_r1: dict[str, Any], raw_r2: dict[str, Any]) -> bool:
+    r1, r2 = _scrub_if_unobserved(raw_r1), _scrub_if_unobserved(raw_r2)
+    if not (bool(r1.get("result_observed")) and bool(r2.get("result_observed"))):
+        return False
+    if bool(r1.get("is_error")) != bool(r2.get("is_error")):
+        return True
+    e1, e2 = str(r1.get("error_class") or "none"), str(r2.get("error_class") or "none")
+    if e1 != "none" and e2 != "none" and e1 != e2:
+        return True
+    v1 = r1.get("observed_governance_version") or r1.get("_dedup_gov_ver")
+    v2 = r2.get("observed_governance_version") or r2.get("_dedup_gov_ver")
+    if v1 and v2 and v1 != v2:
+        return True
+    k1, k2 = r1.get("read_kind"), r2.get("read_kind")
+    if k1 is not None and k2 is not None and k1 != k2:
+        return True
+    p1, p2 = r1.get("agc_payload"), r2.get("agc_payload")
+    return bool(p1 is not None and p2 is not None and p1 != p2)
+
+
+def _has_contradictory_child_reads(
+    ce_reads: list[dict[str, Any]], ec_reads: list[dict[str, Any]]
+) -> bool:
+    if not ce_reads or not ec_reads:
+        return False
+    ce_by_path: dict[str, list[dict[str, Any]]] = {}
+    for r in ce_reads:
+        tp = str(r.get("target_path") or "")
+        if tp:
+            ce_by_path.setdefault(tp, []).append(r)
+    for r2 in ec_reads:
+        tp = str(r2.get("target_path") or "")
+        if tp and any(_child_reads_incompatible(r1, r2) for r1 in ce_by_path.get(tp, ())):
+            return True
+    return False
+
+
+def _has_contradictory_observed_cmd_pair(ce: dict[str, Any], ec: dict[str, Any]) -> bool:
+    ce_code, ec_code = ce.get("exit_code"), ec.get("exit_code")
+    if ce_code is not None and ec_code is not None and ce_code != ec_code:
+        return True
+    if bool(ce.get("is_error")) != bool(ec.get("is_error")):
+        return True
+    ce_err, ec_err = str(ce.get("error_class") or "none"), str(ec.get("error_class") or "none")
+    if ce_err != "none" and ec_err != "none" and ce_err != ec_err:
+        return True
+    return _has_contradictory_review_verdict(ce, ec) or _has_contradictory_governance_fields(ce, ec)
+
+
+def _is_contradictory_rollout_pair(
+    ce: dict[str, Any],
+    ec: dict[str, Any],
+    *,
+    ce_reads: list[dict[str, Any]] = [],
+    ec_reads: list[dict[str, Any]] = [],
+) -> bool:
     if _has_inverted_rollout_interval(ce) or _has_inverted_rollout_interval(ec):
         return True
     if _has_contradictory_cmd_identity(ce, ec) or _item_completed_before_call_start(ce, ec):
         return True
+    if _has_contradictory_child_reads(ce_reads, ec_reads):
+        return True
     ce_obs, ec_obs = bool(ce.get("result_observed")), bool(ec.get("result_observed"))
-    ce_err, ec_err = str(ce.get("error_class") or "none"), str(ec.get("error_class") or "none")
     if ce_obs and ec_obs:
-        ce_code, ec_code = ce.get("exit_code"), ec.get("exit_code")
-        if ce_code is not None and ec_code is not None and ce_code != ec_code:
-            return True
-        if bool(ce.get("is_error")) != bool(ec.get("is_error")):
-            return True
-        if ce_err != "none" and ec_err != "none" and ce_err != ec_err:
-            return True
-        if _has_contradictory_review_verdict(ce, ec):
-            return True
-    elif not ce_obs and not ec_obs:
+        return _has_contradictory_observed_cmd_pair(_scrub_if_unobserved(ce), _scrub_if_unobserved(ec))
+    if not ce_obs and not ec_obs:
+        ce_err, ec_err = str(ce.get("error_class") or "none"), str(ec.get("error_class") or "none")
         if ce_err != "none" and ec_err != "none" and ce_err != ec_err:
             return True
     return False
@@ -2221,11 +2297,19 @@ def _taint_conflicting_events(events: list[dict[str, Any]], idxs: list[int]) -> 
         events[idx] = scrubbed
 
 
+def _reads_for_event(
+    events: list[dict[str, Any]], idx: int, reads_by_parent: dict[str, list[int]]
+) -> list[dict[str, Any]]:
+    op = str(events[idx].get("_dedup_op_key") or "")
+    return [events[ri] for ri in reads_by_parent.get(op, ())] if op else []
+
+
 def _find_rollout_dedup_pairs(
     events: list[dict[str, Any]],
     ce_idxs: list[int],
     ec_idxs: list[int],
     write_pref: list[int],
+    reads_by_parent: dict[str, list[int]],
 ) -> list[tuple[int, int]]:
     def _cid_key(idx: int) -> str | None:
         cid = events[idx].get("call_id")
@@ -2239,7 +2323,12 @@ def _find_rollout_dedup_pairs(
         used_ce.add(a)
         used_ec.add(b)
         has_barrier = _has_intervening_tool_fast(write_pref, events, [a], [b], _WRITE_TOOL_NAMES)
-        if has_barrier or _is_contradictory_rollout_pair(events[a], events[b]):
+        if has_barrier or _is_contradictory_rollout_pair(
+            events[a],
+            events[b],
+            ce_reads=_reads_for_event(events, a, reads_by_parent),
+            ec_reads=_reads_for_event(events, b, reads_by_parent),
+        ):
             _taint_conflicting_events(events, [a, b])
         else:
             valid.append((a, b))
@@ -2258,7 +2347,12 @@ def _find_rollout_dedup_pairs(
             continue
         if _has_intervening_tool_fast(write_pref, events, [a], [b], _WRITE_TOOL_NAMES):
             continue
-        if not _is_contradictory_rollout_pair(events[a], events[b]):
+        if not _is_contradictory_rollout_pair(
+            events[a],
+            events[b],
+            ce_reads=_reads_for_event(events, a, reads_by_parent),
+            ec_reads=_reads_for_event(events, b, reads_by_parent),
+        ):
             valid.append((a, b))
     return valid
 
@@ -2271,8 +2365,7 @@ def _merge_rollout_agc_fields(ce: dict[str, Any], ec: dict[str, Any]) -> tuple[s
     if ec_pl is not None and ce_pl is None:
         return etype, ec_pl, bool(ec.get("agc_payload_truncated"))
     if ce_pl is not None and ec_pl is not None:
-        trunc = (bool(ce.get("agc_payload_truncated")) and bool(ec.get("agc_payload_truncated"))) if ce_pl == ec_pl else bool(ce.get("agc_payload_truncated"))
-        return etype, ce_pl, trunc
+        return etype, ce_pl, bool(ce.get("agc_payload_truncated")) or bool(ec.get("agc_payload_truncated"))
     return etype, None, bool(ce.get("agc_payload_truncated")) or bool(ec.get("agc_payload_truncated"))
 
 
@@ -2307,14 +2400,16 @@ def _pick_merged_start_ts(ce: dict[str, Any], ec: dict[str, Any]) -> tuple[str |
 
 
 def _merge_rollout_command_pair(ce: dict[str, Any], ec: dict[str, Any]) -> dict[str, Any]:
-    merged = dict(ce)
-    res_obs, exit_code, is_err, err_cls, trunc = _merge_rollout_status_fields(ce, ec)
-    etype, agc_pl, agc_trunc = _merge_rollout_agc_fields(ce, ec)
+    ce_s, ec_s = _scrub_if_unobserved(ce), _scrub_if_unobserved(ec)
+    merged = dict(ce_s)
+    res_obs, exit_code, is_err, err_cls, trunc = _merge_rollout_status_fields(ce_s, ec_s)
+    etype, agc_pl, agc_trunc = _merge_rollout_agc_fields(ce_s, ec_s)
     ce_exp, ec_exp = ce.get("_dedup_explicit_cwd"), ec.get("_dedup_explicit_cwd")
     merged_cwd = ce_exp if ce_exp is not None else (ec_exp if ec_exp is not None else (ce.get("cwd") if ce.get("cwd") is not None else ec.get("cwd")))
-    ce_prev, ec_prev = str(ce.get("command_output_preview") or ""), str(ec.get("command_output_preview") or "")
+    ce_prev, ec_prev = str(ce_s.get("command_output_preview") or ""), str(ec_s.get("command_output_preview") or "")
     merged_prev = (ce_prev if len(ce_prev) >= len(ec_prev) else ec_prev) if res_obs else ""
     start_ts, start_obs = _pick_merged_start_ts(ce, ec)
+    obs_gv = (ce_s.get("observed_governance_version") or ec_s.get("observed_governance_version")) if res_obs else None
     merged.update({
         "event_type": etype,
         "result_observed": res_obs,
@@ -2326,11 +2421,14 @@ def _merge_rollout_command_pair(ce: dict[str, Any], ec: dict[str, Any]) -> dict[
         "agc_payload_truncated": agc_trunc,
         "command_output_preview": merged_prev,
         "timestamp_utc": start_ts,
-        "result_timestamp_utc": _pick_rollout_ts(ce.get("result_timestamp_utc"), ec.get("result_timestamp_utc"), earliest=False) if res_obs else None,
+        "result_timestamp_utc": _pick_rollout_ts(ce_s.get("result_timestamp_utc"), ec_s.get("result_timestamp_utc"), earliest=False) if res_obs else None,
         "direct_argv": ce.get("direct_argv") if ce.get("direct_argv") is not None else ec.get("direct_argv"),
         "cwd": merged_cwd,
         "_from_eof_pending": False,
     })
+    if obs_gv is not None:
+        merged["observed_governance_version"] = obs_gv
+        merged["_dedup_gov_ver"] = obs_gv
     if ce.get("concurrent_with_write") or ec.get("concurrent_with_write"):
         merged["concurrent_with_write"] = True
     if start_obs:
@@ -2372,6 +2470,34 @@ def _reconcile_rollout_lifecycle(
     return rebuilt
 
 
+def _merge_compatible_child_read(raw_ce_r: dict[str, Any], raw_ec_r: dict[str, Any]) -> dict[str, Any]:
+    ce_r, ec_r = _scrub_if_unobserved(raw_ce_r), _scrub_if_unobserved(raw_ec_r)
+    ce_obs, ec_obs = bool(ce_r.get("result_observed")), bool(ec_r.get("result_observed"))
+    ts_min = _pick_rollout_ts(ce_r.get("timestamp_utc"), ec_r.get("timestamp_utc"), earliest=True)
+    if ec_obs and not ce_obs:
+        out = dict(ec_r)
+        out["call_id"] = ce_r.get("call_id")
+        out["timestamp_utc"] = ts_min
+        return out
+    if ce_obs and not ec_obs:
+        out = dict(ce_r)
+        out["timestamp_utc"] = ts_min
+        return out
+    out = dict(ce_r)
+    out["timestamp_utc"] = ts_min
+    if ce_obs and ec_obs:
+        gv = (
+            ce_r.get("observed_governance_version") or ce_r.get("_dedup_gov_ver")
+            or ec_r.get("observed_governance_version") or ec_r.get("_dedup_gov_ver")
+        )
+        if gv:
+            out["observed_governance_version"] = gv
+            out["_dedup_gov_ver"] = gv
+        out["truncated"] = bool(ce_r.get("truncated")) or bool(ec_r.get("truncated"))
+        out["result_timestamp_utc"] = _pick_rollout_ts(ce_r.get("result_timestamp_utc"), ec_r.get("result_timestamp_utc"), earliest=False)
+    return out
+
+
 def _build_pair_bundle(
     events: list[dict[str, Any]],
     ce_i: int,
@@ -2388,24 +2514,27 @@ def _build_pair_bundle(
     merged_cmd = _merge_rollout_command_pair(ce_ev, ec_ev)
     cmd_seqs = [s for s in (opt_seq(ce_ev.get("seq")), opt_seq(ec_ev.get("seq"))) if s is not None]
     bundle: list[tuple[dict[str, Any], list[int]]] = [(merged_cmd, cmd_seqs)]
-    seen_paths: set[str] = set()
+    path_to_idx: dict[str, int] = {}
     for r_i in ce_reads:
-        r_ev = dict(events[r_i])
-        if r_ev.get("target_path"):
-            seen_paths.add(str(r_ev["target_path"]))
+        r_ev = dict(_scrub_if_unobserved(events[r_i]))
+        tp = str(r_ev.get("target_path") or "")
+        if tp:
+            path_to_idx[tp] = len(bundle)
         r_seq = opt_seq(r_ev.get("seq"))
         bundle.append((r_ev, [r_seq] if r_seq is not None else []))
     next_r = len(ce_reads) + 1
     for r_i in ec_reads:
-        r_ev = dict(events[r_i])
+        r_ev = dict(_scrub_if_unobserved(events[r_i]))
         r_seq = opt_seq(r_ev.get("seq"))
         tp = str(r_ev.get("target_path") or "")
-        if tp and tp in seen_paths:
-            if r_seq is not None:
-                bundle[0][1].append(r_seq)
+        if tp and tp in path_to_idx:
+            b_idx = path_to_idx[tp]
+            merged_read = _merge_compatible_child_read(bundle[b_idx][0], r_ev)
+            merged_seqs = bundle[b_idx][1] + ([r_seq] if r_seq is not None else [])
+            bundle[b_idx] = (merged_read, merged_seqs)
             continue
         if tp:
-            seen_paths.add(tp)
+            path_to_idx[tp] = len(bundle)
         r_ev["call_id"] = f"{ce_cid}:read:{next_r}"
         next_r += 1
         bundle.append((r_ev, [r_seq] if r_seq is not None else []))
@@ -2594,25 +2723,37 @@ def _rebuild_deduped_events(
 
 def _collect_rollout_dedup_pairs(
     events: list[dict[str, Any]],
+    reads_by_parent: dict[str, list[int]],
 ) -> tuple[list[tuple[int, int]], dict[str, list[int]], dict[str, list[int]], list[tuple[str, str]]]:
     ce_idxs = [i for i, e in enumerate(events) if e.get("tool_name") == "run_command" and e.get("raw_tool_name") == "CommandExecution"]
     ec_idxs = [i for i, e in enumerate(events) if e.get("tool_name") == "run_command" and e.get("raw_tool_name") in _ROLLOUT_CMD_NAMES]
-    cmd_pairs = _find_rollout_dedup_pairs(events, ce_idxs, ec_idxs, _tool_prefix_counts(events, _WRITE_TOOL_NAMES)) if (ce_idxs and ec_idxs) else []
+    cmd_pairs = _find_rollout_dedup_pairs(events, ce_idxs, ec_idxs, _tool_prefix_counts(events, _WRITE_TOOL_NAMES), reads_by_parent) if (ce_idxs and ec_idxs) else []
     fc_groups, ap_groups = _group_fc_ops(events, "fc"), _group_fc_ops(events, "ap")
     fc_pairs = _find_rollout_fc_pairs(events, fc_groups, ap_groups, _tool_prefix_counts(events, _BARRIER_TOOL_NAMES)) if (fc_groups and ap_groups) else []
     return cmd_pairs, fc_groups, ap_groups, fc_pairs
+
+
+def _extract_surviving_gov_ver(events: list[dict[str, Any]]) -> str:
+    return next(
+        (
+            str(e.get("observed_governance_version") or e.get("_dedup_gov_ver"))
+            for e in reversed(events)
+            if e.get("result_observed") and (e.get("observed_governance_version") or e.get("_dedup_gov_ver"))
+        ),
+        "unknown",
+    )
 
 
 def _dedup_rollout_events(
     events: list[dict[str, Any]],
     turn_lifecycle: list[dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool, str]:
-    cmd_pairs, fc_groups, ap_groups, fc_pairs = _collect_rollout_dedup_pairs(events)
+    reads_by_parent = _index_child_reads(events)
+    cmd_pairs, fc_groups, ap_groups, fc_pairs = _collect_rollout_dedup_pairs(events, reads_by_parent)
     if not cmd_pairs and not fc_pairs:
-        gov_ver = next((str(e["_dedup_gov_ver"]) for e in reversed(events) if e.get("result_observed") and e.get("_dedup_gov_ver")), "unknown")
+        gov_ver = _extract_surviving_gov_ver(events)
         return events, turn_lifecycle, _strip_dedup_markers(events, turn_lifecycle), gov_ver
 
-    reads_by_parent = _index_child_reads(events)
     slot_bundles: dict[int, list[tuple[dict[str, Any], list[int]]]] = {}
     consumed: set[int] = set()
     origin_to_cid: dict[tuple[str, str], str] = {}
@@ -2630,7 +2771,7 @@ def _dedup_rollout_events(
         origin_to_cid[("ap", ak)] = fc_cid
 
     rebuilt_events, old_seq_to_new_seq = _rebuild_deduped_events(events, slot_bundles, consumed)
-    gov_ver = next((str(e["_dedup_gov_ver"]) for e in reversed(rebuilt_events) if e.get("result_observed") and e.get("_dedup_gov_ver")), "unknown")
+    gov_ver = _extract_surviving_gov_ver(rebuilt_events)
     has_unp = _strip_dedup_markers(rebuilt_events, turn_lifecycle)
     rebuilt_lc = _reconcile_rollout_lifecycle(turn_lifecycle, origin_to_cid, old_seq_to_new_seq)
     return rebuilt_events, rebuilt_lc, has_unp, gov_ver
