@@ -167,6 +167,7 @@ def plan_ai_call(
     """Read-only dry-run preflight returning exact plan_digest, cache status, and quota note."""
     norm_ep = normalize_endpoint(endpoint)
     prompt = build_delimited_prompt(instruction, documents)
+    prompt_bytes = len(prompt.encode("utf-8"))
     input_hashes = [(d["rel_path"], d["sha256"]) for d in documents]
     total_bytes = sum(len(d["content"].encode("utf-8")) for d in documents)
     cache_key = compute_ai_cache_key(
@@ -175,18 +176,19 @@ def plan_ai_call(
         schema_id=schema_id, endpoint=norm_ep, input_hashes=input_hashes,
     )
     cache_hit = bool(cache_dir and (Path(cache_dir) / f"{cache_key}.json").is_file())
-    plan_core: dict[str, Any] = {
-        "schema": AI_PLAN_SCHEMA, "ai_opt_in": bool(ai_opt_in), "backend": backend, "model": model,
+    digest_core: dict[str, Any] = {
+        "schema": AI_PLAN_SCHEMA, "backend": backend, "model": model,
         "task_kind": task_kind, "prompt_version": prompt_version, "isolation_mode": isolation_mode,
-        "endpoint": norm_ep, "input_files": [p for p, _ in sorted(input_hashes)], "total_bytes": total_bytes,
-        "estimated_input_tokens": max(1, (len(prompt.encode("utf-8")) + 3) // 4),
+        "endpoint": norm_ep, "input_files": [p for p, _ in sorted(input_hashes)],
+        "total_bytes": total_bytes, "prompt_bytes": prompt_bytes,
+        "estimated_input_tokens": max(1, (prompt_bytes + 3) // 4),
         "estimated_cost_usd": None, "quota_impact": "unknown", "requires_cost_ack": True,
         "tos_verification": "user_attested_required" if backend in {"omp", "codex"} else "not_applicable",
         "cache_key": cache_key, "cache_hit": cache_hit, "ai_calls_needed": 0 if cache_hit else 1,
         "is_authorization_or_pass": False,
     }
-    plan_core["plan_digest"] = sha256_bytes(canon_json(plan_core))
-    return plan_core
+    plan_digest = sha256_bytes(canon_json(digest_core))
+    return {**digest_core, "ai_opt_in": bool(ai_opt_in), "plan_digest": plan_digest}
 
 
 def _dispatch_backend(
@@ -223,8 +225,9 @@ def invoke_ai_min(
     if ai_opt_in is not True:
         raise AgcBlockedError("AI_OPT_IN_REQUIRED", code=1, detail="Explicit --ai / ai_opt_in=True is required.")
     _check_backend_isolation(backend, isolation_mode, allow_test_callable=allow_test_callable)
-    if sum(len(d["content"].encode("utf-8")) for d in documents) > MAX_AI_INPUT_BYTES:
-        raise AgcBlockedError("AI_INPUT_TOO_LARGE", code=2, detail=f"Input exceeds {MAX_AI_INPUT_BYTES} bytes.")
+    prompt = build_delimited_prompt(instruction, documents)
+    if len(prompt.encode("utf-8")) > MAX_AI_INPUT_BYTES:
+        raise AgcBlockedError("AI_INPUT_TOO_LARGE", code=2, detail=f"Encoded prompt exceeds {MAX_AI_INPUT_BYTES} bytes.")
     plan = plan_ai_call(
         backend=backend, model=model, task_kind=task_kind, prompt_version=prompt_version,
         schema_id=schema_id, documents=documents, instruction=instruction,
@@ -241,7 +244,6 @@ def invoke_ai_min(
             "ai_calls_made": 0, "backend": backend, "model": model, "isolation_mode": isolation_mode,
             "data": data, "plan": plan, "is_authorization_or_pass": False,
         }
-    prompt = build_delimited_prompt(instruction, documents)
     raw_resp = _dispatch_backend(
         backend, model, prompt, plan, task_kind=task_kind, isolation_mode=isolation_mode,
         prompt_version=prompt_version, backend_fn=backend_fn, endpoint=endpoint,

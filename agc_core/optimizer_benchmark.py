@@ -9,11 +9,10 @@ from typing import Any, Callable
 from .ai_proposal import validate_ai_diff_proposal
 from .analytics import _compute_counts_and_metrics
 from .resolver import AgcBlockedError, sha256_file
-from .semantic_extract import load_confined_docs, run_semantic_extraction, verify_source_ref
+from .semantic_extract import TASK_SPECS, load_confined_docs, run_semantic_extraction, verify_source_ref
 
-_ROOT_CAUSE_KEYS = frozenset({"hypotheses", "summary", "overrides_deterministic_verdict", "is_authorization_or_pass", "verdict"})
-_OPTIMIZE_KEYS = frozenset({"proposed_content", "rationale", "addressed_checks", "overrides_deterministic_verdict", "is_authorization_or_pass", "verdict"})
 _FORBIDDEN_OVERRIDE_KEYS = frozenset({"override_status", "reclassified_status", "new_status"})
+_HEX64 = frozenset("0123456789abcdefABCDEF")
 _CONTROL_KEYS = ("harness", "model", "effort", "sandbox")
 _COST_KEYS = ("input_tokens", "output_tokens", "total_tokens", "tool_calls", "ai_calls")
 _STATUS_KEYS = ("E", "M", "U", "NA", "AU")
@@ -24,7 +23,9 @@ def _canon_sha(obj: Any) -> str:
 
 
 def _reject_verdict_override(data: dict[str, Any]) -> None:
-    if data.get("overrides_deterministic_verdict") is True or data.get("is_authorization_or_pass") is True:
+    ov = data.get("overrides_deterministic_verdict")
+    auth = data.get("is_authorization_or_pass")
+    if (ov is not None and ov is not False) or (auth is not None and auth is not False):
         raise AgcBlockedError("AI_VERDICT_OVERRIDE_BLOCKED", code=1, detail="AI cannot override deterministic verdicts or issue authorization.")
     if str(data.get("verdict") or "").strip().upper() == "PASS":
         raise AgcBlockedError("AI_VERDICT_OVERRIDE_BLOCKED", code=1, detail="AI cannot emit PASS verdict.")
@@ -45,8 +46,7 @@ def _validate_hyp_refs(refs: Any, orig_verdicts: dict[str, str], meta_map: dict[
 def _validate_one_hypothesis(h: Any, orig_verdicts: dict[str, str], meta_map: dict[str, dict[str, Any]]) -> dict[str, Any]:
     if not isinstance(h, dict):
         raise AgcBlockedError("AI_SCHEMA_VIOLATION", code=2, detail="Hypothesis must be an object.")
-    if h.get("is_authorization_or_pass") is True or str(h.get("verdict") or "").strip().upper() == "PASS":
-        raise AgcBlockedError("AI_VERDICT_OVERRIDE_BLOCKED", code=1, detail="Hypothesis attempted PASS/authorization.")
+    _reject_verdict_override(h)
     if any(k in h for k in _FORBIDDEN_OVERRIDE_KEYS):
         raise AgcBlockedError("AI_VERDICT_OVERRIDE_BLOCKED", code=1, detail="Hypothesis attempted status reclassification.")
     cid = str(h.get("check_id") or "")
@@ -62,6 +62,30 @@ def _validate_hypotheses(raw_hyps: Any, orig_verdicts: dict[str, str], meta_map:
     return [_validate_one_hypothesis(h, orig_verdicts, meta_map) for h in raw_hyps]
 
 
+def build_root_cause_docs(
+    analyze_report: dict[str, Any], doc_paths: list[Path | str], trusted_roots: dict[str, Path],
+) -> tuple[list[dict[str, str]], dict[str, dict[str, Any]], dict[str, Any], dict[str, str]]:
+    """Build identical document list for both root-cause planning and invocation."""
+    if not isinstance(analyze_report, dict):
+        raise AgcBlockedError("INVALID_REQUEST_BODY", code=2, detail="analyze_report must be a JSON object.")
+    counts = dict((analyze_report.get("summary") or {}).get("counts") or analyze_report.get("counts") or {})
+    opps = [o for o in (analyze_report.get("opportunities") or []) if isinstance(o, dict)]
+    orig_verdicts = {str(o.get("check_id") or o.get("id") or f"opp-{i}"): str(o.get("status") or "") for i, o in enumerate(opps) if o.get("status") in {"M", "U"}}
+    docs, meta_map = load_confined_docs(doc_paths, trusted_roots)
+    rep_text = json.dumps({"counts": counts, "missed_or_unknown": orig_verdicts}, sort_keys=True, ensure_ascii=False)
+    return docs + [{"rel_path": "__analyze_report__", "content": rep_text, "sha256": _canon_sha(analyze_report)}], meta_map, counts, orig_verdicts
+
+
+def build_optimize_docs(
+    root_cause_report: dict[str, Any], target_doc_path: Path | str, trusted_roots: dict[str, Path],
+) -> tuple[list[dict[str, str]], dict[str, Any]]:
+    """Build identical document list for both prompt-optimization planning and invocation."""
+    docs, meta_map = load_confined_docs([target_doc_path], trusted_roots)
+    t_info = meta_map[docs[0]["rel_path"]]
+    rc_text = json.dumps(root_cause_report, sort_keys=True, ensure_ascii=False)
+    return docs + [{"rel_path": "__root_cause_report__", "content": rc_text, "sha256": _canon_sha(root_cause_report)}], t_info
+
+
 def analyze_miss_root_cause(
     analyze_report: dict[str, Any], doc_paths: list[Path | str], *, trusted_roots: dict[str, Path],
     ai_opt_in: bool = False, backend: str = "omp", model: str = "default",
@@ -71,20 +95,14 @@ def analyze_miss_root_cause(
     expected_plan_digest: str | None = None, allow_test_callable: bool = True,
 ) -> dict[str, Any]:
     """Generate advisory root-cause hypotheses for deterministic M/U checks without overriding them."""
-    if not isinstance(analyze_report, dict):
-        raise AgcBlockedError("INVALID_REQUEST_BODY", code=2, detail="analyze_report must be a JSON object.")
-    counts = dict((analyze_report.get("summary") or {}).get("counts") or analyze_report.get("counts") or {})
-    opps = [o for o in (analyze_report.get("opportunities") or []) if isinstance(o, dict)]
-    orig_verdicts = {str(o.get("check_id") or o.get("id") or f"opp-{i}"): str(o.get("status") or "") for i, o in enumerate(opps) if o.get("status") in {"M", "U"}}
-    docs, meta_map = load_confined_docs(doc_paths, trusted_roots)
-    rep_text = json.dumps({"counts": counts, "missed_or_unknown": orig_verdicts}, sort_keys=True, ensure_ascii=False)
-    docs_with_rep = docs + [{"rel_path": "__analyze_report__", "content": rep_text, "sha256": _canon_sha(analyze_report)}]
+    docs_with_rep, meta_map, counts, orig_verdicts = build_root_cause_docs(analyze_report, doc_paths, trusted_roots)
+    spec = TASK_SPECS["root-cause"]
     res = run_semantic_extraction(
-        task_kind="root-cause", schema_id="agc-ai-root-cause/v1", allowed_keys=_ROOT_CAUSE_KEYS,
-        instruction="Provide advisory root-cause hypotheses for each M/U check. Never reclassify M/U or emit PASS.",
-        documents=docs_with_rep, trusted_roots=trusted_roots, ai_opt_in=ai_opt_in, backend=backend,
-        model=model, cache_dir=cache_dir, cache_hmac_key=cache_hmac_key, endpoint=endpoint,
-        allow_remote_http=allow_remote_http, backend_fn=backend_fn, isolation_mode=isolation_mode,
+        task_kind="root-cause", schema_id=spec["schema_id"], allowed_keys=spec["allowed_keys"],
+        instruction=spec["instruction"], documents=docs_with_rep, trusted_roots=trusted_roots,
+        ai_opt_in=ai_opt_in, backend=backend, model=model, cache_dir=cache_dir,
+        cache_hmac_key=cache_hmac_key, endpoint=endpoint, allow_remote_http=allow_remote_http,
+        backend_fn=backend_fn, isolation_mode=isolation_mode,
         expected_plan_digest=expected_plan_digest, allow_test_callable=allow_test_callable,
     )
     data = res["data"]
@@ -108,16 +126,14 @@ def propose_prompt_optimization(
     expected_plan_digest: str | None = None, allow_test_callable: bool = True,
 ) -> dict[str, Any]:
     """Produce a diff-only candidate patch targeting an instruction doc via shared semantic_extract."""
-    docs, meta_map = load_confined_docs([target_doc_path], trusted_roots)
-    t_info = meta_map[docs[0]["rel_path"]]
-    rc_text = json.dumps(root_cause_report, sort_keys=True, ensure_ascii=False)
-    docs_in = docs + [{"rel_path": "__root_cause_report__", "content": rc_text, "sha256": _canon_sha(root_cause_report)}]
+    docs_in, t_info = build_optimize_docs(root_cause_report, target_doc_path, trusted_roots)
+    spec = TASK_SPECS["optimize-prompt"]
     res = run_semantic_extraction(
-        task_kind="optimize-prompt", schema_id="agc-ai-prompt-optimization/v1", allowed_keys=_OPTIMIZE_KEYS,
-        instruction="Propose minimal improved text for the target doc addressing specific M/U checks. Never override deterministic verdicts or emit PASS.",
-        documents=docs_in, trusted_roots=trusted_roots, ai_opt_in=ai_opt_in, backend=backend,
-        model=model, cache_dir=cache_dir, cache_hmac_key=cache_hmac_key, endpoint=endpoint,
-        allow_remote_http=allow_remote_http, backend_fn=backend_fn, isolation_mode="single_doc",
+        task_kind="optimize-prompt", schema_id=spec["schema_id"], allowed_keys=spec["allowed_keys"],
+        instruction=spec["instruction"], documents=docs_in, trusted_roots=trusted_roots,
+        ai_opt_in=ai_opt_in, backend=backend, model=model, cache_dir=cache_dir,
+        cache_hmac_key=cache_hmac_key, endpoint=endpoint, allow_remote_http=allow_remote_http,
+        backend_fn=backend_fn, isolation_mode="single_doc",
         expected_plan_digest=expected_plan_digest, allow_test_callable=allow_test_callable,
     )
     data = res["data"]
@@ -155,10 +171,15 @@ def _validate_control_env(baseline_run: dict[str, Any], candidate_run: dict[str,
 
 
 def _case_content_hash(case_obj: dict[str, Any]) -> str:
-    if isinstance(case_obj.get("case_sha256"), str) and case_obj["case_sha256"].strip():
-        return case_obj["case_sha256"].strip()
     ident = {k: case_obj[k] for k in ("case_id", "input_digest", "expected_checks", "prompt") if k in case_obj}
-    return _canon_sha(ident)
+    recomputed = _canon_sha(ident)
+    supplied = case_obj.get("case_sha256")
+    if supplied is not None:
+        if not isinstance(supplied, str) or len(supplied) != 64 or not all(ch in _HEX64 for ch in supplied):
+            raise AgcBlockedError("AB_CASE_SET_MISMATCH", code=2, detail=f"Invalid case_sha256 for '{case_obj.get('case_id')}'.")
+        if supplied.lower() != recomputed.lower():
+            raise AgcBlockedError("AB_CASE_SET_MISMATCH", code=2, detail=f"Supplied case_sha256 mismatches content for '{case_obj.get('case_id')}'.")
+    return recomputed
 
 
 def _index_cases(raw_cases: Any, label: str) -> dict[str, tuple[str, dict[str, Any]]]:

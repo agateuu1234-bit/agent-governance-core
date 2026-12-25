@@ -134,21 +134,38 @@ def write_backup(b_dir: Path, before_bytes: bytes | None, res: dict[str, Any], b
     })
 
 
+def _unlink_if_same_inode(pfd: int, leaf: str, expected_id: tuple[int, int]) -> None:
+    try:
+        st = os.stat(leaf, dir_fd=pfd, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    except OSError:
+        return
+    if (st.st_dev, st.st_ino) != expected_id:
+        raise AgcBlockedError("ROLLBACK_CONFLICT", code=1, detail="Absent target replaced during write cleanup.")
+    os.unlink(leaf, dir_fd=pfd)
+
+
 def write_dirfd_atomic(
     pfd: int, leaf: str, after_bytes: bytes, before_bytes: bytes | None, before_sha: str | None,
 ) -> tuple[int, int]:
-    """Atomic O_EXCL create (absent target) or temp+SHA-recheck+replace (existing target)."""
+    """Atomic O_EXCL create (absent target with partial cleanup) or temp+SHA-recheck+replace."""
     if before_bytes is None:
         try:
             fd = os.open(leaf, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o644, dir_fd=pfd)
         except FileExistsError as exc:
             raise AgcBlockedError("TARGET_ALREADY_EXISTS", code=1, detail="Absent target was created concurrently.") from exc
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(after_bytes)
-            fh.flush()
-            os.fsync(fh.fileno())
-            st = os.fstat(fh.fileno())
-            return st.st_dev, st.st_ino
+        st = os.fstat(fd)
+        created_id = (st.st_dev, st.st_ino)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(after_bytes)
+                fh.flush()
+                os.fsync(fh.fileno())
+            return created_id
+        except Exception:
+            _unlink_if_same_inode(pfd, leaf, created_id)
+            raise
     tmp_name = f".agc-tmp-{os.getpid()}-{os.urandom(6).hex()}"
     tfd = os.open(tmp_name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o644, dir_fd=pfd)
     try:

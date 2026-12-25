@@ -6,24 +6,22 @@ from typing import Any
 
 from agc_core.ai_adapter import plan_ai_call
 from agc_core.ai_proposal import validate_ai_diff_proposal
-from agc_core.optimizer_benchmark import analyze_miss_root_cause, compare_ab_benchmark, propose_prompt_optimization
+from agc_core.optimizer_benchmark import (
+    analyze_miss_root_cause,
+    build_optimize_docs,
+    build_root_cause_docs,
+    compare_ab_benchmark,
+    propose_prompt_optimization,
+)
 from agc_core.resolver import AgcBlockedError, resolve_safe_path
 from agc_core.semantic_extract import (
     PROMPT_VERSION,
+    TASK_SPECS,
     detect_ai_conflict_hints,
     extract_nl_workflow_flowchart,
     load_confined_docs,
     propose_governance_refactor,
 )
-
-_TASK_CHOICES = frozenset({"refactor", "extract-workflow", "conflict-hints", "root-cause", "optimize-prompt"})
-_TASK_INSTRUCTIONS = {
-    "refactor": "Propose catalog/profile bindings, new-file split proposals, cited findings, unknowns, and advisory merge_proposals.",
-    "extract-workflow": "Extract workflow nodes, edges, and unstated undefined_branches with exact 1-indexed source_ref.",
-    "conflict-hints": "Identify rule precedence or contradiction hints with verified evidence_refs.",
-    "root-cause": "Provide advisory root-cause hypotheses for each M/U check. Never reclassify M/U or emit PASS.",
-    "optimize-prompt": "Propose minimal improved text for the target doc addressing specific M/U checks.",
-}
 
 
 def _opt_str(body: dict[str, Any], key: str) -> str | None:
@@ -81,20 +79,34 @@ def _select_backend(cfg: Any, body: dict[str, Any]) -> tuple[str, Any, bool]:
     return req_backend or "omp", None, False
 
 
-def handle_post_ai_plan(cfg: Any, lib_dir: Path, roots: dict[str, Path], body: dict[str, Any]) -> dict[str, Any]:
-    """Read-only `POST /api/ai/plan` pre-call scope, budget, and cache summary."""
-    task = _opt_str(body, "task")
-    if task not in _TASK_CHOICES:
-        raise AgcBlockedError("INVALID_REQUEST_BODY", code=2, detail=f"Invalid task: {task!r}")
-    inputs = _str_list(body, "inputs")
+def _plan_documents(task: str, roots: dict[str, Path], body: dict[str, Any]) -> list[dict[str, str]]:
+    if task == "root-cause" and isinstance(body.get("report"), dict):
+        docs, _, _, _ = build_root_cause_docs(body["report"], _str_list(body, "docs") or _str_list(body, "inputs"), roots)
+        return docs
+    if task == "optimize-prompt" and isinstance(body.get("report"), dict) and _opt_str(body, "target"):
+        docs, _ = build_optimize_docs(body["report"], str(_opt_str(body, "target")), roots)
+        return docs
+    inputs = _str_list(body, "inputs") or _str_list(body, "docs")
+    if not inputs and task == "extract-workflow" and _opt_str(body, "source"):
+        inputs = [str(_opt_str(body, "source"))]
     if not inputs:
         raise AgcBlockedError("INVALID_REQUEST_BODY", code=2, detail="Field 'inputs' must be a non-empty list.")
     docs, _ = load_confined_docs(inputs, roots)
+    return docs
+
+
+def handle_post_ai_plan(cfg: Any, lib_dir: Path, roots: dict[str, Path], body: dict[str, Any]) -> dict[str, Any]:
+    """Read-only `POST /api/ai/plan` using identical task specs & documents as propose."""
+    task = _opt_str(body, "task")
+    if task not in TASK_SPECS:
+        raise AgcBlockedError("INVALID_REQUEST_BODY", code=2, detail=f"Invalid task: {task!r}")
+    spec = TASK_SPECS[task]
     backend, _, _ = _select_backend(cfg, body)
     return plan_ai_call(
         backend=backend, model=_opt_str(body, "model") or "default", task_kind=task,
-        prompt_version=PROMPT_VERSION, schema_id=f"agc-ai-{task}/v1", documents=docs,
-        instruction=_TASK_INSTRUCTIONS[task], isolation_mode=_opt_str(body, "isolation_mode") or "single_doc",
+        prompt_version=PROMPT_VERSION, schema_id=spec["schema_id"],
+        documents=_plan_documents(task, roots, body), instruction=spec["instruction"],
+        isolation_mode=_opt_str(body, "isolation_mode") or "single_doc",
         cache_dir=_resolve_cache_dir(cfg, roots, body), endpoint=_opt_str(body, "endpoint"),
         ai_opt_in=bool(body.get("ai_opt_in") is True),
     )
@@ -125,7 +137,7 @@ def handle_post_ai_propose(cfg: Any, lib_dir: Path, roots: dict[str, Path], body
     if not _opt_bool(body, "ai_opt_in", False):
         raise AgcBlockedError("AI_OPT_IN_REQUIRED", code=1, detail="Explicit ai_opt_in=true is required.")
     task = _opt_str(body, "task")
-    if task not in _TASK_CHOICES:
+    if task not in TASK_SPECS:
         raise AgcBlockedError("INVALID_REQUEST_BODY", code=2, detail=f"Invalid task: {task!r}")
     backend, backend_fn, allow_callable = _select_backend(cfg, body)
     common: dict[str, Any] = {

@@ -34,7 +34,9 @@ from agc_core import (
     validate_ai_diff_proposal,
 )
 from agc_core.ai_proposal import rollback_proposal_write
+from agc_core.ai_transport import _PinnedHTTPSConnection, run_subprocess_bounded
 from agc_core.cli import main as cli_main
+from agc_core.semantic_extract import TASK_SPECS
 from agc_studio.server import MAX_BODY_BYTES, StudioConfig, create_studio_server
 
 
@@ -223,16 +225,44 @@ class TestAiMinAdapter(unittest.TestCase):
             )
         self.assertEqual(cm.exception.reason, "AI_CACHE_TAMPERED")
 
-        # Endpoint isolation yields distinct cache keys.
+        # Endpoint query isolation yields distinct cache keys.
         p1 = plan_ai_call(
             backend="local_http", model="m1", task_kind="t", prompt_version="v1",
-            schema_id="s", documents=[self.doc], instruction="i", endpoint="http://127.0.0.1:11434/a",
+            schema_id="s", documents=[self.doc], instruction="i", endpoint="http://127.0.0.1:11434/a?mode=1",
         )
         p2 = plan_ai_call(
             backend="local_http", model="m1", task_kind="t", prompt_version="v1",
-            schema_id="s", documents=[self.doc], instruction="i", endpoint="http://127.0.0.1:11434/b",
+            schema_id="s", documents=[self.doc], instruction="i", endpoint="http://127.0.0.1:11434/a?mode=2",
         )
         self.assertNotEqual(p1["cache_key"], p2["cache_key"])
+
+        # m2: Exact encoded prompt overhead > 128 KiB rejected even when doc body alone is tiny.
+        with self.assertRaises(AgcBlockedError) as cm_ov:
+            invoke_ai_min(
+                ai_opt_in=True, backend="callable", model="m1", task_kind="t", prompt_version="v1",
+                schema_id="s", allowed_keys=frozenset({"summary"}), documents=[self.doc],
+                instruction="x" * (130 * 1024), backend_fn=lambda _r: {"summary": "ok"},
+            )
+        self.assertEqual(cm_ov.exception.reason, "AI_INPUT_TOO_LARGE")
+
+        # M7: _PinnedHTTPSConnection wraps TLS with original hostname as server_hostname.
+        fake_ctx = mock.Mock()
+        fake_sock = mock.Mock()
+        with mock.patch("agc_core.ai_transport.socket.create_connection", return_value=fake_sock):
+            conn = _PinnedHTTPSConnection("93.184.216.34", 443, sni_host="api.example.com", timeout=5.0, context=fake_ctx)
+            conn.connect()
+        fake_ctx.wrap_socket.assert_called_once_with(fake_sock, server_hostname="api.example.com")
+
+    def test_subprocess_stdin_timeout_and_stdout_overflow(self) -> None:
+        # M8: Child that never reads stdin still times out under whole-call deadline.
+        import sys
+        big_prompt = "A" * (512 * 1024)
+        with self.assertRaises(AgcBlockedError) as cm_to:
+            run_subprocess_bounded([sys.executable, "-c", "import time; time.sleep(10)"], big_prompt, 0.3)
+        self.assertEqual(cm_to.exception.reason, "AI_OUTPUT_TOO_LARGE")
+        with self.assertRaises(AgcBlockedError) as cm_of:
+            run_subprocess_bounded([sys.executable, "-c", "import sys; sys.stdout.write('x' * (3 * 1024 * 1024))"], "hi", 5.0)
+        self.assertEqual(cm_of.exception.reason, "AI_OUTPUT_TOO_LARGE")
 
     def test_prompt_injection_and_bounded_json_parser(self) -> None:
         hostile_doc = {
@@ -319,7 +349,10 @@ class TestAiMinAdapter(unittest.TestCase):
                 self.stdout = io.BytesIO(line.encode("utf-8"))
                 self.stderr = io.BytesIO(b"")
 
-            def wait(self, timeout: int = 10) -> int:
+            def wait(self, timeout: float = 10) -> int:
+                return 0
+
+            def poll(self) -> int:
                 return 0
 
             def kill(self) -> None:
@@ -349,8 +382,8 @@ class TestProposalsE1E3(unittest.TestCase):
     def test_proposal_validator_confirmation_digest_and_rollback(self) -> None:
         guide = self.lib / "rules" / "guide.md"
         orig_sha = _sha_file(guide)
-        # Forbidden names, traversal, symlink, YAML, missing lib_dir context
-        for bad_target in ("../escape.md", "settings.json", "config.toml", "hooks.json", "rules/a.yaml"):
+        # M5: Forbidden names, traversal, symlink, YAML, case-insensitive .GIT, refactor_binding allowlist
+        for bad_target in ("../escape.md", "settings.json", "config.toml", "hooks.json", "rules/a.yaml", ".GIT/foo.md"):
             try:
                 r = validate_ai_diff_proposal(
                     {"target_path": bad_target, "expected_before_sha256": None, "proposed_content": "x: 1\n"},
@@ -359,6 +392,16 @@ class TestProposalsE1E3(unittest.TestCase):
                 self.assertFalse(r["valid"], bad_target)
             except AgcBlockedError:
                 pass
+        wf_ref = validate_ai_diff_proposal(
+            {"target_path": str(self.lib / "workflows" / "wf1" / "workflow.graph.json"), "target_policy": "refactor_binding", "expected_before_sha256": None, "proposed_content": "{}"},
+            trusted_roots=self.roots, lib_dir=self.lib,
+        )
+        self.assertFalse(wf_ref["valid"])
+        md_no_create = validate_ai_diff_proposal(
+            {"target_path": str(self.lib / "rules" / "brand-new.md"), "target_policy": "refactor_binding", "create_only": False, "expected_before_sha256": None, "proposed_content": "# Hi\n"},
+            trusted_roots=self.roots, lib_dir=self.lib,
+        )
+        self.assertFalse(md_no_create["valid"])
 
         sym = self.lib / "rules" / "sym.md"
         sym.symlink_to(guide)
@@ -398,6 +441,22 @@ class TestProposalsE1E3(unittest.TestCase):
         self.assertEqual(applied["status"], "APPLIED")
         self.assertIn("Improved A", guide.read_text(encoding="utf-8"))
         self.assertTrue((Path(applied["backup_path"]) / "original.bak").is_file())
+
+        # M6: Absent-target write failure cleans up partial file; apply-time verification failure rolls back.
+        absent_md = self.lib / "rules" / "partial-fail.md"
+        abs_prop = {"target_path": str(absent_md), "target_policy": "refactor_binding", "create_only": True, "expected_before_sha256": None, "proposed_content": "# New\n"}
+        abs_prev = validate_ai_diff_proposal(abs_prop, trusted_roots=self.roots, lib_dir=self.lib)
+        with mock.patch("agc_core.ai_proposal_io.os.fsync", side_effect=[None, OSError("disk full")]):
+            with self.assertRaises(OSError):
+                apply_validated_proposal(abs_prop, trusted_roots=self.roots, lib_dir=self.lib, confirmed=True, confirmation_digest=abs_prev["confirmation_digest"])
+        self.assertFalse(absent_md.exists())
+
+        guide_sha_now = _sha_file(guide)
+        rb_prop = {"target_path": str(guide), "target_policy": "prompt_optimization", "expected_before_sha256": guide_sha_now, "proposed_content": "# Guide\nRollback me\n"}
+        rb_prev = validate_ai_diff_proposal(rb_prop, trusted_roots=self.roots, lib_dir=self.lib)
+        with mock.patch("agc_core.ai_proposal.read_leaf_nofollow", side_effect=[(guide.read_bytes(), None), (b"corrupted", None), (b"# Guide\nRollback me\n", None)]):
+            with self.assertRaises(AgcBlockedError):
+                apply_validated_proposal(rb_prop, trusted_roots=self.roots, lib_dir=self.lib, confirmed=True, confirmation_digest=rb_prev["confirmation_digest"])
 
         # Rollback conflict refuses to clobber concurrent external write.
         guide.write_text("# External Edit\n", encoding="utf-8")
@@ -499,16 +558,37 @@ class TestProposalsE1E3(unittest.TestCase):
             )
         self.assertEqual(cm_ref.exception.reason, "INVALID_AI_SOURCE_REF")
 
-        # Edit source -> zero-AI reload flags STALE_GRAPH.
+        # Edit source -> zero-AI reload flags STALE_GRAPH and updates layers.declared.
         wf_md.write_text(wf_md.read_text(encoding="utf-8") + "\nEdited line.\n", encoding="utf-8")
         reloaded = reload_derived_workflow_extract(ext, trusted_roots=self.roots, lib_dir=self.lib)
         self.assertTrue(reloaded["stale"])
+        self.assertTrue(reloaded["layers"]["declared"]["stale"])
         self.assertEqual(reloaded["ai_calls_made"], 0)
 
-        # Conflict hints.
+        # m1: Invalid resolved_state schema rejected.
+        with self.assertRaises(AgcBlockedError) as cm_rs:
+            extract_nl_workflow_flowchart(
+                self.lib, wf_md, roots=self.roots, resolved_state={"bad": True}, ai_opt_in=True, backend="callable",
+                backend_fn=lambda _r: {
+                    "workflow_id": "wf1",
+                    "nodes": [{"id": "s", "type": "start", "source_ref": {"file": str(wf_md), "line": 1, "end_line": 2, "sha256": _sha_file(wf_md)}}],
+                    "edges": [],
+                },
+            )
+        self.assertEqual(cm_rs.exception.reason, "INVALID_REQUEST_BODY")
+
+        # M2: Conflict hints require complete 4-field source_ref (missing sha256/end_line/file rejected).
+        for bad_ref in ({"file": str(guide), "line": 1, "end_line": 2}, {"file": str(guide), "line": 1, "sha256": g_sha}, {"line": 1, "end_line": 2, "sha256": g_sha}):
+            with self.assertRaises(AgcBlockedError) as cm_ch:
+                detect_ai_conflict_hints(
+                    self.lib, [guide], roots=self.roots, ai_opt_in=True, backend="callable",
+                    backend_fn=lambda _r, br=bad_ref: {"hints": [{"title": "bad", "evidence_refs": [br]}], "summary": "bad"},
+                )
+            self.assertEqual(cm_ch.exception.reason, "INVALID_AI_SOURCE_REF")
+
         hints = detect_ai_conflict_hints(
             self.lib, [guide], roots=self.roots, ai_opt_in=True, backend="callable",
-            backend_fn=lambda _r: {"hints": [{"title": "ambiguity", "evidence_refs": [{"file": str(guide), "line": 1, "end_line": 2}]}], "summary": "1 hint"},
+            backend_fn=lambda _r: {"hints": [{"title": "ambiguity", "evidence_refs": [{"file": str(guide), "line": 1, "end_line": 2, "sha256": g_sha}]}], "summary": "1 hint"},
         )
         self.assertEqual(hints["hints"][0]["provenance"], "ai_inferred")
         self.assertTrue(hints["hints"][0]["advisory_only"])
@@ -550,13 +630,28 @@ class TestProposalsE1E3(unittest.TestCase):
         self.assertAlmostEqual(cmp_res["evidence_coverage_baseline"], 1.0)
         self.assertEqual(cmp_res["cost_deltas"]["total_tokens"], -15)
 
-        # Control mismatch & changed case content with same ID.
+        # M4: Nested hypothesis overrides_deterministic_verdict=True fails closed.
+        with self.assertRaises(AgcBlockedError) as cm_ov2:
+            analyze_miss_root_cause(
+                rep, [guide], trusted_roots=self.roots, ai_opt_in=True, backend="callable",
+                backend_fn=lambda _r: {"hypotheses": [{"check_id": "c_miss", "overrides_deterministic_verdict": True, "evidence_refs": ["c_miss"]}]},
+            )
+        self.assertEqual(cm_ov2.exception.reason, "AI_VERDICT_OVERRIDE_BLOCKED")
+
+        # Control mismatch & changed case content with same ID / forged matching case_sha256.
         with self.assertRaises(AgcBlockedError) as cm_c:
             compare_ab_benchmark(base, {**cand, "control_env": {**ctrl, "model": "m2"}})
         self.assertEqual(cm_c.exception.reason, "AB_CONTROL_MISMATCH")
         with self.assertRaises(AgcBlockedError) as cm_cs:
             compare_ab_benchmark(base, {**cand, "cases": [{**cand["cases"][0], "prompt": "changed"}]})
         self.assertEqual(cm_cs.exception.reason, "AB_CASE_SET_MISMATCH")
+        forged_sha = "a" * 64
+        with self.assertRaises(AgcBlockedError) as cm_fg:
+            compare_ab_benchmark(
+                {**base, "cases": [{**base["cases"][0], "case_sha256": forged_sha}]},
+                {**cand, "cases": [{**cand["cases"][0], "prompt": "tampered", "case_sha256": forged_sha}]},
+            )
+        self.assertEqual(cm_fg.exception.reason, "AB_CASE_SET_MISMATCH")
 
         # NA-only -> A=0 -> rates/coverage are None; missing costs stay None.
         na_base = {"control_env": ctrl, "cases": [{"case_id": "c1", "prompt": "p", "counts": {"NA": 3}}]}
@@ -602,9 +697,29 @@ class TestCliAndStudioAiApi(unittest.TestCase):
         self.assertEqual(json.loads(of.read_text(encoding="utf-8"))["status_deltas"]["M"], 1)
 
     def test_studio_ai_endpoints_security_and_behavior(self) -> None:
+        guide_sha = _sha_file(self.lib / "rules" / "guide.md")
+        wf_md = self.lib / "workflows" / "wf1" / "SKILL.md"
+        wf_sha = _sha_file(wf_md)
+
+        def _studio_fake(req: dict[str, object]) -> dict[str, object]:
+            tk = req.get("task_kind")
+            if tk == "extract-workflow":
+                return {
+                    "workflow_id": "wf1",
+                    "nodes": [{"id": "s", "type": "start", "source_ref": {"file": str(wf_md), "line": 1, "end_line": 2, "sha256": wf_sha}}],
+                    "edges": [],
+                }
+            if tk == "refactor":
+                return {"summary": "r", "findings": [], "unknowns": [], "merge_proposals": []}
+            if tk == "root-cause":
+                return {"summary": "rc", "hypotheses": []}
+            if tk == "optimize-prompt":
+                return {"proposed_content": "# Guide\nOpt\n", "rationale": "r", "addressed_checks": []}
+            return {"summary": "studio hint", "hints": [{"title": "h", "evidence_refs": [{"file": str(self.lib / "rules" / "guide.md"), "line": 1, "end_line": 2, "sha256": guide_sha}]}]}
+
         cfg = StudioConfig(
             library_dir=self.lib,
-            ai_backend_fn=lambda _r: {"summary": "studio hint", "hints": [{"title": "h", "evidence_refs": [{"file": str(self.lib / "rules" / "guide.md"), "line": 1, "end_line": 2}]}]},
+            ai_backend_fn=_studio_fake,
             ai_cache_dir=self.lib / ".agc-ai-cache",
         )
         srv = create_studio_server(cfg)
@@ -633,7 +748,19 @@ class TestCliAndStudioAiApi(unittest.TestCase):
                 st_csrf, _ = _http_req(port, ep, "POST", no_csrf, b"{}")
                 self.assertEqual(st_csrf, 403, ep)
 
-            # Body size boundary (> 64 KiB rejected).
+            # Bad Host & disallowed Origin -> 403
+            bad_host_hdrs = {**auth_hdrs, "Host": "evil.example:80"}
+            st_bh, _ = _http_req(port, "/api/ai/plan", "POST", bad_host_hdrs, b"{}")
+            self.assertEqual(st_bh, 403)
+            bad_orig_hdrs = {**auth_hdrs, "Origin": "http://evil.example"}
+            st_bo, _ = _http_req(port, "/api/ai/plan", "POST", bad_orig_hdrs, b"{}")
+            self.assertEqual(st_bo, 403)
+
+            # Body size boundary: exact 64 KiB accepted (non-400), 64 KiB + 1 rejected (400).
+            exact_64k = b'{"task":"conflict-hints","inputs":["rules/guide.md"]' + b" " * (MAX_BODY_BYTES - 53) + b"}"
+            self.assertEqual(len(exact_64k), MAX_BODY_BYTES)
+            st_ok64, _ = _http_req(port, "/api/ai/plan", "POST", auth_hdrs, exact_64k)
+            self.assertEqual(st_ok64, 200)
             st_big, _ = _http_req(port, "/api/ai/plan", "POST", auth_hdrs, b"{" + b" " * MAX_BODY_BYTES + b"}")
             self.assertEqual(st_big, 400)
 
@@ -642,14 +769,24 @@ class TestCliAndStudioAiApi(unittest.TestCase):
             self.assertEqual(st_opt, 403)
             self.assertEqual(b_opt["reason"], "AI_OPT_IN_REQUIRED")
 
-            # Valid plan, propose (zero disk writes), validate-proposal, benchmark compare.
-            st_p, b_p = _http_req(port, "/api/ai/plan", "POST", auth_hdrs, json.dumps({"task": "conflict-hints", "inputs": ["rules/guide.md"]}).encode("utf-8"))
-            self.assertEqual(st_p, 200)
-            self.assertEqual(b_p["schema"], "agc-ai-plan/v1")
-
-            st_pr, b_pr = _http_req(port, "/api/ai/propose", "POST", auth_hdrs, json.dumps({"ai_opt_in": True, "task": "conflict-hints", "docs": ["rules/guide.md"]}).encode("utf-8"))
-            self.assertEqual(st_pr, 200)
-            self.assertEqual(b_pr["provenance"], "ai_inferred")
+            # M1: Plan -> propose round-trip with exact plan_digest for ALL 5 tasks.
+            rep_obj = {"summary": {"counts": {"M": 1}}, "opportunities": [{"check_id": "c1", "status": "M"}]}
+            round_trips = [
+                ({"task": "refactor", "inputs": ["rules/guide.md"]}, {"task": "refactor", "docs": ["rules/guide.md"]}),
+                ({"task": "extract-workflow", "source": "workflows/wf1/SKILL.md"}, {"task": "extract-workflow", "source": "workflows/wf1/SKILL.md"}),
+                ({"task": "conflict-hints", "inputs": ["rules/guide.md"]}, {"task": "conflict-hints", "docs": ["rules/guide.md"]}),
+                ({"task": "root-cause", "report": rep_obj, "docs": ["rules/guide.md"]}, {"task": "root-cause", "report": rep_obj, "docs": ["rules/guide.md"]}),
+                ({"task": "optimize-prompt", "report": rep_obj, "target": "rules/guide.md"}, {"task": "optimize-prompt", "report": rep_obj, "target": "rules/guide.md"}),
+            ]
+            for plan_body, prop_body in round_trips:
+                st_p, b_p = _http_req(port, "/api/ai/plan", "POST", auth_hdrs, json.dumps(plan_body).encode("utf-8"))
+                self.assertEqual(st_p, 200, plan_body["task"])
+                st_pr, b_pr = _http_req(
+                    port, "/api/ai/propose", "POST", auth_hdrs,
+                    json.dumps({**prop_body, "ai_opt_in": True, "expected_plan_digest": b_p["plan_digest"]}).encode("utf-8"),
+                )
+                self.assertEqual(st_pr, 200, f"round-trip {plan_body['task']}: {b_pr}")
+                self.assertEqual(b_pr["provenance"], "ai_inferred")
 
             guide = self.lib / "rules" / "guide.md"
             st_v, b_v = _http_req(port, "/api/ai/validate-proposal", "POST", auth_hdrs, json.dumps({"proposal": {"target_path": str(guide), "expected_before_sha256": _sha_file(guide), "proposed_content": "# Updated\n"}}).encode("utf-8"))

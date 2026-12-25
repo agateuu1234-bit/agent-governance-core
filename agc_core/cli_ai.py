@@ -7,26 +7,26 @@ from pathlib import Path
 from typing import Any
 
 from .ai_adapter import plan_ai_call
-from .optimizer_benchmark import analyze_miss_root_cause, compare_ab_benchmark, propose_prompt_optimization
+from .optimizer_benchmark import (
+    analyze_miss_root_cause,
+    build_optimize_docs,
+    build_root_cause_docs,
+    compare_ab_benchmark,
+    propose_prompt_optimization,
+)
 from .resolver import AgcBlockedError
 from .semantic_extract import (
     PROMPT_VERSION,
+    TASK_SPECS,
     detect_ai_conflict_hints,
     extract_nl_workflow_flowchart,
     load_confined_docs,
     propose_governance_refactor,
 )
 
-_TASK_CHOICES = ("refactor", "extract-workflow", "conflict-hints", "root-cause", "optimize-prompt")
+_TASK_CHOICES = tuple(TASK_SPECS.keys())
 _BACKEND_CHOICES = ("omp", "codex", "local_http")
 _ISO_CHOICES = ("single_doc", "multi_file")
-_TASK_INSTRUCTIONS = {
-    "refactor": "Propose catalog/profile bindings, new-file split proposals, cited findings, unknowns, and advisory merge_proposals.",
-    "extract-workflow": "Extract workflow nodes, edges, and unstated undefined_branches with exact 1-indexed source_ref.",
-    "conflict-hints": "Identify rule precedence or contradiction hints with verified evidence_refs.",
-    "root-cause": "Provide advisory root-cause hypotheses for each M/U check. Never reclassify M/U or emit PASS.",
-    "optimize-prompt": "Propose minimal improved text for the target doc addressing specific M/U checks.",
-}
 
 
 def _flatten_paths(raw: list[list[Path]] | None) -> list[Path]:
@@ -66,7 +66,9 @@ def register_ai_benchmark_subcommands(sub: Any, subparser_factory: Any) -> None:
 
     p_plan = ai_sub.add_parser("plan", help="Read-only pre-call scope, cache, and quota summary.")
     p_plan.add_argument("--task", choices=_TASK_CHOICES, required=True)
-    p_plan.add_argument("--input", dest="inputs", action="append", nargs="+", type=Path, required=True)
+    p_plan.add_argument("--input", dest="inputs", action="append", nargs="+", type=Path, default=[])
+    p_plan.add_argument("--report", type=Path, default=None)
+    p_plan.add_argument("--target", type=Path, default=None)
     _add_common_ai_flags(p_plan, include_opt_in=False)
 
     p_wf = ai_sub.add_parser("extract-workflow", help="Extract NL workflow flowchart (ai_inferred, single_doc).")
@@ -74,13 +76,10 @@ def register_ai_benchmark_subcommands(sub: Any, subparser_factory: Any) -> None:
     p_wf.add_argument("--trace", type=Path, default=None)
     _add_common_ai_flags(p_wf)
 
-    p_ref = ai_sub.add_parser("refactor", help="Propose diff-only onboarding/refactor bindings.")
-    p_ref.add_argument("--doc", dest="docs", action="append", nargs="+", type=Path, required=True)
-    _add_common_ai_flags(p_ref)
-
-    p_ch = ai_sub.add_parser("conflict-hints", help="Surface advisory ai_inferred rule conflict hints.")
-    p_ch.add_argument("--doc", dest="docs", action="append", nargs="+", type=Path, required=True)
-    _add_common_ai_flags(p_ch)
+    for cmd_name, help_txt in (("refactor", "Propose diff-only onboarding/refactor bindings."), ("conflict-hints", "Surface advisory ai_inferred rule conflict hints.")):
+        sp = ai_sub.add_parser(cmd_name, help=help_txt)
+        sp.add_argument("--doc", dest="docs", action="append", nargs="+", type=Path, required=True)
+        _add_common_ai_flags(sp)
 
     p_rc = ai_sub.add_parser("root-cause", help="Advisory miss/unknown root-cause hypotheses.")
     p_rc.add_argument("--report", type=Path, required=True)
@@ -108,15 +107,29 @@ def _trusted_roots(lib_res: Path | None, roots: dict[str, Path]) -> tuple[Path, 
     return cwd, {"workspace": cwd}
 
 
+def _plan_documents(args: argparse.Namespace, t_roots: dict[str, Path]) -> list[dict[str, str]]:
+    inputs = _flatten_paths(args.inputs)
+    if args.task == "root-cause" and args.report is not None:
+        docs, _, _, _ = build_root_cause_docs(_read_json_obj(args.report, "analyze report"), inputs, t_roots)
+        return docs
+    if args.task == "optimize-prompt" and args.report is not None and args.target is not None:
+        docs, _ = build_optimize_docs(_read_json_obj(args.report, "root-cause report"), args.target, t_roots)
+        return docs
+    if not inputs:
+        raise AgcBlockedError("INVALID_REQUEST_BODY", code=2, detail="Provide --input paths (or --report/--target for E3 tasks).")
+    docs, _ = load_confined_docs(inputs, t_roots)
+    return docs
+
+
 def run_ai_cmd(args: argparse.Namespace, lib_res: Path | None, roots: dict[str, Path], profile_path: Path | None) -> tuple[int, dict[str, Any]]:
     """Dispatch `agc ai ...` subcommands with fail-closed AI_OPT_IN_REQUIRED gating."""
     eff_lib, t_roots = _trusted_roots(lib_res, roots)
     ac = args.ai_cmd
     if ac == "plan":
-        docs, _ = load_confined_docs(_flatten_paths(args.inputs), t_roots)
+        spec = TASK_SPECS[args.task]
         return 0, plan_ai_call(
             backend=args.backend, model=args.model, task_kind=args.task, prompt_version=PROMPT_VERSION,
-            schema_id=f"agc-ai-{args.task}/v1", documents=docs, instruction=_TASK_INSTRUCTIONS[args.task],
+            schema_id=spec["schema_id"], documents=_plan_documents(args, t_roots), instruction=spec["instruction"],
             isolation_mode=args.isolation_mode, cache_dir=args.cache_dir, endpoint=args.endpoint, ai_opt_in=False,
         )
     if not bool(args.ai):

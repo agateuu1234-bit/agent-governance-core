@@ -1,4 +1,4 @@
-"""Bounded subprocess, pinned loopback HTTP, JSONL tool audit, and cache IO for AI-min."""
+"""Bounded subprocess, pinned loopback/SNI HTTPS HTTP, JSONL tool audit, and cache IO for AI-min."""
 from __future__ import annotations
 
 import hashlib
@@ -12,6 +12,7 @@ import socket
 import ssl
 import subprocess
 import threading
+import time
 from typing import Any
 from urllib.parse import urlparse
 
@@ -33,7 +34,7 @@ def sha256_bytes(data: bytes) -> str:
 
 
 def normalize_endpoint(endpoint: str | None) -> str | None:
-    """Validate and normalize HTTP/HTTPS endpoint URL without credentials."""
+    """Validate and normalize HTTP/HTTPS endpoint URL (with query, without credentials)."""
     if not endpoint:
         return None
     p = urlparse(endpoint.strip())
@@ -41,7 +42,8 @@ def normalize_endpoint(endpoint: str | None) -> str | None:
         raise AgcBlockedError("AI_REMOTE_ENDPOINT_BLOCKED", code=1, detail="Invalid endpoint URL or embedded credentials.")
     port = f":{p.port}" if p.port is not None else ""
     host = f"[{p.hostname}]" if ":" in p.hostname else p.hostname.lower()
-    return f"{p.scheme}://{host}{port}{p.path or '/'}"
+    query = f"?{p.query}" if p.query else ""
+    return f"{p.scheme}://{host}{port}{p.path or '/'}{query}"
 
 
 def effective_hmac_key(cache_hmac_key: bytes | str | None) -> bytes | None:
@@ -152,43 +154,69 @@ def audit_jsonl_tool_events(stdout_text: str, *, allowed_tools: frozenset[str], 
             _check_single_tool_event(ev, allowed_tools, roots)
 
 
-def run_subprocess_bounded(argv: list[str], prompt: str, timeout_seconds: int) -> str:
-    """Run subprocess with shell=False, timeout, and 2 MiB stdout/stderr cap."""
+def _cleanup_proc(proc: subprocess.Popen[bytes], threads: list[threading.Thread]) -> None:
+    if proc.poll() is None:
+        proc.kill()
+    try:
+        proc.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        pass
+    for pipe in (proc.stdin, proc.stdout, proc.stderr):
+        if pipe is not None:
+            try:
+                pipe.close()
+            except OSError:
+                pass
+    for thr in threads:
+        thr.join(timeout=2)
+
+
+def run_subprocess_bounded(argv: list[str], prompt: str, timeout_seconds: float) -> str:
+    """Run subprocess with shell=False, whole-call monotonic deadline, and 2 MiB output cap."""
     proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=False)
     out_buf: list[bytes] = []
     err_buf: list[bytes] = []
     overflow = threading.Event()
+    deadline = time.monotonic() + min(max(float(timeout_seconds), 0.1), 300.0)
+
+    def _writer() -> None:
+        assert proc.stdin is not None
+        try:
+            proc.stdin.write(prompt.encode("utf-8"))
+            proc.stdin.close()
+        except (BrokenPipeError, OSError, ValueError):
+            pass
 
     def _drain(stream: Any, target: list[bytes]) -> None:
         total = 0
-        while True:
-            chunk = stream.read(16384)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > MAX_SUBPROCESS_OUTPUT_BYTES:
-                overflow.set()
-                proc.kill()
-                break
-            target.append(chunk)
+        try:
+            while True:
+                chunk = stream.read(16384)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_SUBPROCESS_OUTPUT_BYTES:
+                    overflow.set()
+                    proc.kill()
+                    break
+                target.append(chunk)
+        except (OSError, ValueError):
+            pass
 
-    assert proc.stdin and proc.stdout and proc.stderr
-    t_out = threading.Thread(target=_drain, args=(proc.stdout, out_buf), daemon=True)
-    t_err = threading.Thread(target=_drain, args=(proc.stderr, err_buf), daemon=True)
-    t_out.start()
-    t_err.start()
+    threads = [
+        threading.Thread(target=_writer, daemon=True),
+        threading.Thread(target=_drain, args=(proc.stdout, out_buf), daemon=True),
+        threading.Thread(target=_drain, args=(proc.stderr, err_buf), daemon=True),
+    ]
+    for thr in threads:
+        thr.start()
     try:
-        proc.stdin.write(prompt.encode("utf-8"))
-        proc.stdin.close()
-    except BrokenPipeError:
-        pass
-    try:
-        rc = proc.wait(timeout=min(max(int(timeout_seconds), 1), 300))
+        remaining = max(0.01, deadline - time.monotonic())
+        rc = proc.wait(timeout=remaining)
     except subprocess.TimeoutExpired as exc:
-        proc.kill()
+        _cleanup_proc(proc, threads)
         raise AgcBlockedError("AI_OUTPUT_TOO_LARGE", code=1, detail="AI subprocess timed out.") from exc
-    t_out.join(timeout=2)
-    t_err.join(timeout=2)
+    _cleanup_proc(proc, threads)
     if overflow.is_set():
         raise AgcBlockedError("AI_OUTPUT_TOO_LARGE", code=1, detail="AI subprocess output exceeded 2 MiB cap.")
     if rc != 0:
@@ -196,14 +224,26 @@ def run_subprocess_bounded(argv: list[str], prompt: str, timeout_seconds: int) -
     return b"".join(out_buf).decode("utf-8", errors="replace")
 
 
-def _resolve_pinned_endpoint(endpoint: str, allow_remote_http: bool) -> tuple[str, str, int, str, str]:
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """Connect to a verified pinned IP while verifying TLS cert/SNI against original hostname."""
+
+    def __init__(self, pinned_ip: str, port: int, *, sni_host: str, timeout: float, context: ssl.SSLContext) -> None:
+        super().__init__(pinned_ip, port, timeout=timeout, context=context)
+        self._pinned_ip = pinned_ip
+        self._sni_host = sni_host
+
+    def connect(self) -> None:
+        raw_sock = socket.create_connection((self._pinned_ip, self.port), self.timeout, self.source_address)
+        self.sock = self._context.wrap_socket(raw_sock, server_hostname=self._sni_host)
+
+
+def _resolve_pinned_endpoint(endpoint: str, allow_remote_http: bool) -> tuple[str, str, str, int, str, str]:
     norm = normalize_endpoint(endpoint)
     assert norm is not None
     p = urlparse(norm)
     host = p.hostname or ""
     port = p.port or (443 if p.scheme == "https" else 80)
-    raw_q = urlparse(endpoint).query
-    path = f"{p.path or '/'}" + (f"?{raw_q}" if raw_q else "")
+    path = f"{p.path or '/'}" + (f"?{p.query}" if p.query else "")
     ips = [info[4][0] for info in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)]
     if not ips:
         raise AgcBlockedError("AI_REMOTE_ENDPOINT_BLOCKED", code=1, detail="Endpoint failed DNS resolution.")
@@ -213,7 +253,7 @@ def _resolve_pinned_endpoint(endpoint: str, allow_remote_http: bool) -> tuple[st
         if p.scheme != "https":
             raise AgcBlockedError("AI_REMOTE_HTTP_INSECURE", code=1, detail="Remote endpoint requires HTTPS.")
     host_hdr = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
-    return p.scheme, ips[0], port, path, host_hdr
+    return p.scheme, host, ips[0], port, path, host_hdr
 
 
 def _extract_http_text(raw_body: bytes) -> str:
@@ -235,13 +275,13 @@ def _extract_http_text(raw_body: bytes) -> str:
     raise AgcBlockedError("AI_SCHEMA_VIOLATION", code=2, detail="Unrecognized local_http response format.")
 
 
-def call_local_http(endpoint: str, model: str, prompt: str, *, allow_remote_http: bool, timeout_seconds: int) -> str:
-    """POST to pinned loopback (or HTTPS remote) endpoint bypassing environment proxies."""
-    scheme, ip, port, path, host_hdr = _resolve_pinned_endpoint(endpoint, allow_remote_http)
+def call_local_http(endpoint: str, model: str, prompt: str, *, allow_remote_http: bool, timeout_seconds: float) -> str:
+    """POST to pinned loopback (or SNI-verified HTTPS remote) endpoint bypassing environment proxies."""
+    scheme, host, ip, port, path, host_hdr = _resolve_pinned_endpoint(endpoint, allow_remote_http)
     payload = json.dumps({"model": model, "prompt": prompt, "messages": [{"role": "user", "content": prompt}], "stream": False}).encode("utf-8")
-    timeout = min(max(int(timeout_seconds), 1), 300)
+    timeout = min(max(float(timeout_seconds), 0.1), 300.0)
     conn: http.client.HTTPConnection = (
-        http.client.HTTPSConnection(ip, port, timeout=timeout, context=ssl.create_default_context())
+        _PinnedHTTPSConnection(ip, port, sni_host=host, timeout=timeout, context=ssl.create_default_context())
         if scheme == "https" else http.client.HTTPConnection(ip, port, timeout=timeout)
     )
     try:

@@ -79,9 +79,22 @@ def _is_workflow_json(name: str) -> bool:
     return low == "workflow.graph.json" or low.endswith(".graph.json")
 
 
-def _check_policy_rule(rel: Path, suffix: str, policy: str, exists: bool) -> list[dict[str, Any]]:
-    if policy == "refactor_binding" and suffix == ".md" and exists:
-        return [_err("PROSE_MUTATION_BLOCKED", "Governance refactor cannot mutate existing Markdown prose.")]
+def _is_refactor_json(name: str) -> bool:
+    low = name.lower()
+    return low in {"catalog.json", "profile.json"} or low.endswith(".profile.json")
+
+
+def _check_policy_rule(rel: Path, suffix: str, policy: str, exists: bool, create_only: bool) -> list[dict[str, Any]]:
+    if policy == "refactor_binding":
+        if suffix == ".md":
+            if exists:
+                return [_err("PROSE_MUTATION_BLOCKED", "Governance refactor cannot mutate existing Markdown prose.")]
+            if not create_only:
+                return [_err("FORBIDDEN_TARGET_FILE", "New Markdown split proposals must set create_only=true.")]
+            return []
+        if not _is_refactor_json(rel.name):
+            return [_err("FORBIDDEN_TARGET_FILE", "refactor_binding allows catalog.json, profile.json/*.profile.json, and create_only .md only.")]
+        return []
     if policy == "prompt_optimization" and suffix != ".md":
         return [_err("FORBIDDEN_TARGET_FILE", "Prompt optimization may target Markdown instruction docs only.")]
     if policy == "workflow_graph" and not _is_workflow_json(rel.name):
@@ -93,7 +106,7 @@ def _check_target_policy(rel: Path, target_policy: str, exists: bool, create_onl
     if not rel.parts:
         return [_err("TARGET_IS_DIRECTORY", "Target path resolves to root directory.")]
     low_name = rel.name.lower()
-    if low_name in FORBIDDEN_TARGET_NAMES or any(seg in FORBIDDEN_PATH_SEGMENTS for seg in rel.parts):
+    if low_name in FORBIDDEN_TARGET_NAMES or any(seg.lower() in FORBIDDEN_PATH_SEGMENTS for seg in rel.parts):
         return [_err("FORBIDDEN_TARGET_FILE", f"Target '{rel.as_posix()}' is forbidden.")]
     suffix = rel.suffix.lower()
     if suffix not in {".md", ".json"}:
@@ -101,7 +114,7 @@ def _check_target_policy(rel: Path, target_policy: str, exists: bool, create_onl
     if suffix == ".json" and not _is_allowed_json_name(low_name):
         return [_err("FORBIDDEN_TARGET_FILE", f"JSON file '{rel.name}' is not allowlisted.")]
     errs = [_err("TARGET_ALREADY_EXISTS", f"Target already exists: {rel.as_posix()}.")] if (create_only and exists) else []
-    errs.extend(_check_policy_rule(rel, suffix, target_policy, exists))
+    errs.extend(_check_policy_rule(rel, suffix, target_policy, exists, create_only))
     return errs
 
 
@@ -277,7 +290,17 @@ def apply_validated_proposal(
             bid = f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{os.urandom(4).hex()}"
             b_dir = (Path(backup_dir) if backup_dir else lib_res / ".agc-backups" / "ai-proposals") / bid
             write_backup(b_dir, before_bytes, res, bid)
-            write_dirfd_atomic(pfd, rel.name, content.encode("utf-8"), before_bytes, res["before_sha256"])
+            written_id = write_dirfd_atomic(pfd, rel.name, content.encode("utf-8"), before_bytes, res["before_sha256"])
+            try:
+                live_after, _ = read_leaf_nofollow(pfd, rel.name)
+                if (_sha256_bytes(live_after) if live_after is not None else None) != res["after_sha256"]:
+                    raise AgcBlockedError("IO_ERROR", code=1, detail="Post-write SHA-256 verification failed.")
+            except Exception:
+                rollback_proposal_write(
+                    pfd, rel.name, existed=before_bytes is not None, written_id=written_id,
+                    after_sha=res["after_sha256"], before_bytes=before_bytes, backup_dir=b_dir,
+                )
+                raise
         finally:
             os.close(pfd)
     return {

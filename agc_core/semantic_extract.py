@@ -13,9 +13,17 @@ from .workflow_checks import validate_workflow_graph
 from .workflow_graph import load_workflow_context, normalize_workflow_graph, resolve_trusted_file
 
 PROMPT_VERSION = "agc-e1-v1"
+_HEX64 = frozenset("0123456789abcdefABCDEF")
 _REFACTOR_KEYS = frozenset({"catalog_proposal", "profile_proposal", "split_proposals", "merge_proposals", "findings", "unknowns", "summary"})
 _WORKFLOW_KEYS = frozenset({"workflow_id", "name", "description", "nodes", "edges", "undefined_branches", "parse_warnings"})
 _CONFLICT_KEYS = frozenset({"hints", "summary"})
+TASK_SPECS: dict[str, dict[str, Any]] = {
+    "refactor": {"schema_id": "agc-ai-refactor-proposal/v1", "instruction": "Propose catalog/profile bindings, new-file split proposals (never overwrite existing MD), cited findings, unknowns, and advisory merge_proposals.", "allowed_keys": _REFACTOR_KEYS},
+    "extract-workflow": {"schema_id": "agc-ai-workflow-extract/v1", "instruction": "Extract workflow nodes, edges, and unstated undefined_branches with complete 1-indexed source_ref {file, line, end_line, sha256}. Never invent missing branches.", "allowed_keys": _WORKFLOW_KEYS},
+    "conflict-hints": {"schema_id": "agc-ai-conflict-hints/v1", "instruction": "Identify rule precedence or contradiction hints with verified evidence_refs {file, line, end_line, sha256}.", "allowed_keys": _CONFLICT_KEYS},
+    "root-cause": {"schema_id": "agc-ai-root-cause/v1", "instruction": "Provide advisory root-cause hypotheses for each M/U check. Never reclassify M/U or emit PASS.", "allowed_keys": frozenset({"hypotheses", "summary", "overrides_deterministic_verdict", "is_authorization_or_pass", "verdict"})},
+    "optimize-prompt": {"schema_id": "agc-ai-prompt-optimization/v1", "instruction": "Propose minimal improved text for the target doc addressing specific M/U checks. Never override deterministic verdicts or emit PASS.", "allowed_keys": frozenset({"proposed_content", "rationale", "addressed_checks", "overrides_deterministic_verdict", "is_authorization_or_pass", "verdict"})},
+}
 
 
 def load_confined_docs(doc_paths: list[Path | str], trusted_roots: dict[str, Path]) -> tuple[list[dict[str, str]], dict[str, dict[str, Any]]]:
@@ -38,22 +46,33 @@ def load_confined_docs(doc_paths: list[Path | str], trusted_roots: dict[str, Pat
     return docs, meta
 
 
+def _is_hex64(val: Any) -> bool:
+    return isinstance(val, str) and len(val) == 64 and all(ch in _HEX64 for ch in val)
+
+
+def _check_source_lines(ref: dict[str, Any], info: dict[str, Any]) -> tuple[int, int]:
+    line, end_line = ref.get("line"), ref.get("end_line")
+    if isinstance(line, bool) or not isinstance(line, int) or isinstance(end_line, bool) or not isinstance(end_line, int):
+        raise AgcBlockedError("INVALID_AI_SOURCE_REF", code=2, detail="source_ref requires integer 'line' and 'end_line'.")
+    if line < 1 or end_line < line or end_line > info["line_count"]:
+        raise AgcBlockedError("INVALID_AI_SOURCE_REF", code=2, detail=f"Line range {line}-{end_line} out of bounds (1-{info['line_count']}).")
+    return line, end_line
+
+
 def verify_source_ref(ref: Any, meta_map: dict[str, dict[str, Any]], *, single_source: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Validate complete file:line:end_line:sha256 source_ref against real input documents."""
+    """Strictly require and validate complete file:line:end_line:sha256 source_ref."""
     if not isinstance(ref, dict):
         raise AgcBlockedError("INVALID_AI_SOURCE_REF", code=2, detail="source_ref must be an object.")
     f_val = ref.get("file")
-    info = single_source if (single_source and f_val in {None, single_source["canonical"], single_source["rel_path"]}) else meta_map.get(str(f_val or ""))
+    if not isinstance(f_val, str) or not f_val.strip():
+        raise AgcBlockedError("INVALID_AI_SOURCE_REF", code=2, detail="source_ref requires non-empty 'file'.")
+    info = single_source if (single_source and f_val in {single_source["canonical"], single_source["rel_path"]}) else meta_map.get(f_val)
     if info is None:
         raise AgcBlockedError("INVALID_AI_SOURCE_REF", code=2, detail=f"Cited file not in input scope: {f_val!r}")
-    line, end_line = ref.get("line"), ref.get("end_line", ref.get("line"))
-    if isinstance(line, bool) or not isinstance(line, int) or isinstance(end_line, bool) or not isinstance(end_line, int):
-        raise AgcBlockedError("INVALID_AI_SOURCE_REF", code=2, detail="source_ref line/end_line must be integers.")
-    if line < 1 or end_line < line or end_line > info["line_count"]:
-        raise AgcBlockedError("INVALID_AI_SOURCE_REF", code=2, detail=f"Line range {line}-{end_line} out of bounds (1-{info['line_count']}).")
+    line, end_line = _check_source_lines(ref, info)
     sha = ref.get("sha256")
-    if sha is not None and sha != info["sha256"]:
-        raise AgcBlockedError("INVALID_AI_SOURCE_REF", code=2, detail="source_ref sha256 does not match live file.")
+    if not _is_hex64(sha) or sha.lower() != info["sha256"].lower():
+        raise AgcBlockedError("INVALID_AI_SOURCE_REF", code=2, detail="source_ref requires 64-hex sha256 matching live file.")
     return {"file": info["canonical"], "line": line, "end_line": end_line, "sha256": info["sha256"]}
 
 
@@ -126,6 +145,16 @@ def _build_refactor_proposals(
     return proposals
 
 
+def _run_task(
+    task_kind: str, documents: list[dict[str, str]], trusted_roots: dict[str, Path], **kw: Any,
+) -> dict[str, Any]:
+    spec = TASK_SPECS[task_kind]
+    return run_semantic_extraction(
+        task_kind=task_kind, schema_id=spec["schema_id"], allowed_keys=spec["allowed_keys"],
+        instruction=spec["instruction"], documents=documents, trusted_roots=trusted_roots, **kw,
+    )
+
+
 def propose_governance_refactor(
     lib_dir: Path, doc_paths: list[Path | str], *, roots: dict[str, Path] | None = None,
     profile_path: Path | None = None, ai_opt_in: bool = False, backend: str = "omp",
@@ -135,13 +164,10 @@ def propose_governance_refactor(
     expected_plan_digest: str | None = None, allow_test_callable: bool = True,
 ) -> dict[str, Any]:
     """Generate diff-only onboarding/refactor proposals without mutating user Markdown prose."""
-    lib_res = Path(lib_dir).resolve()
-    t_roots = roots or {"library": lib_res}
+    lib_res, t_roots = Path(lib_dir).resolve(), roots or {"library": Path(lib_dir).resolve()}
     docs, meta_map = load_confined_docs(doc_paths, t_roots)
-    res = run_semantic_extraction(
-        task_kind="refactor", schema_id="agc-ai-refactor-proposal/v1", allowed_keys=_REFACTOR_KEYS,
-        instruction="Propose catalog/profile bindings, new-file split proposals (never overwrite existing MD), cited findings, unknowns, and advisory merge_proposals.",
-        documents=docs, trusted_roots=t_roots, ai_opt_in=ai_opt_in, backend=backend, model=model,
+    res = _run_task(
+        "refactor", docs, t_roots, ai_opt_in=ai_opt_in, backend=backend, model=model,
         cache_dir=cache_dir, cache_hmac_key=cache_hmac_key, endpoint=endpoint,
         allow_remote_http=allow_remote_http, backend_fn=backend_fn, isolation_mode=isolation_mode,
         expected_plan_digest=expected_plan_digest, allow_test_callable=allow_test_callable,
@@ -180,13 +206,16 @@ def _build_layers(
     graph: dict[str, Any], lib_res: Path, t_roots: dict[str, Path], profile_path: Path | None,
     resolved_state: dict[str, Any] | None, observed_trace: dict[str, Any] | None,
 ) -> dict[str, Any]:
+    if resolved_state is not None:
+        if not isinstance(resolved_state, dict) or resolved_state.get("schema") != "agc-state/v1":
+            raise AgcBlockedError("INVALID_REQUEST_BODY", code=2, detail="resolved_state must be an agc-state/v1 object.")
     has_cat = (lib_res / "catalog.json").is_file()
-    if resolved_state or has_cat:
+    if resolved_state is not None or has_cat:
         ctx = load_workflow_context(lib_res, t_roots, profile_path=profile_path) if has_cat else {"catalog": {"workflows": {}}, "profile": {}}
         resolved_layer = {
             "status": "available", "catalog_matched": graph["workflow_id"] in ctx["catalog"]["workflows"],
             "profile_id": ctx["profile"].get("profile_id"),
-            "resolved_state_present": isinstance(resolved_state, dict),
+            "resolved_state_present": resolved_state is not None,
             "is_authorization_or_pass": False,
         }
     else:
@@ -228,10 +257,8 @@ def extract_nl_workflow_flowchart(
     t_roots = roots or {"library": lib_res}
     docs, meta_map = load_confined_docs([workflow_path], t_roots)
     wf_info = meta_map[docs[0]["rel_path"]]
-    res = run_semantic_extraction(
-        task_kind="extract-workflow", schema_id="agc-ai-workflow-extract/v1", allowed_keys=_WORKFLOW_KEYS,
-        instruction="Extract workflow nodes, edges, and unstated undefined_branches with exact 1-indexed source_ref {file, line, end_line, sha256}. Never invent missing branches.",
-        documents=docs, trusted_roots=t_roots, ai_opt_in=ai_opt_in, backend=backend, model=model,
+    res = _run_task(
+        "extract-workflow", docs, t_roots, ai_opt_in=ai_opt_in, backend=backend, model=model,
         cache_dir=cache_dir, cache_hmac_key=cache_hmac_key, endpoint=endpoint,
         allow_remote_http=allow_remote_http, backend_fn=backend_fn, isolation_mode="single_doc",
         expected_plan_digest=expected_plan_digest, allow_test_callable=allow_test_callable,
@@ -278,9 +305,11 @@ def reload_derived_workflow_extract(
     stale = any(e["code"] == "STALE_GRAPH" for e in validation["errors"])
     if stale:
         graph["stale"] = True
+    layers = dict(persisted_extract.get("layers") or {})
+    layers["declared"] = graph
     return {
         **persisted_extract, "stale": stale, "full_validation": not validation["checks_skipped"],
-        "graph": graph, "validation": validation, "ai_calls_made": 0, "is_authorization_or_pass": False,
+        "layers": layers, "graph": graph, "validation": validation, "ai_calls_made": 0, "is_authorization_or_pass": False,
     }
 
 
@@ -296,10 +325,8 @@ def detect_ai_conflict_hints(
     lib_res = Path(lib_dir).resolve()
     t_roots = roots or {"library": lib_res}
     docs, meta_map = load_confined_docs(doc_paths, t_roots)
-    res = run_semantic_extraction(
-        task_kind="conflict-hints", schema_id="agc-ai-conflict-hints/v1", allowed_keys=_CONFLICT_KEYS,
-        instruction="Identify rule precedence or contradiction hints with verified evidence_refs {file, line, end_line, sha256}.",
-        documents=docs, trusted_roots=t_roots, ai_opt_in=ai_opt_in, backend=backend, model=model,
+    res = _run_task(
+        "conflict-hints", docs, t_roots, ai_opt_in=ai_opt_in, backend=backend, model=model,
         cache_dir=cache_dir, cache_hmac_key=cache_hmac_key, endpoint=endpoint,
         allow_remote_http=allow_remote_http, backend_fn=backend_fn, isolation_mode=isolation_mode,
         expected_plan_digest=expected_plan_digest, allow_test_callable=allow_test_callable,
