@@ -33,6 +33,14 @@ from agc_core.skills_manager import (
     verify_skills,
 )
 
+from .d3_api import (
+    handle_adapter_switch,
+    handle_onboard_apply,
+    handle_onboard_preview,
+    handle_profile_apply,
+    handle_profile_get,
+    handle_profile_preview,
+)
 from .diagnostics import (
     build_workflow_graph,
     collect_agent_diagnostics,
@@ -60,6 +68,14 @@ MUTATION_ENDPOINTS = frozenset({
     "/api/skills/rollback",
     "/api/skills/uninstall",
     "/api/workflows/save",
+    "/api/adapters/switch",
+    "/api/onboard/apply",
+    "/api/profile/apply",
+})
+_D3_STRICT_ORIGIN_ENDPOINTS = frozenset({
+    "/api/adapters/switch",
+    "/api/onboard/apply",
+    "/api/profile/apply",
 })
 CSP_HEADER = (
     "default-src 'self'; script-src 'self'; style-src 'self'; "
@@ -130,6 +146,36 @@ STATUS_MAP: dict[str, int] = {
     "WORKFLOW_VALIDATION_FAILED": 422,
     "INVALID_WORKFLOW_GRAPH": 422,
     "INVALID_WORKFLOW_ID": 422,
+    "UNVERIFIED_HARNESS": 403,
+    "GLOBAL_SCOPE_NOT_PERMITTED": 403,
+    "FORBIDDEN_ORIGIN": 403,
+    "STALE_ADAPTER_TARGET": 409,
+    "STALE_PROFILE": 409,
+    "STALE_ONBOARDING_TARGET": 409,
+    "NON_OVERRIDABLE_STRIP_CONFIRMATION_REQUIRED": 409,
+    "FIRST_TAKEOVER_CONFIRMATION_REQUIRED": 409,
+    "EXPECTED_HASH_REQUIRED": 400,
+    "CONFIRMATION_REQUIRED": 400,
+    "INLINE_PROSE_PROHIBITED": 422,
+    "UNKNOWN_PROFILE_KEY": 422,
+    "MISSING_CATALOG_WORKFLOW": 422,
+    "MISSING_CATALOG_SKILL": 422,
+    "PATH_OUTSIDE_TRUSTED_ROOTS": 403,
+    "CONFLICTING_LICENSE": 403,
+    "FILE_TOO_LARGE": 422,
+    "BINARY_FILE_REJECTED": 422,
+    "INVALID_UTF8": 422,
+    "EMBEDDED_SCRIPT_DETECTED": 403,
+    "PROMPT_INJECTION_MARKER": 403,
+    "MISSING_BACKUP": 404,
+    "POST_DEPLOY_MODIFIED": 409,
+    "FOREIGN_ADAPTER_BLOCK": 409,
+    "NATIVE_OVERRIDE_SHADOWS_ENTRY": 409,
+    "SIZE_LIMIT_EXCEEDED": 422,
+    "UNSAFE_TARGET_PATH": 403,
+    "UNSUPPORTED_ADAPTER": 400,
+    "INVALID_SCOPE": 400,
+    "INVALID_ONBOARDING_MODE": 400,
 }
 
 
@@ -341,8 +387,11 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 return True
         return False
 
-    def _check_post_csrf_and_origin(self) -> bool:
+    def _check_post_csrf_and_origin(self, path: str = "") -> bool:
         origin = (self.headers.get("Origin") or "").strip()
+        if path in _D3_STRICT_ORIGIN_ENDPOINTS and not origin:
+            self._send_json(403, {"status": "BLOCKED", "reason": "FORBIDDEN_ORIGIN", "is_authorization_or_pass": False})
+            return False
         if origin and origin not in self._allowed_origins():
             self._send_json(403, {"status": "BLOCKED", "reason": "FORBIDDEN_ORIGIN", "is_authorization_or_pass": False})
             return False
@@ -432,60 +481,63 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         limit_root = sk_dir if src == "library" else roots[src]
         return sk_dir, limit_root
 
+    def _build_overview_payload(self, cfg: StudioConfig, lib_dir: Path, roots: dict[str, Path]) -> dict[str, Any]:
+        manifest = load_manifest_summary(cfg.manifest_path)
+        gov_status = "OK"
+        gov_error: dict[str, Any] | None = None
+        bundle: dict[str, Any] | None = None
+        try:
+            bundle = load_governance_bundle(lib_dir, roots, profile_path=cfg.profile_path)
+            workflows = bundle["workflows"]
+        except AgcBlockedError as exc:
+            gov_status = "BLOCKED"
+            gov_error = {"reason": exc.reason, **exc.extra}
+            workflows, _ = load_catalog(lib_dir, roots)
+        skills = _enriched_skills(lib_dir, roots)
+        ver_code, ver_payload = verify_skills(lib_dir, roots, None)
+        counts = {
+            "total": len(skills),
+            "managed": sum(1 for s in skills if s.get("ownership") == "managed"),
+            "unmanaged_library": sum(1 for s in skills if s.get("ownership") == "unmanaged_library"),
+            "external": sum(1 for s in skills if s.get("ownership") == "external"),
+            "workflows": len(workflows),
+            "policy_docs": len(bundle["policy_docs"]) if bundle else 0,
+        }
+        profile_meta = (
+            {
+                "profile_id": bundle["profile_id"],
+                "mode": bundle["governance_mode"],
+                "catalog_schema": bundle["catalog_schema"],
+                "policy_docs_count": len(bundle["policy_docs"]),
+            }
+            if bundle
+            else None
+        )
+        return {
+            "status": "OK",
+            "is_authorization_or_pass": False,
+            "advisory_note": ADVISORY_NOTE,
+            "library_path": str(lib_dir),
+            "source_roots": {k: str(v) for k, v in roots.items()},
+            "installed_version": manifest.get("installed_version") if manifest else None,
+            "pinned_commit": (manifest.get("pinned_merge_commit") or manifest.get("pinned_commit")) if manifest else None,
+            "catalog_schema": bundle["catalog_schema"] if bundle else None,
+            "governance_mode": bundle["governance_mode"] if bundle else "blocked",
+            "governance_status": gov_status,
+            **({"governance_error": gov_error} if gov_error else {}),
+            "profile": profile_meta,
+            "counts": counts,
+            "verify_exit_code": ver_code,
+            "verify": ver_payload,
+            "platform_note": "POSIX fcntl.flock write locking verified on macOS/Linux; Windows full locking support is not claimed.",
+        }
+
     def _handle_get_api(self, path: str, query: dict[str, list[str]]) -> None:
         cfg = self.server.config
         lib_dir, roots = resolve_runtime_roots(cfg)
 
         if path == "/api/overview":
-            manifest = load_manifest_summary(cfg.manifest_path)
-            gov_status = "OK"
-            gov_error: dict[str, Any] | None = None
-            bundle: dict[str, Any] | None = None
-            try:
-                bundle = load_governance_bundle(lib_dir, roots, profile_path=cfg.profile_path)
-                workflows = bundle["workflows"]
-            except AgcBlockedError as exc:
-                gov_status = "BLOCKED"
-                gov_error = {"reason": exc.reason, **exc.extra}
-                workflows, _ = load_catalog(lib_dir, roots)
-            skills = _enriched_skills(lib_dir, roots)
-            ver_code, ver_payload = verify_skills(lib_dir, roots, None)
-            counts = {
-                "total": len(skills),
-                "managed": sum(1 for s in skills if s.get("ownership") == "managed"),
-                "unmanaged_library": sum(1 for s in skills if s.get("ownership") == "unmanaged_library"),
-                "external": sum(1 for s in skills if s.get("ownership") == "external"),
-                "workflows": len(workflows),
-                "policy_docs": len(bundle["policy_docs"]) if bundle else 0,
-            }
-            profile_meta = (
-                {
-                    "profile_id": bundle["profile_id"],
-                    "mode": bundle["governance_mode"],
-                    "catalog_schema": bundle["catalog_schema"],
-                    "policy_docs_count": len(bundle["policy_docs"]),
-                }
-                if bundle
-                else None
-            )
-            self._send_json(200, {
-                "status": "OK",
-                "is_authorization_or_pass": False,
-                "advisory_note": ADVISORY_NOTE,
-                "library_path": str(lib_dir),
-                "source_roots": {k: str(v) for k, v in roots.items()},
-                "installed_version": manifest.get("installed_version") if manifest else None,
-                "pinned_commit": (manifest.get("pinned_merge_commit") or manifest.get("pinned_commit")) if manifest else None,
-                "catalog_schema": bundle["catalog_schema"] if bundle else None,
-                "governance_mode": bundle["governance_mode"] if bundle else "blocked",
-                "governance_status": gov_status,
-                **({"governance_error": gov_error} if gov_error else {}),
-                "profile": profile_meta,
-                "counts": counts,
-                "verify_exit_code": ver_code,
-                "verify": ver_payload,
-                "platform_note": "POSIX fcntl.flock write locking verified on macOS/Linux; Windows full locking support is not claimed.",
-            })
+            self._send_json(200, self._build_overview_payload(cfg, lib_dir, roots))
             return
 
         if path == "/api/skills":
@@ -573,6 +625,10 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200, collect_history(lib_dir))
             return
 
+        if path == "/api/profile":
+            self._send_json(200, handle_profile_get(cfg, lib_dir, roots))
+            return
+
         self._send_json(404, {"status": "BLOCKED", "reason": "UNKNOWN_ENDPOINT", "is_authorization_or_pass": False})
 
     def _opt_str(self, body: dict[str, Any], key: str) -> str | None:
@@ -653,6 +709,18 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if path == "/api/adapters/switch":
+            self._send_json(200, handle_adapter_switch(self.server.config, lib_dir, body))
+            return
+
+        if path == "/api/onboard/apply":
+            self._send_json(200, handle_onboard_apply(self.server.config, lib_dir, roots, body))
+            return
+
+        if path == "/api/profile/apply":
+            self._send_json(200, handle_profile_apply(self.server.config, lib_dir, roots, body))
+            return
+
     def _handle_post_api(self, path: str) -> None:
         cfg = self.server.config
         lib_dir, roots = resolve_runtime_roots(cfg)
@@ -699,6 +767,14 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 200,
                 handle_post_workflow_render_diff(lib_dir, roots, body, profile_path=cfg.profile_path),
             )
+            return
+
+        if path == "/api/onboard/preview":
+            self._send_json(200, handle_onboard_preview(cfg, lib_dir, roots, body))
+            return
+
+        if path == "/api/profile/preview":
+            self._send_json(200, handle_profile_preview(cfg, lib_dir, roots, body))
             return
 
         self._send_json(404, {"status": "BLOCKED", "reason": "UNKNOWN_ENDPOINT", "is_authorization_or_pass": False})
@@ -751,9 +827,9 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         if not self._is_authenticated(allow_header=True):
             self._send_json(401, {"status": "BLOCKED", "reason": "UNAUTHORIZED", "is_authorization_or_pass": False})
             return
-        if not self._check_post_csrf_and_origin():
-            return
         parsed = urlparse(self.path)
+        if not self._check_post_csrf_and_origin(parsed.path):
+            return
         try:
             self._handle_post_api(parsed.path)
         except AgcBlockedError as exc:

@@ -1,9 +1,13 @@
 """AGC Core v0.1 — Lightweight Governance Resolution and Validation Layer."""
 from __future__ import annotations
 
-from .config_adapter import (
+from .adapter_specs import (
+    AGENT_ALIASES,
     HARNESS_TOKENS,
     SUPPORTED_ADAPTERS,
+    normalize_agent_name,
+)
+from .config_adapter import (
     check_entry_wiring,
     default_backup_root,
     default_verification_path,
@@ -19,6 +23,21 @@ from .config_adapter import (
     render_adapter,
     restore_adapter,
     verify_adapter,
+)
+from .onboarding import (
+    ONBOARDING_MODES,
+    apply_onboarding,
+    preview_onboarding,
+)
+from .profile_editor import (
+    FORBIDDEN_PROSE_KEYS,
+    apply_profile_update,
+    preview_profile_update,
+    show_profile,
+)
+from .workflow_check import (
+    MAX_WORKFLOW_IMPORT_BYTES,
+    check_external_workflow_import,
 )
 from .resolver import (
     ADVISORY_NOTE,
@@ -121,15 +140,19 @@ __version__ = "0.1.0"
 
 __all__ = [
     "ADVISORY_NOTE",
+    "AGENT_ALIASES",
     "CATEGORY_DIRECT",
     "CATEGORY_MALFORMED",
     "CATEGORY_NON_REVIEWER",
     "CATEGORY_PREFLIGHT",
     "CATEGORY_WRAPPER",
     "CHECKS_SCHEMA",
+    "FORBIDDEN_PROSE_KEYS",
     "HARNESS_TOKENS",
     "IR_VERSION",
     "LOCKFILE_SCHEMA",
+    "MAX_WORKFLOW_IMPORT_BYTES",
+    "ONBOARDING_MODES",
     "REPORT_SCHEMA",
     "ReviewerAssessment",
     "STATE_SCHEMA",
@@ -147,10 +170,13 @@ __all__ = [
     "analyze_shell_command",
     "analyze_trace",
     "analyze_work_package",
+    "apply_onboarding",
+    "apply_profile_update",
     "assess_reviewer_event",
     "build_turn_alias_map",
     "canonical_turn_key",
     "check_entry_wiring",
+    "check_external_workflow_import",
     "compute_package_hash",
     "default_backup_root",
     "default_verification_path",
@@ -176,12 +202,15 @@ __all__ = [
     "matches_disallowed_command",
     "meter_trace",
     "meter_work_package",
+    "normalize_agent_name",
     "normalize_harness",
     "normalize_trace_ir",
     "opt_seq",
     "parse_source_roots",
     "parse_window_bounds",
     "preview_adapter",
+    "preview_onboarding",
+    "preview_profile_update",
     "project_workflow_window",
     "public_preview_payload",
     "redact_blocked_error",
@@ -195,6 +224,7 @@ __all__ = [
     "rollback_skill",
     "search_skills",
     "select_scope_context",
+    "show_profile",
     "uninstall_skill",
     "update_skill",
     "verify_adapter",

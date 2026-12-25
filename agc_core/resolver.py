@@ -1006,6 +1006,9 @@ _HARNESS_ALIASES: dict[str, str] = {
     "agy": "agy",
     "codex": "codex",
     "omp": "omp",
+    "claude": "claude",
+    "claude-code": "claude",
+    "claude_code": "claude",
 }
 
 

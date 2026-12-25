@@ -495,6 +495,10 @@ class StudioAcceptanceTests(unittest.TestCase):
         self.assertEqual(statuses["antigravity"], "configured")
         self.assertEqual(statuses["omp"], "configured")
         self.assertEqual(statuses["codex"], "detected")
+        self.assertEqual(statuses["claude"], "not_installed")
+        claude_ag = next(a for a in ag["agents"] if a["id"] == "claude")
+        self.assertEqual(claude_ag["verification_state"], "unverified")
+        self.assertFalse(claude_ag["one_click_switch_allowed"])
 
         # Verify not_installed state when binary and config are absent.
         empty_home = self.tmp / "empty-home"
@@ -579,6 +583,8 @@ class StudioAcceptanceTests(unittest.TestCase):
         self.assertEqual(ver_statuses["codex"], "currently_verified")
         codex_live = next(a for a in diag_ver["agents"] if a["id"] == "codex")
         self.assertTrue(codex_live["live_execution_verified"])
+        self.assertEqual(codex_live["verification_state"], "verified")
+        self.assertTrue(codex_live["one_click_switch_allowed"])
         self.assertEqual(codex_live["evidence_ref"], "docs/VERIFICATION_TRACK_D2.md")
 
         # Verify drifted when Codex entry mutates after record, and incompatible_or_unknown when broken symlink.

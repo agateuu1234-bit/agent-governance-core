@@ -1,9 +1,10 @@
-"""Minimal governance-neutral Config Adapter for Antigravity and Codex CLI.
+"""Minimal governance-neutral Config Adapter for Antigravity, Codex, OMP, and Claude Code.
 
-Pure Python stdlib implementation reusing `agc_core.resolver` safety primitives.
+Pure Python stdlib implementation reusing `agc_core.resolver` safety primitives
+and `agc_core.adapter_specs` harness specifications.
 Does NOT import from the Studio UI layer, does NOT mutate native settings/permissions
-files (`config.toml`, `settings.json`, `auth.json`, `hooks.json`), and treats all
-status/verification outputs strictly as non-authoritative diagnostics.
+files (`config.toml`, `settings.json`, `auth.json`, `hooks.json`, `agent.yml`), and treats
+all status/verification outputs strictly as non-authoritative diagnostics.
 """
 from __future__ import annotations
 
@@ -19,19 +20,27 @@ import shutil
 import stat
 import subprocess
 import tempfile
-import tomllib
 from typing import Any, Callable, Iterable
 
+from agc_core.adapter_specs import (
+    ANTIGRAVITY_RULE_MAX_BYTES,
+    CLAUDE_DEFAULT_DOC_MAX_BYTES,
+    CODEX_DEFAULT_DOC_MAX_BYTES,
+    HARNESS_TOKENS,
+    OMP_DEFAULT_DOC_MAX_BYTES,
+    SUPPORTED_ADAPTERS,
+    extra_render_notes_for,
+    inspect_native_config,
+    locate_adapter_target,
+    normalize_agent_name,
+    unsupported_directives_for,
+)
 from agc_core.resolver import AgcBlockedError, ADVISORY_NOTE, sha256_file
 
-SUPPORTED_ADAPTERS: frozenset[str] = frozenset({"antigravity", "codex"})
-HARNESS_TOKENS: dict[str, str] = {"antigravity": "agy", "codex": "codex"}
-
-ANTIGRAVITY_RULE_MAX_BYTES = 24 * 1024
-CODEX_DEFAULT_DOC_MAX_BYTES = 32 * 1024
 VERIFICATION_SCHEMA = "agc-agent-verifications/v1"
 VERIFICATION_LEVELS: frozenset[str] = frozenset({"static_wiring", "live_execution"})
 BACKUP_META_SCHEMA = "agc-adapter-backup/v1"
+_UNSET: Any = object()
 
 _BEGIN_RE = re.compile(r"<!--\s*AGC:BEGIN(?P<attrs>(?:\s+[^>]*)?)\s*-->")
 _END_RE = re.compile(r"<!--\s*AGC:END\s*-->")
@@ -52,16 +61,7 @@ def _sha256_text(text: str) -> str:
 
 
 def _validate_agent(agent: str) -> str:
-    norm = (agent or "").strip().lower()
-    if norm == "agy":
-        norm = "antigravity"
-    if norm not in SUPPORTED_ADAPTERS:
-        raise AgcBlockedError(
-            "UNSUPPORTED_ADAPTER",
-            agent=agent,
-            supported=sorted(SUPPORTED_ADAPTERS),
-        )
-    return norm
+    return normalize_agent_name(agent)
 
 
 def _validate_scope(scope: str | None, project_dir: Path | None = None) -> str:
@@ -191,38 +191,6 @@ def _atomic_write_json(target: Path, payload: dict[str, Any]) -> None:
     _atomic_write_bytes(target, text.encode("utf-8"))
 
 
-def _resolve_codex_home(home: Path, env_map: dict[str, str]) -> Path:
-    raw = (env_map.get("CODEX_HOME") or "").strip()
-    if raw:
-        return Path(raw).expanduser()
-    return home / ".codex"
-
-
-def _read_codex_nonsecret_config(codex_home: Path) -> dict[str, Any]:
-    cfg_path = codex_home / "config.toml"
-    result: dict[str, Any] = {
-        "config_toml_path": str(cfg_path),
-        "config_toml_exists": cfg_path.is_file(),
-        "project_doc_max_bytes": CODEX_DEFAULT_DOC_MAX_BYTES,
-        "project_doc_fallback_filenames": [],
-    }
-    if not cfg_path.is_file():
-        return result
-    try:
-        parsed = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
-        result["config_toml_error"] = str(exc)
-        return result
-
-    max_bytes = parsed.get("project_doc_max_bytes")
-    if isinstance(max_bytes, int) and not isinstance(max_bytes, bool) and max_bytes > 0:
-        result["project_doc_max_bytes"] = max_bytes
-    fallbacks = parsed.get("project_doc_fallback_filenames")
-    if isinstance(fallbacks, list):
-        result["project_doc_fallback_filenames"] = [str(x) for x in fallbacks if isinstance(x, str) and x.strip()]
-    return result
-
-
 def _default_cli_and_skill(
     home: Path,
     lib_dir: Path | None = None,
@@ -272,25 +240,7 @@ def detect_adapter(
     installed = binary_executable
     version = get_ver(raw_bin) if installed and raw_bin else None
 
-    if ag == "antigravity":
-        config_root = home / ".gemini" / "config"
-        cli_root = home / ".gemini" / "antigravity-cli"
-        native_cfg: dict[str, Any] = {
-            "config_root": str(config_root),
-            "config_root_exists": config_root.is_dir(),
-            "settings_json_path": str(cli_root / "settings.json"),
-            "settings_json_exists": (cli_root / "settings.json").is_file(),
-            "rule_max_bytes": ANTIGRAVITY_RULE_MAX_BYTES,
-            "rule_dir_name": ".agents/rules",
-        }
-    else:
-        codex_home = _resolve_codex_home(home, env_map)
-        native_cfg = {
-            "codex_home": str(codex_home),
-            "codex_home_exists": codex_home.is_dir(),
-            "codex_home_source": "CODEX_HOME" if (env_map.get("CODEX_HOME") or "").strip() else "default_home",
-            **_read_codex_nonsecret_config(codex_home),
-        }
+    native_cfg = inspect_native_config(ag, home, env_map)
 
     return {
         "status": "OK",
@@ -321,83 +271,6 @@ def _walk_project_ancestors(project_dir: Path) -> list[Path]:
     return chain
 
 
-def _collect_codex_precedence(
-    target_path: Path,
-    scope: str,
-    project_dir: Path | None,
-    codex_home: Path,
-    cfg: dict[str, Any],
-) -> tuple[list[dict[str, Any]], int, list[dict[str, Any]]]:
-    """Compute Codex instruction precedence chain, total effective bytes, and override conflicts."""
-    chain: list[dict[str, Any]] = []
-    conflicts: list[dict[str, Any]] = []
-    fallbacks = cfg.get("project_doc_fallback_filenames") or []
-    limit = int(cfg.get("project_doc_max_bytes") or CODEX_DEFAULT_DOC_MAX_BYTES)
-    total_bytes = 0
-
-    global_override = codex_home / "AGENTS.override.md"
-    global_agents = codex_home / "AGENTS.md"
-    if global_override.exists():
-        st = _inspect_lstat(global_override)
-        total_bytes += int(st.get("size_bytes") or 0)
-        chain.append({"scope": "global", "kind": "override", "path": str(global_override), **st})
-        if scope == "global":
-            conflicts.append({
-                "code": "NATIVE_OVERRIDE_SHADOWS_ENTRY",
-                "severity": "blocking",
-                "path": str(global_override),
-                "target_path": str(target_path),
-                "detail": (
-                    "Codex global AGENTS.override.md takes precedence over ~/.codex/AGENTS.md and shadows AGC entry."
-                ),
-                "remediation": (
-                    f"Inspect {global_override}; merge its instructions into {target_path} or manually retire the override before deploying."
-                ),
-            })
-    elif global_agents.exists():
-        st = _inspect_lstat(global_agents)
-        total_bytes += int(st.get("size_bytes") or 0)
-        chain.append({"scope": "global", "kind": "agents_md", "path": str(global_agents), **st})
-
-    if scope == "project" and project_dir is not None:
-        resolved_target_dir = target_path.parent.resolve() if target_path.parent.exists() else target_path.parent
-        for ancestor in _walk_project_ancestors(project_dir):
-            cand_names = ["AGENTS.override.md", "AGENTS.md", *fallbacks]
-            for idx, fname in enumerate(cand_names):
-                cand = ancestor / fname
-                if not cand.exists() and not os.path.islink(cand):
-                    continue
-                st = _inspect_lstat(cand)
-                total_bytes += int(st.get("size_bytes") or 0)
-                kind = "override" if idx == 0 else ("agents_md" if idx == 1 else "fallback")
-                chain.append({"scope": "project", "kind": kind, "path": str(cand), **st})
-                if idx == 0 and ancestor == resolved_target_dir:
-                    conflicts.append({
-                        "code": "NATIVE_OVERRIDE_SHADOWS_ENTRY",
-                        "severity": "blocking",
-                        "path": str(cand),
-                        "target_path": str(target_path),
-                        "detail": (
-                            "Sibling AGENTS.override.md takes precedence over AGENTS.md in Codex CLI and shadows AGC entry."
-                        ),
-                        "remediation": (
-                            f"Inspect {cand}; merge required content or manually retire AGENTS.override.md before deploying AGENTS.md."
-                        ),
-                    })
-                break
-
-    if total_bytes > limit:
-        conflicts.append({
-            "code": "EFFECTIVE_DOC_CAP_WARNING" if scope == "project" else "SIZE_LIMIT_EXCEEDED",
-            "severity": "warning",
-            "effective_bytes": total_bytes,
-            "byte_limit": limit,
-            "detail": f"Combined Codex instruction docs ({total_bytes} bytes) exceed project_doc_max_bytes ({limit}).",
-            "remediation": "Trim instruction files or raise project_doc_max_bytes manually in config.toml if needed.",
-        })
-    return chain, total_bytes, conflicts
-
-
 def locate_adapter(
     agent: str,
     *,
@@ -413,41 +286,15 @@ def locate_adapter(
     env_map = dict(env) if env is not None else dict(os.environ)
     proj = Path(project_dir) if project_dir is not None else (Path.cwd() if sc == "project" else None)
 
-    conflicts: list[dict[str, Any]] = []
-    if ag == "antigravity":
-        if sc == "project":
-            assert proj is not None
-            target = proj / ".agents" / "rules" / "agc-entry.md"
-            precedence = [
-                {"scope": "global", "path": str(home / ".gemini" / "config" / "GEMINI.md"), **_inspect_lstat(home / ".gemini" / "config" / "GEMINI.md")},
-                {"scope": "project", "path": str(target), **_inspect_lstat(target)},
-            ]
-        else:
-            target = home / ".gemini" / "config" / "GEMINI.md"
-            precedence = [{"scope": "global", "path": str(target), **_inspect_lstat(target)}]
-        byte_limit = ANTIGRAVITY_RULE_MAX_BYTES
-        effective_bytes = int(_inspect_lstat(target).get("size_bytes") or 0)
-        cfg_meta: dict[str, Any] = {"rule_max_bytes": byte_limit}
-    else:
-        codex_home = _resolve_codex_home(home, env_map)
-        cfg_meta = _read_codex_nonsecret_config(codex_home)
-        if cfg_meta.get("config_toml_error"):
-            conflicts.append({
-                "code": "CONFIG_TOML_PARSE_ERROR",
-                "severity": "warning",
-                "path": cfg_meta["config_toml_path"],
-                "detail": cfg_meta["config_toml_error"],
-            })
-        if sc == "project":
-            assert proj is not None
-            target = proj / "AGENTS.md"
-        else:
-            target = codex_home / "AGENTS.md"
-        byte_limit = int(cfg_meta["project_doc_max_bytes"])
-        precedence, effective_bytes, codex_conflicts = _collect_codex_precedence(target, sc, proj, codex_home, cfg_meta)
-        conflicts.extend(codex_conflicts)
-
-    sym_scope_root: Path = proj if sc == "project" else (codex_home if ag == "codex" else home)
+    target, byte_limit, effective_bytes, precedence, cfg_meta, conflicts, sym_scope_root = locate_adapter_target(
+        ag,
+        sc,
+        proj,
+        home,
+        env_map,
+        _inspect_lstat,
+        _walk_project_ancestors,
+    )
     target_state = _inspect_lstat(target)
     sym_parent = _has_symlink_component(target, stop_at=sym_scope_root)
     if target_state["kind"] in {"symlink_valid", "symlink_broken"} or sym_parent:
@@ -588,16 +435,8 @@ def render_adapter(
     cli_str = str(cli_path or def_cli)
     skill_str = str(skill_path or def_skill)
 
-    unsupported: list[str] = []
-    if directives:
-        for item in directives:
-            d = str(item).strip()
-            if not d:
-                continue
-            if ag == "codex" and d in {"hydrogen_subagent_tiers", "antigravity_builtin_tools", "antigravity_brain_dir"}:
-                unsupported.append(d)
-            elif ag == "antigravity" and d in {"codex_agents_override_md", "codex_project_doc_fallback"}:
-                unsupported.append(d)
+    unsupported = unsupported_directives_for(ag, directives)
+    extra_notes = extra_render_notes_for(ag)
 
     eff_profile_id, render_mode, example_task_json = _resolve_render_profile_hint(profile_path, lib_dir, profile_id)
     cli_cmd = shlex.quote(cli_str)
@@ -632,6 +471,7 @@ def render_adapter(
         f"   - Recover / handoff: `{load_cmd}`",
         "3. Follow the resolved Profile, Workflow, Skills, and required Policy Docs directly from their canonical paths.",
         "4. Simple Q&A / trivial micro-tasks do not require workflow invocation. Advisory AGC outputs are never authorization or Review PASS; native sandbox/permission settings remain unchanged.",
+        *[f"5. {note}" for note in extra_notes],
         "<!-- AGC:END -->",
     ])
     block = "\n".join(lines)
@@ -871,6 +711,7 @@ def deploy_adapter(
     directives: Iterable[str] | None = None,
     confirm: bool = False,
     backup_dir: Path | None = None,
+    expected_before_sha256: Any = _UNSET,
 ) -> dict[str, Any]:
     """Atomically write managed block after explicit confirmation, conflict guard, and backup."""
     if not confirm:
@@ -895,6 +736,15 @@ def deploy_adapter(
         profile_path=profile_path,
         directives=directives,
     )
+
+    if expected_before_sha256 is not _UNSET and prev["before_sha256"] != expected_before_sha256:
+        raise AgcBlockedError(
+            "STALE_ADAPTER_TARGET",
+            target_path=prev["target_path"],
+            expected_before_sha256=expected_before_sha256,
+            actual_before_sha256=prev["before_sha256"],
+            detail="Target instruction file changed since preview; re-preview before deploying.",
+        )
 
     blocking = [c for c in prev["conflicts"] if c.get("severity") == "blocking"]
     if blocking:
@@ -1227,6 +1077,25 @@ def evaluate_agent_status(
     return "configured", []
 
 
+def _append_oversize_conflict(conflicts: list[dict[str, Any]], tstate: dict[str, Any], byte_limit: Any) -> list[dict[str, Any]]:
+    size_bytes = int(tstate.get("size_bytes") or 0)
+    if tstate.get("exists") and size_bytes > int(byte_limit):
+        cleaned = [c for c in conflicts if c.get("code") != "SIZE_LIMIT_EXCEEDED"]
+        cleaned.append({"code": "SIZE_LIMIT_EXCEEDED", "severity": "blocking", "size_bytes": size_bytes, "byte_limit": byte_limit})
+        return cleaned
+    return conflicts
+
+
+def _resolve_output_level(status: str) -> tuple[str, str]:
+    if status == "currently_verified":
+        return "live_execution", "verified"
+    if status == "wiring_verified":
+        return "static_wiring", "unverified"
+    if status == "historically_verified":
+        return "historical", "unverified"
+    return "none", "unverified"
+
+
 def verify_adapter(
     agent: str,
     *,
@@ -1317,14 +1186,7 @@ def verify_adapter(
             c["deploy_blocked"] = True
         conflicts.append(c)
 
-    size_bytes = int(tstate.get("size_bytes") or 0)
-    if tstate.get("exists") and ag == "antigravity" and size_bytes > int(loc["byte_limit"]):
-        conflicts.append({
-            "code": "SIZE_LIMIT_EXCEEDED",
-            "severity": "blocking",
-            "size_bytes": size_bytes,
-            "byte_limit": loc["byte_limit"],
-        })
+    conflicts = _append_oversize_conflict(conflicts, tstate, loc["byte_limit"])
 
     if manifest is None and manifest_path is not None and manifest_path.is_file():
         try:
@@ -1426,11 +1288,7 @@ def verify_adapter(
         live_release_target=live_release_target,
     )
 
-    out_level = (
-        "live_execution"
-        if status == "currently_verified"
-        else ("static_wiring" if status == "wiring_verified" else ("historical" if status == "historically_verified" else "none"))
-    )
+    out_level, out_state = _resolve_output_level(status)
     out_evidence_ref = (
         active_rec.get("evidence_ref")
         if isinstance(active_rec, dict) and status == "currently_verified"
@@ -1459,6 +1317,7 @@ def verify_adapter(
         "integration_skill_exists": skill_exists,
         "integration_skill_sha256": live_skill_sha,
         "verification_level": out_level,
+        "verification_state": out_state,
         "live_execution_verified": status == "currently_verified",
         "evidence_ref": out_evidence_ref,
         "drift_reasons": drift_reasons,
