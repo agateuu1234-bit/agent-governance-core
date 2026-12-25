@@ -46,6 +46,7 @@ from agc_core import (  # noqa: E402
 )
 from agc_core.config_adapter import (  # noqa: E402
     deploy_adapter,
+    detect_adapter,
     locate_adapter,
     restore_adapter,
     verify_adapter,
@@ -543,7 +544,7 @@ class CoexistenceModesTests(unittest.TestCase):
         versions = {"agy": "1.5.29", "codex": "0.171.0", "omp": "19.1.1", "claude": "2.1.332"}
 
         protected_configs = {
-            self.home / ".gemini" / "settings.json": b'{"permissions":{"allow":["read_file"]}}\n',
+            self.home / ".gemini" / "antigravity-cli" / "settings.json": b'{"permissions":{"allow":["read_file"]}}\n',
             self.home / ".codex" / "config.toml": b'sandbox_mode = "read-only"\n',
             self.home / ".omp" / "agent" / "agent.yml": b"provider: readonly\n",
             self.home / ".claude" / "settings.json": b'{"permissions":{"deny":["Bash"]}}\n',
@@ -553,6 +554,18 @@ class CoexistenceModesTests(unittest.TestCase):
             cfg_path.parent.mkdir(parents=True, exist_ok=True)
             cfg_path.write_bytes(cfg_bytes)
             protected_hashes[cfg_path] = _sha256_bytes(cfg_bytes)
+
+        det_agy = detect_adapter(
+            "antigravity",
+            home_dir=self.home,
+            which_fn=lambda cmd: bins.get(cmd),
+            version_fn=lambda p: versions.get(Path(p).name),
+        )
+        self.assertTrue(det_agy["native_config"]["settings_json_exists"])
+        self.assertEqual(
+            det_agy["native_config"]["settings_json_path"],
+            str(self.home / ".gemini" / "antigravity-cli" / "settings.json"),
+        )
 
         entry_specs = {
             "antigravity": self.home / ".gemini" / "config" / "GEMINI.md",
