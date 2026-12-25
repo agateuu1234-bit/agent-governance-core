@@ -86,7 +86,7 @@
 ### 2.5 Studio Backend API (Zero `agc_studio/static/*` Edits)
 - **Edit `agc_studio/diagnostics.py`:** Replace custom `_build_omp_diag` with `verify_adapter("omp", ...)` (lowers max CC from `25` to `<= 12`); add `_build_claude_diag` via `verify_adapter("claude", ...)`. Expose:
   - `verification_state`: `"verified"` if `status == "currently_verified"` else `"unverified"`.
-  - `one_click_switch_allowed`: `True` ONLY when `status == "currently_verified"` AND `installed` AND zero conflicts with `severity == "blocking"` OR `deploy_blocked == True`.
+  - `one_click_switch_allowed`: `status == "currently_verified" and installed and not any(c.get("severity") == "blocking" or c.get("deploy_blocked") for c in conflicts)`.
 - **New `agc_studio/d3_api.py` (`<= 280 LOC`, `max CC <= 12`):**
   - `handle_adapter_switch(cfg, lib_dir, body)`: `agent`, `action` (`preview|deploy|restore`), `scope` (`project|global`), optional `project_dir`, `backup_id`, `confirm_first_takeover`, `allow_global_scope`, `force`, and **required `expected_before_sha256` key on `deploy`** (`None` if target expected absent, else hex digest; missing key -> `400 EXPECTED_HASH_REQUIRED`; mismatch -> `409 STALE_ADAPTER_TARGET`).
     - `deploy`: MUST fail closed with `UNVERIFIED_HARNESS` (**HTTP `403`**) whenever `verify_adapter` is NOT `currently_verified`. `preview` stays read-only and allowed for unverified targets.
