@@ -41,6 +41,10 @@ from .resolver import (
     resolve_task,
 )
 from .trace_adapter import load_trace, write_trace
+from .workflow_checks import validate_workflow_graph
+from .workflow_compiler import render_workflow_markdown
+from .workflow_graph import load_workflow_context, normalize_workflow_graph, resolve_trusted_file
+from .workflow_parser import load_workflow_flowchart
 from .skills_manager import (
     adopt_skill,
     inspect_skill,
@@ -267,7 +271,90 @@ def _build_parser(*, redact_paths: bool = False) -> argparse.ArgumentParser:
     p_an.add_argument("--window-end", default=None, help="Optional exclusive UTC ISO-8601 window end boundary.")
     p_an.add_argument("--redact-paths", action="store_true", help="Replace local home directory prefixes with <HOME>.")
     p_an.add_argument("--output", type=Path, default=None, help="Optional output file path.")
+    _add_workflow_subparser(sub, _subparser_factory)
     return p
+
+
+def _add_workflow_subparser(sub: Any, factory: Any) -> None:
+    p_wf = sub.add_parser("workflow", help="Inspect, validate, and render workflow flowcharts (Zero AI).")
+    wf_sub = p_wf.add_subparsers(dest="workflow_cmd", required=True, parser_class=factory)
+
+    p_wg = wf_sub.add_parser("graph", help="Extract or load agc-workflow-graph/v1 flowchart for a workflow.")
+    p_wg.add_argument("--workflow", required=True, help="Catalog workflow ID.")
+    p_wg.add_argument("--validate", action="store_true", help="Run all 8 deterministic structural checks.")
+    p_wg.add_argument("--harness", default=None, help="Optional target harness compatibility check.")
+    p_wg.add_argument("--tools", default=None, help="Optional comma-separated available tools list.")
+    p_wg.add_argument("--compact", action="store_true", help="Emit compact JSON output.")
+
+    p_wv = wf_sub.add_parser("validate", help="Run deterministic structural checks on a workflow graph.")
+    grp = p_wv.add_mutually_exclusive_group(required=True)
+    grp.add_argument("--graph", type=Path, default=None, help="Path to agc-workflow-graph/v1 JSON file.")
+    grp.add_argument("--workflow", default=None, help="Catalog workflow ID.")
+    p_wv.add_argument("--harness", default=None, help="Optional target harness compatibility check.")
+    p_wv.add_argument("--tools", default=None, help="Optional comma-separated available tools list.")
+
+    p_wr = wf_sub.add_parser("render-md", help="Deterministically render SKILL.md from agc-workflow-graph/v1 JSON.")
+    p_wr.add_argument("--graph", type=Path, required=True, help="Path to agc-workflow-graph/v1 JSON file.")
+    p_wr.add_argument("--out", type=Path, default=None, help="Optional destination Markdown file path.")
+
+
+def _read_graph_file(path: Path) -> dict[str, Any]:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise AgcBlockedError("IO_ERROR", code=1, detail=f"Failed reading graph {path}: {exc}") from exc
+    return normalize_workflow_graph(raw)
+
+
+def _csv_tools(raw: str | None) -> list[str] | None:
+    if raw is None:
+        return None
+    return [item.strip() for item in raw.split(",") if item.strip()]
+
+
+def _run_workflow_cmd(
+    args: argparse.Namespace, lib_res: Path | None, roots: dict[str, Path], profile_path: Path | None
+) -> tuple[int, dict[str, Any]]:
+    wc = args.workflow_cmd
+    if wc == "render-md":
+        graph = _read_graph_file(args.graph)
+        md = render_workflow_markdown(graph)
+        diff = ""
+        if args.out is not None:
+            import difflib
+            import uuid
+            old = args.out.read_text(encoding="utf-8") if args.out.is_file() else ""
+            diff = "".join(difflib.unified_diff(old.splitlines(keepends=True), md.splitlines(keepends=True), fromfile=f"a/{args.out.name}", tofile=f"b/{args.out.name}"))
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            tmp = args.out.parent / f".{args.out.name}.{uuid.uuid4().hex}.tmp"
+            tmp.write_text(md, encoding="utf-8")
+            os.replace(tmp, args.out)
+        return 0, {"status": "OK", "workflow_id": graph["workflow_id"], "out": str(args.out) if args.out else None, "diff": diff, "markdown": md}
+    tools = _csv_tools(args.tools)
+    if wc == "graph":
+        assert lib_res is not None
+        graph = load_workflow_flowchart(lib_res, roots, args.workflow, profile_path=profile_path)
+        payload: dict[str, Any] = {"status": "OK", "is_authorization_or_pass": False, "flowchart": graph}
+        if not args.validate:
+            return 0, payload
+        ctx = load_workflow_context(lib_res, roots, profile_path=profile_path)
+        val = validate_workflow_graph(graph, catalog=ctx["catalog"], profile=ctx["profile"], trusted_roots=roots, source_file=graph.get("source_path"), expected_harness=args.harness, available_tools=tools)
+        payload["validation"] = val
+        return (0 if val["valid"] else 2), payload
+    if args.workflow is not None:
+        assert lib_res is not None
+        ctx = load_workflow_context(lib_res, roots, profile_path=profile_path)
+        graph = load_workflow_flowchart(lib_res, roots, args.workflow, profile_path=profile_path)
+        val = validate_workflow_graph(graph, catalog=ctx["catalog"], profile=ctx["profile"], trusted_roots=roots, source_file=graph.get("source_path"), expected_harness=args.harness, available_tools=tools)
+        return (0 if val["valid"] else 2), val
+    graph = _read_graph_file(args.graph)
+    if lib_res is not None:
+        ctx = load_workflow_context(lib_res, roots, profile_path=profile_path)
+        src_file = resolve_trusted_file(str(graph["source_path"]), roots) if graph.get("source_path") else None
+        val = validate_workflow_graph(graph, catalog=ctx["catalog"], profile=ctx["profile"], trusted_roots=roots, source_file=src_file, expected_harness=args.harness, available_tools=tools)
+    else:
+        val = validate_workflow_graph(graph, expected_harness=args.harness, available_tools=tools)
+    return (0 if val["valid"] else 2), val
 
 
 def _run_skill_cmd(
@@ -505,6 +592,14 @@ def _has_redact_paths_flag(raw_argv: list[str]) -> bool:
     return False
 
 
+def _needs_library(args: argparse.Namespace) -> bool:
+    if args.cmd in {"adapter", "trace", "analyze"}:
+        return False
+    if args.cmd == "workflow":
+        return args.workflow_cmd == "graph" or bool(getattr(args, "workflow", None))
+    return True
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint."""
     raw_argv = list(sys.argv[1:] if argv is None else argv)
@@ -512,7 +607,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = _build_parser(redact_paths=redact_requested)
     args = parser.parse_args(raw_argv)
     redact_requested = bool(getattr(args, "redact_paths", False))
-    if args.cmd not in {"adapter", "trace", "analyze"} and args.library is None:
+    if args.library is None and _needs_library(args):
         parser.error("the following arguments are required: --library")
     try:
         roots = parse_source_roots(args.library, args.source_root) if args.library is not None else {}
@@ -520,6 +615,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "adapter":
             code, payload = _run_adapter_cmd(args, lib_res, profile_path=args.profile)
             return _emit(payload, code)
+        if args.cmd == "workflow":
+            code, payload = _run_workflow_cmd(args, lib_res, roots, args.profile)
+            return _emit(payload, code, compact=bool(getattr(args, "compact", False)))
         if args.cmd == "trace":
             return _run_trace_cmd(args)
         if args.cmd == "analyze":
