@@ -18,6 +18,7 @@ from .analytics import (
     render_markdown_report,
 )
 from .config_adapter import (
+    _UNSET as _ADAPTER_UNSET,
     default_backup_root,
     deploy_adapter,
     detect_adapter,
@@ -29,6 +30,18 @@ from .config_adapter import (
     verify_adapter,
 )
 from .emit_redactor import redact_payload, redact_text
+from .onboarding import (
+    _UNSET as _ONBOARD_UNSET,
+    apply_onboarding,
+    check_external_workflow_import,
+    preview_onboarding,
+)
+from .profile_editor import (
+    _UNSET as _PROFILE_UNSET,
+    apply_profile_update,
+    preview_profile_update,
+    show_profile,
+)
 from .resolver import (
     AgcBlockedError,
     compact_load_payload,
@@ -170,7 +183,7 @@ def _build_parser(*, redact_paths: bool = False) -> argparse.ArgumentParser:
     ad_sub = p_ad.add_subparsers(dest="adapter_cmd", required=True, parser_class=_subparser_factory)
 
     def _add_common_adapter_flags(sp: argparse.ArgumentParser, include_scope: bool = True) -> None:
-        sp.add_argument("--agent", required=True, help="Target adapter agent (antigravity|codex).")
+        sp.add_argument("--agent", required=True, help="Target adapter agent (antigravity|codex|omp|claude).")
         if include_scope:
             sp.add_argument("--scope", choices=("project", "global"), default="project", help="Target entry scope.")
             sp.add_argument("--project-dir", type=Path, default=None, help="Project directory for project-scoped entries.")
@@ -180,7 +193,7 @@ def _build_parser(*, redact_paths: bool = False) -> argparse.ArgumentParser:
     _add_common_adapter_flags(ad_sub.add_parser("locate", help="Locate target entry file, precedence chain, and conflicts."))
 
     p_ad_ren = ad_sub.add_parser("render", help="Render minimal deterministic AGC managed Markdown block.")
-    p_ad_ren.add_argument("--agent", required=True, help="Target adapter agent (antigravity|codex).")
+    p_ad_ren.add_argument("--agent", required=True, help="Target adapter agent (antigravity|codex|omp|claude).")
     p_ad_ren.add_argument("--scope", choices=("project", "global"), default="project", help="Target entry scope.")
     p_ad_ren.add_argument("--home-dir", type=Path, default=None, help="Override user home directory.")
     p_ad_ren.add_argument("--skill-path", type=Path, default=None, help="Override canonical integration skill path.")
@@ -201,12 +214,13 @@ def _build_parser(*, redact_paths: bool = False) -> argparse.ArgumentParser:
         if name_cmd == "deploy":
             sp_pd.add_argument("--confirm", action="store_true", help="Explicit confirmation required to modify target file.")
             sp_pd.add_argument("--backup-dir", type=Path, default=None, help="Override adapter backup root directory.")
+            sp_pd.add_argument("--expected-before-sha256", default=None, help="Expected pre-edit SHA-256 (use __ABSENT__ if file should not exist).")
 
     p_ad_ver = ad_sub.add_parser(
         "verify",
         help="Evaluate honest 7-state adapter verification (returns 0 normal, 3 drifted, 1 incompatible/blocked).",
     )
-    p_ad_ver.add_argument("--agent", required=True, help="Target adapter agent (antigravity|codex).")
+    p_ad_ver.add_argument("--agent", required=True, help="Target adapter agent (antigravity|codex|omp|claude).")
     p_ad_ver.add_argument("--scope", choices=("project", "global"), default=None, help="Scope (defaults to project if --project-dir is set).")
     p_ad_ver.add_argument("--project-dir", type=Path, default=None, help="Project directory for project-scoped entries.")
     p_ad_ver.add_argument("--home-dir", type=Path, default=None, help="Override user home directory.")
@@ -272,6 +286,8 @@ def _build_parser(*, redact_paths: bool = False) -> argparse.ArgumentParser:
     p_an.add_argument("--redact-paths", action="store_true", help="Replace local home directory prefixes with <HOME>.")
     p_an.add_argument("--output", type=Path, default=None, help="Optional output file path.")
     _add_workflow_subparser(sub, _subparser_factory)
+    _register_onboard_parser(sub, _subparser_factory)
+    _register_profile_parser(sub, _subparser_factory)
     return p
 
 
@@ -357,6 +373,47 @@ def _run_workflow_cmd(
     return (0 if val["valid"] else 2), val
 
 
+def _register_onboard_parser(sub: Any, subparser_factory: Any) -> None:
+    p_on = sub.add_parser("onboard", help="Zero-AI basic governance onboarding and workflow safety checks.")
+    on_sub = p_on.add_subparsers(dest="onboard_cmd", required=True, parser_class=subparser_factory)
+    for cmd_name, help_txt in (("preview", "Read-only onboarding diff preview."), ("apply", "Atomically apply onboarding with backup and rollback.")):
+        sp = on_sub.add_parser(cmd_name, help=help_txt)
+        sp.add_argument("--mode", choices=("preserve", "minimal_adaptation"), required=True)
+        sp.add_argument("--doc", action="append", type=Path, default=[])
+        sp.add_argument("--workflow", action="append", type=Path, default=[])
+        sp.add_argument("--profile-out", type=Path, default=None)
+        sp.add_argument("--profile-id", default=None)
+        sp.add_argument("--classification-field", default=None)
+        sp.add_argument("--allowed", action="append", default=[])
+        sp.add_argument("--harness", action="append", default=[])
+        sp.add_argument("--project-dir", type=Path, default=None)
+        sp.add_argument("--home-dir", type=Path, default=None)
+        sp.add_argument("--directive", action="append", default=[])
+        sp.add_argument("--allow-unlicensed", action="store_true")
+        if cmd_name == "apply":
+            sp.add_argument("--confirm", action="store_true")
+            sp.add_argument("--expected-hashes-json", default=None, help="JSON map of target -> expected sha256 or null.")
+    p_chk = on_sub.add_parser("check-workflow", help="Run deterministic safety/license/provenance check on an external workflow MD.")
+    p_chk.add_argument("--source", type=Path, required=True)
+    p_chk.add_argument("--allowed-root", type=Path, default=None)
+    p_chk.add_argument("--harness", action="append", default=[])
+    p_chk.add_argument("--allow-unlicensed", action="store_true")
+
+
+def _register_profile_parser(sub: Any, subparser_factory: Any) -> None:
+    p_pr = sub.add_parser("profile", help="Inspect, preview, and apply declarative agc-profile/v1 updates.")
+    pr_sub = p_pr.add_subparsers(dest="profile_cmd", required=True, parser_class=subparser_factory)
+    pr_sub.add_parser("show", help="Show active profile JSON and catalog workflow/skill IDs.")
+    for cmd_name, help_txt in (("preview", "Validate and preview diff for a proposed profile JSON."), ("apply", "Atomically apply validated profile update.")):
+        sp = pr_sub.add_parser(cmd_name, help=help_txt)
+        sp.add_argument("--proposed-file", type=Path, required=True)
+        sp.add_argument("--profile-out", type=Path, default=None)
+        if cmd_name == "apply":
+            sp.add_argument("--confirm", action="store_true")
+            sp.add_argument("--confirm-strip-warnings", action="store_true")
+            sp.add_argument("--expected-sha256", default=None, help="Expected current SHA-256 (use __ABSENT__ if profile does not exist).")
+
+
 def _run_skill_cmd(
     args: argparse.Namespace, lib_res: Path, roots: dict[str, Path], profile_path: Path | None = None
 ) -> tuple[int, dict[str, Any]]:
@@ -415,6 +472,9 @@ def _run_adapter_cmd(
         )
         return 0, public_preview_payload(raw)
     if ac == "deploy":
+        exp_sha: Any = _ADAPTER_UNSET
+        if args.expected_before_sha256 is not None:
+            exp_sha = None if args.expected_before_sha256 == "__ABSENT__" else args.expected_before_sha256
         return 0, deploy_adapter(
             args.agent,
             scope=args.scope,
@@ -428,6 +488,7 @@ def _run_adapter_cmd(
             directives=args.directive,
             confirm=args.confirm,
             backup_dir=args.backup_dir,
+            expected_before_sha256=exp_sha,
         )
     if ac == "verify":
         payload = verify_adapter(
@@ -592,14 +653,80 @@ def _has_redact_paths_flag(raw_argv: list[str]) -> bool:
     return False
 
 
-def _needs_library(args: argparse.Namespace) -> bool:
+def _run_onboard_cmd(args: argparse.Namespace, lib_res: Path | None, roots: dict[str, Path]) -> tuple[int, dict[str, Any]]:
+    if args.onboard_cmd == "check-workflow":
+        res = check_external_workflow_import(
+            args.source, allowed_root=args.allowed_root,
+            target_harnesses=args.harness or None, allow_unlicensed=bool(args.allow_unlicensed),
+        )
+        return (0 if res["ok"] else 1), res
+    assert lib_res is not None
+    kwargs: dict[str, Any] = {
+        "mode": args.mode, "docs": args.doc, "workflows": args.workflow,
+        "profile_out": args.profile_out, "profile_id": args.profile_id,
+        "classification_field": args.classification_field, "allowed_values": args.allowed,
+        "target_harnesses": args.harness, "allow_unlicensed": bool(args.allow_unlicensed),
+        "project_dir": args.project_dir, "home_dir": args.home_dir, "directives": args.directive,
+    }
+    if args.onboard_cmd == "preview":
+        return 0, preview_onboarding(lib_res, roots, **kwargs)
+    exp_hashes: Any = _ONBOARD_UNSET
+    if args.expected_hashes_json is not None:
+        try:
+            exp_hashes = json.loads(args.expected_hashes_json)
+        except json.JSONDecodeError as exc:
+            raise AgcBlockedError("INVALID_REQUEST_BODY", code=2, detail=f"Invalid --expected-hashes-json: {exc}") from exc
+    return 0, apply_onboarding(lib_res, roots, confirm=bool(args.confirm), expected_before_hashes=exp_hashes, **kwargs)
+
+
+def _run_profile_cmd(
+    args: argparse.Namespace, lib_res: Path, roots: dict[str, Path], profile_path: Path | None
+) -> tuple[int, dict[str, Any]]:
+    if args.profile_cmd == "show":
+        return 0, show_profile(lib_res, roots, profile_path=profile_path)
+    try:
+        proposed = json.loads(args.proposed_file.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise AgcBlockedError("INVALID_PROFILE", detail=f"Cannot read proposed profile: {exc}") from exc
+    target = args.profile_out or profile_path
+    if args.profile_cmd == "preview":
+        return 0, preview_profile_update(lib_res, proposed, roots=roots, current_profile_path=target)
+    exp_sha: Any = _PROFILE_UNSET
+    if args.expected_sha256 is not None:
+        exp_sha = None if args.expected_sha256 == "__ABSENT__" else args.expected_sha256
+    return 0, apply_profile_update(
+        lib_res, proposed, roots=roots, current_profile_path=target,
+        expected_before_sha256=exp_sha, confirm=bool(args.confirm),
+        confirm_strip_warnings=bool(args.confirm_strip_warnings),
+    )
+
+
+def _library_required(args: argparse.Namespace) -> bool:
     if args.cmd in {"adapter", "trace", "analyze"}:
         return False
     if args.cmd == "workflow":
         return args.workflow_cmd == "graph" or bool(getattr(args, "workflow", None))
+    if args.cmd == "onboard" and args.onboard_cmd == "check-workflow":
+        return False
     return True
 
 
+def _dispatch_d3_cmd(args: argparse.Namespace, lib_res: Path | None, roots: dict[str, Path]) -> tuple[int, dict[str, Any]] | None:
+    if args.cmd == "onboard":
+        return _run_onboard_cmd(args, lib_res, roots)
+    if args.cmd == "profile":
+        assert lib_res is not None
+        return _run_profile_cmd(args, lib_res, roots, args.profile)
+    return None
+
+
+def _validate_analyze_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+    if args.work_package is not None and not args.work_package.strip():
+        parser.error("--work-package must be a non-empty string")
+    if args.target_revision is not None and not args.target_revision.strip():
+        parser.error("--target-revision must be a non-empty string")
+    if not args.work_package and (args.review_record or args.target_revision is not None):
+        parser.error("--review-record and --target-revision require --work-package")
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint."""
     raw_argv = list(sys.argv[1:] if argv is None else argv)
@@ -607,7 +734,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = _build_parser(redact_paths=redact_requested)
     args = parser.parse_args(raw_argv)
     redact_requested = bool(getattr(args, "redact_paths", False))
-    if args.library is None and _needs_library(args):
+    if _library_required(args) and args.library is None:
         parser.error("the following arguments are required: --library")
     try:
         roots = parse_source_roots(args.library, args.source_root) if args.library is not None else {}
@@ -621,13 +748,11 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "trace":
             return _run_trace_cmd(args)
         if args.cmd == "analyze":
-            if args.work_package is not None and not args.work_package.strip():
-                parser.error("--work-package must be a non-empty string")
-            if args.target_revision is not None and not args.target_revision.strip():
-                parser.error("--target-revision must be a non-empty string")
-            if not args.work_package and (args.review_record or args.target_revision is not None):
-                parser.error("--review-record and --target-revision require --work-package")
+            _validate_analyze_args(args, parser)
             return _run_analyze_cmd(args, lib_res, roots, args.profile)
+        d3_res = _dispatch_d3_cmd(args, lib_res, roots)
+        if d3_res is not None:
+            return _emit(d3_res[1], d3_res[0])
         assert lib_res is not None
         if args.cmd == "resolve":
             raw_task = _read_task_raw(args)

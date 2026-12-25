@@ -547,7 +547,14 @@ class StudioWorkflowApiTests(unittest.TestCase):
         finally:
             conn.close()
 
-    def _api(self, method: str, path: str, body: dict | None = None, origin: str | None = "default") -> tuple[int, dict]:
+    def _api(
+        self,
+        method: str,
+        path: str,
+        body: dict | None = None,
+        origin: str | None = "default",
+        referer: str | None = None,
+    ) -> tuple[int, dict]:
         hdrs = {"Cookie": self.cookie}
         raw = None
         if method == "POST":
@@ -557,6 +564,8 @@ class StudioWorkflowApiTests(unittest.TestCase):
                 hdrs["Origin"] = f"http://127.0.0.1:{self.port}"
             elif origin is not None:
                 hdrs["Origin"] = origin
+            if referer is not None:
+                hdrs["Referer"] = referer
             raw = json.dumps(body or {}).encode("utf-8")
         return self._raw(method, path, raw, hdrs)
 
@@ -569,13 +578,37 @@ class StudioWorkflowApiTests(unittest.TestCase):
         self.assertFalse(p["stale"])
         self.assertTrue(p["validation"]["valid"])
 
-        # Security: 401 unauthenticated, 403 bad Host, 403 missing CSRF, 403 bad Origin, missing Origin allowed.
+        # Security: 401 unauthenticated, 403 bad Host, 403 missing CSRF, 403 bad Origin.
         self.assertEqual(self._raw("GET", "/api/workflows/development-workflow/flowchart")[0], 401)
         self.assertEqual(self._raw("GET", "/api/workflows/development-workflow/flowchart", headers={"Cookie": self.cookie, "Host": "evil.example:9"})[0], 403)
         self.assertEqual(self._raw("POST", "/api/workflows/save", b"{}", headers={"Cookie": self.cookie})[0], 403)
         self.assertEqual(self._api("POST", "/api/workflows/validate", {"graph": _base_graph()}, origin="https://evil.example")[0], 403)
-        # Existing server.py accepts missing Origin when CSRF is valid.
+        # Read-only POST /api/workflows/validate accepts missing Origin when CSRF is valid.
         self.assertEqual(self._api("POST", "/api/workflows/validate", {"graph": _base_graph()}, origin=None)[0], 200)
+        # State-mutating POST /api/workflows/save requires matching loopback Origin or Referer.
+        st_no_orig, p_no_orig = self._api("POST", "/api/workflows/save", {"graph": _base_graph(wf_id="no-orig-wf")}, origin=None)
+        self.assertEqual(st_no_orig, 403)
+        self.assertEqual(p_no_orig["reason"], "FORBIDDEN_ORIGIN")
+        st_null_orig, p_null_orig = self._api("POST", "/api/workflows/save", {"graph": _base_graph(wf_id="null-orig-wf")}, origin="null")
+        self.assertEqual(st_null_orig, 403)
+        self.assertEqual(p_null_orig["reason"], "FORBIDDEN_ORIGIN")
+        st_bad_ref, p_bad_ref = self._api(
+            "POST", "/api/workflows/save", {"graph": _base_graph(wf_id="bad-ref-wf")},
+            origin=None, referer="https://evil.example/page",
+        )
+        self.assertEqual(st_bad_ref, 403)
+        self.assertEqual(p_bad_ref["reason"], "FORBIDDEN_ORIGIN")
+        st_spoof_ref, p_spoof_ref = self._api(
+            "POST", "/api/workflows/save", {"graph": _base_graph(wf_id="spoof-ref-wf")},
+            origin=None, referer=f"http://127.0.0.1:{self.port}@evil.example/",
+        )
+        self.assertEqual(st_spoof_ref, 403)
+        self.assertEqual(p_spoof_ref["reason"], "FORBIDDEN_ORIGIN")
+        st_ok_ref, _ = self._api(
+            "POST", "/api/workflows/save", {"graph": _base_graph(wf_id="ref-wf")},
+            origin=None, referer=f"http://127.0.0.1:{self.port}/",
+        )
+        self.assertEqual(st_ok_ref, 200)
 
         # Oversized body rejected per MAX_BODY_BYTES.
         huge = b'{"x":"' + b"a" * (MAX_BODY_BYTES + 16) + b'"}'

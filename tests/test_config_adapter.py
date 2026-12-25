@@ -55,10 +55,12 @@ class ConfigAdapterTests(unittest.TestCase):
         self.agy_bin = _make_exe(self.tmp / "bin" / "agy", "1.5.29")
         self.codex_bin = _make_exe(self.tmp / "bin" / "codex", "0.171.0")
         self.omp_bin = _make_exe(self.tmp / "bin" / "omp", "19.1.1")
+        self.claude_bin = _make_exe(self.tmp / "bin" / "claude", "2.1.332")
         self.bins = {
             "agy": str(self.agy_bin),
             "codex": str(self.codex_bin),
             "omp": str(self.omp_bin),
+            "claude": str(self.claude_bin),
             "agc": str(self.cli_bin),
         }
 
@@ -70,11 +72,11 @@ class ConfigAdapterTests(unittest.TestCase):
 
     def _version(self, path: str) -> str | None:
         name = Path(path).name
-        return {"agy": "1.5.29", "codex": "codex-cli 0.171.0", "omp": "omp 19.1.1"}.get(name)
+        return {"agy": "1.5.29", "codex": "codex-cli 0.171.0", "omp": "omp 19.1.1", "claude": "claude 2.1.332"}.get(name)
 
     def test_detect_and_codex_home_toml(self) -> None:
-        self.assertEqual(SUPPORTED_ADAPTERS, frozenset({"antigravity", "codex"}))
-        self.assertEqual(HARNESS_TOKENS, {"antigravity": "agy", "codex": "codex"})
+        self.assertEqual(SUPPORTED_ADAPTERS, frozenset({"antigravity", "codex", "omp", "claude"}))
+        self.assertEqual(HARNESS_TOKENS, {"antigravity": "agy", "codex": "codex", "omp": "omp", "claude": "claude"})
 
         custom_codex_home = self.tmp / "custom-codex"
         custom_codex_home.mkdir()
