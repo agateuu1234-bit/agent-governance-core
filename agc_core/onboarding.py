@@ -16,6 +16,7 @@ from agc_core.config_adapter import (
     _sha256_bytes,
     default_backup_root,
     deploy_adapter,
+    locate_adapter,
     preview_adapter,
     public_preview_payload,
     restore_adapter,
@@ -134,19 +135,30 @@ def _build_adapter_plans(
     mode: str, t_harnesses: list[str], project_dir: Path | None, home_dir: Path | None,
     lib_res: Path, profile_id: str, directives: Iterable[str],
 ) -> tuple[list[dict[str, Any]], dict[str, str | None], list[dict[str, Any]]]:
-    if mode != "minimal_adaptation" or not t_harnesses or project_dir is None:
+    if mode != "minimal_adaptation" or not t_harnesses:
         return [], {}, []
+    if project_dir is None:
+        return [], {}, [{"code": "PROJECT_DIR_REQUIRED", "detail": "minimal_adaptation with target_harnesses requires project_dir."}]
     def_cli, def_skill = _default_cli_and_skill(home_dir or Path.home(), lib_dir=lib_res)
     plans, hashes, blocking = [], {}, []
+    seen_targets: dict[str, str] = {}
     for th in t_harnesses:
         ag = normalize_agent_name(th)
+        tgt = locate_adapter(ag, scope="project", project_dir=project_dir, home_dir=home_dir)["target_path"]
+        if tgt in seen_targets:
+            blocking.append({
+                "code": "TARGET_PATH_CONFLICT", "target_path": tgt, "agents": [seen_targets[tgt], ag],
+                "detail": f"Multiple adapters ({seen_targets[tgt]}, {ag}) target the same file: {tgt}.",
+            })
+            continue
+        seen_targets[tgt] = ag
         pub = public_preview_payload(preview_adapter(
             ag, scope="project", project_dir=project_dir, home_dir=home_dir,
             lib_dir=None, profile_path=None, profile_id=profile_id,
             cli_path=def_cli, skill_path=def_skill, directives=directives,
         ))
         plans.append(pub)
-        hashes[pub["target_path"]] = pub["before_sha256"]
+        hashes[tgt] = pub["before_sha256"]
         blocking.extend(c for c in pub["conflicts"] if c.get("severity") == "blocking")
     return plans, hashes, blocking
 

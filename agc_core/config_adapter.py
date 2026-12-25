@@ -636,21 +636,22 @@ def preview_adapter(
             "byte_limit": byte_limit,
             "detail": f"Projected file size ({projected_bytes} bytes) exceeds limit ({byte_limit} bytes).",
         })
-    elif ag == "codex":
+    elif ag in {"codex", "omp"}:
         projected_effective = int(loc["effective_doc_bytes"]) - int(tstate.get("size_bytes") or 0) + projected_bytes
         if projected_effective > byte_limit and not any(
             c.get("code") == "EFFECTIVE_DOC_CAP_WARNING" for c in conflicts
         ):
+            label = "Codex" if ag == "codex" else "OMP"
             conflicts.append({
                 "code": "EFFECTIVE_DOC_CAP_WARNING",
                 "severity": "warning",
                 "effective_bytes": projected_effective,
                 "byte_limit": byte_limit,
                 "detail": (
-                    f"Projected combined Codex instruction docs ({projected_effective} bytes) "
-                    f"exceed project_doc_max_bytes ({byte_limit})."
+                    f"Projected combined {label} instruction docs ({projected_effective} bytes) "
+                    f"exceed limit ({byte_limit})."
                 ),
-                "remediation": "Trim instruction files or raise project_doc_max_bytes manually in config.toml if needed.",
+                "remediation": "Trim instruction files manually if needed.",
             })
 
     diff_lines = list(

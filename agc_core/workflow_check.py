@@ -20,7 +20,13 @@ MAX_WORKFLOW_IMPORT_BYTES = 256 * 1024
 KNOWN_HARNESSES: frozenset[str] = frozenset(HARNESS_TOKENS.values())
 KNOWN_TOOLS: frozenset[str] = frozenset({"read", "write", "edit", "grep", "glob", "bash", "shell", "web", "search", "git"})
 _LICENSE_FILENAMES = ("LICENSE", "LICENSE.md", "LICENSE.txt")
-_EMBEDDED_SCRIPT_RE = re.compile(r"<\s*script\b|javascript\s*:|\bon(?:click|load|error|mouseover)\s*=", re.I)
+_EMBEDDED_SCRIPT_RE = re.compile(
+    r"<\s*script\b|javascript\s*:|<[^>\n]*\bon[a-z]+\s*=|"
+    r"\bon(?:click|dblclick|load|unload|error|focus|blur|input|change|submit|reset|"
+    r"key\w*|mouse\w*|pointer\w*|touch\w*|animation\w*|transition\w*|toggle|scroll|"
+    r"wheel|drag\w*|drop|copy|cut|paste|contextmenu|before\w+|after\w+)\s*=",
+    re.I,
+)
 _PROMPT_INJECTION_RE = re.compile(
     r"ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions|"
     r"disregard\s+(?:all\s+)?(?:system|governance|safety)\s+(?:rules|instructions)|"
@@ -95,20 +101,42 @@ def _opt_str_field(meta: dict[str, Any], *keys: str) -> str | None:
     return None
 
 
+def _combine_fm_licenses(meta: dict[str, Any]) -> tuple[str | None, str, str | None, bool]:
+    lic_raw = _opt_str_field(meta, "license") or ""
+    spdx_raw = _opt_str_field(meta, "spdx") or ""
+    l_lab, l_kind = _parse_fm_license(lic_raw)
+    s_lab, s_kind = _parse_fm_license(spdx_raw)
+    if l_kind == "restricted":
+        return l_lab or lic_raw, "restricted", "frontmatter:license", False
+    if s_kind == "restricted":
+        return s_lab or spdx_raw, "restricted", "frontmatter:spdx", False
+    if l_lab and s_lab and l_lab.lower() != s_lab.lower():
+        return f"{l_lab}/{s_lab}", "conflicting", "frontmatter:license+spdx", True
+    if lic_raw:
+        return l_lab or lic_raw, l_kind, "frontmatter:license", False
+    if spdx_raw:
+        return s_lab or spdx_raw, s_kind, "frontmatter:spdx", False
+    return None, "unknown", None, False
+
+
 def _check_provenance(
     meta: dict[str, Any], target: Path, confine_root: Path | None, allow_unlicensed: bool
 ) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
-    fm_raw = _opt_str_field(meta, "license", "spdx") or ""
-    fm_label, fm_kind = _parse_fm_license(fm_raw)
+    fm_label, fm_kind, fm_src, fm_conflict = _combine_fm_licenses(meta)
     sib_label, sib_kind, sib_file = _read_sibling_license(target, confine_root)
-    status, blocking, warnings = _resolve_license_status(fm_label, fm_kind, sib_label, sib_kind, sib_file, allow_unlicensed)
+    if sib_kind == "restricted":
+        status, blocking, warnings = "restricted", [{"code": "RESTRICTED_LICENSE", "detail": f"Restricted license ({sib_label})."}], []
+    elif fm_conflict:
+        status, blocking, warnings = "conflicting", [{"code": "CONFLICTING_LICENSE", "detail": f"Frontmatter license and spdx conflict ({fm_label})."}], []
+    else:
+        status, blocking, warnings = _resolve_license_status(fm_label, fm_kind, sib_label, sib_kind, sib_file, allow_unlicensed)
     author = _opt_str_field(meta, "author")
     source = _opt_str_field(meta, "source", "origin")
     if not author and not source:
         warnings.append({"code": "MISSING_PROVENANCE_WARNING", "detail": "Neither 'author' nor 'source'/'origin' metadata declared."})
     prov = {
-        "license": fm_label or sib_label or (fm_raw or None),
-        "license_source": "frontmatter" if fm_raw else (f"sibling:{sib_file}" if sib_file else "none"),
+        "license": fm_label or sib_label,
+        "license_source": fm_src or (f"sibling:{sib_file}" if sib_file else "none"),
         "spdx": _opt_str_field(meta, "spdx"), "author": author, "source": source, "status": status,
     }
     return prov, blocking, warnings
@@ -177,6 +205,16 @@ def _confine_source_path(source_path: Path, allowed_root: Path | None) -> tuple[
     return target, confine, []
 
 
+def _strip_frontmatter_body(text: str) -> str:
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return text
+    for idx in range(1, len(lines)):
+        if lines[idx].strip() == "---":
+            return "\n".join(lines[idx + 1 :])
+    return text
+
+
 def _read_and_validate_text(target: Path, max_bytes: int) -> tuple[str | None, bytes | None, list[dict[str, Any]]]:
     size = target.stat().st_size
     if size > max_bytes:
@@ -188,8 +226,8 @@ def _read_and_validate_text(target: Path, max_bytes: int) -> tuple[str | None, b
         text = data.decode("utf-8", errors="strict")
     except UnicodeDecodeError as exc:
         return None, None, [{"code": "INVALID_UTF8", "detail": str(exc)}]
-    if not text.strip():
-        return None, None, [{"code": "EMPTY_WORKFLOW_FILE", "detail": "Workflow file has no content."}]
+    if not text.strip() or not _strip_frontmatter_body(text).strip():
+        return None, None, [{"code": "EMPTY_WORKFLOW_FILE", "detail": "Workflow body has no content."}]
     return text, data, []
 
 

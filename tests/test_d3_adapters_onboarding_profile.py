@@ -229,6 +229,20 @@ class D3OnboardingAndProfileTests(unittest.TestCase):
         incomp = check_external_workflow_import(self.wf_ok, allowed_root=self.docs, target_harnesses=["claude"])
         self.assertTrue(any(i["code"] == "INCOMPATIBLE_HARNESS" for i in incomp["blocking_issues"]))
 
+        # R1 regression: license:MIT + spdx:GPL-3.0, frontmatter-only empty body, and generic onfocus=/onanimationstart= handlers.
+        spdx_bad = bad_dir / "spdx_bad.md"
+        spdx_bad.write_text("---\nname: sb\nlicense: MIT\nspdx: GPL-3.0\n---\n# Body\n", encoding="utf-8")
+        self.assertTrue(any(i["code"] == "RESTRICTED_LICENSE" for i in check_external_workflow_import(spdx_bad, allowed_root=bad_dir)["blocking_issues"]))
+        fm_only = bad_dir / "fm_only.md"
+        fm_only.write_text("---\nname: fo\nlicense: MIT\n---\n\n", encoding="utf-8")
+        self.assertTrue(any(i["code"] == "EMPTY_WORKFLOW_FILE" for i in check_external_workflow_import(fm_only, allowed_root=bad_dir)["blocking_issues"]))
+        onfocus_f = bad_dir / "onfocus.md"
+        onfocus_f.write_text("---\nname: of\nlicense: MIT\n---\n<input onfocus=alert(1)>\n", encoding="utf-8")
+        self.assertTrue(any(i["code"] == "EMBEDDED_SCRIPT_DETECTED" for i in check_external_workflow_import(onfocus_f, allowed_root=bad_dir)["blocking_issues"]))
+        onanim_f = bad_dir / "onanim.md"
+        onanim_f.write_text("---\nname: oa\nlicense: MIT\n---\n<div onanimationstart=x()>\n", encoding="utf-8")
+        self.assertTrue(any(i["code"] == "EMBEDDED_SCRIPT_DETECTED" for i in check_external_workflow_import(onanim_f, allowed_root=bad_dir)["blocking_issues"]))
+
         # CLI `onboard check-workflow` works without --library.
         with mock.patch("sys.stdout"):
             rc = cli.main(["onboard", "check-workflow", "--source", str(self.wf_ok), "--allowed-root", str(self.docs)])
@@ -264,6 +278,22 @@ class D3OnboardingAndProfileTests(unittest.TestCase):
         )
         self.assertEqual(len(res_m["deployed_adapters"]), 1)
         self.assertEqual(res_m["deployed_adapters"][0]["after_sha256"], prev_m["adapter_plans"][0]["after_sha256"])
+
+        # R1 regression: missing project_dir with target_harnesses fails closed; duplicate omp+codex AGENTS.md target fails closed.
+        pv_noproj = preview_onboarding(self.lib, self.roots, mode="minimal_adaptation", docs=[self.gov_doc], target_harnesses=["omp"])
+        self.assertFalse(pv_noproj["can_apply"])
+        self.assertTrue(any(i["code"] == "PROJECT_DIR_REQUIRED" for i in pv_noproj["blocking_issues"]))
+        pv_dup = preview_onboarding(self.lib, self.roots, mode="minimal_adaptation", docs=[self.gov_doc], target_harnesses=["omp", "codex"], project_dir=self.proj, home_dir=self.home)
+        self.assertFalse(pv_dup["can_apply"])
+        self.assertTrue(any(i["code"] == "TARGET_PATH_CONFLICT" for i in pv_dup["blocking_issues"]))
+
+        # R1 minor regression: OMP projected combined-size warning (global + project > 32 KiB).
+        omp_gdir = self.home / ".omp" / "agent"
+        omp_gdir.mkdir(parents=True, exist_ok=True)
+        (omp_gdir / "AGENTS.md").write_text("g" * (32 * 1024 - 100), encoding="utf-8")
+        pv_omp_cap = preview_adapter("omp", scope="project", project_dir=self.proj, home_dir=self.home)
+        self.assertTrue(any(c["code"] == "EFFECTIVE_DOC_CAP_WARNING" for c in pv_omp_cap["conflicts"]))
+        (omp_gdir / "AGENTS.md").unlink()
 
         # Multi-file rollback on second write failure leaves ZERO torn v1+profile / v2-without-profile state.
         lib2 = self.tmp / "lib-rb"
@@ -305,6 +335,14 @@ class D3OnboardingAndProfileTests(unittest.TestCase):
         bad_wf = json.loads(json.dumps(shown["profile"]))
         bad_wf["routes"][0]["workflows"] = ["nonexistent-wf"]
         self.assertTrue(any(e["code"] == "MISSING_CATALOG_WORKFLOW" for e in preview_profile_update(self.lib, bad_wf, roots=self.roots)["validation_errors"]))
+        # R1 regression: skills_only profile MUST still reject nested prose/unknown keys in routes.
+        bad_skills_only = {"schema": "agc-profile/v1", "profile_id": "so", "mode": "skills_only", "routes": [{"content": "inline prose"}]}
+        pv_bso = preview_profile_update(self.lib, bad_skills_only, roots=self.roots)
+        self.assertFalse(pv_bso["can_apply"])
+        self.assertTrue(any(e["code"] == "INLINE_PROSE_PROHIBITED" for e in pv_bso["validation_errors"]))
+        with self.assertRaises(AgcBlockedError) as ctx_bso:
+            apply_profile_update(self.lib, bad_skills_only, roots=self.roots, expected_before_sha256=shown["sha256"], confirm=True, confirm_strip_warnings=True)
+        self.assertEqual(ctx_bso.exception.reason, "INLINE_PROSE_PROHIBITED")
 
         # Weakening required doc + removing default route emits NON_OVERRIDABLE_STRIP_WARNING.
         stripped = json.loads(json.dumps(shown["profile"]))

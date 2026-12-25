@@ -192,6 +192,12 @@ def _validate_profile_dict(proposed: Any, wf_ids: set[str], sk_ids: set[str], ro
     has_cls = _validate_classification(proposed.get("classification"), errs)
     if mode == "workflow":
         _validate_routes_section(proposed.get("routes"), has_cls, wf_ids, sk_ids, errs)
+    elif proposed.get("routes") is not None:
+        raw_r = proposed.get("routes")
+        if not isinstance(raw_r, list):
+            errs.append({"code": "INVALID_PROFILE", "path": "routes", "detail": "Must be a list."})
+        elif raw_r:
+            _validate_routes_section(raw_r, has_cls, wf_ids, sk_ids, errs)
     _validate_policy_docs_section(proposed.get("policy_docs"), roots, errs)
     return errs
 
@@ -206,14 +212,10 @@ def _check_policy_doc_strip(current: dict[str, Any], proposed: dict[str, Any], w
             warns.append({"code": "NON_OVERRIDABLE_STRIP_WARNING", "kind": "required_policy_doc_removed", "id": did})
         elif new_docs[did].get("required", True) is False:
             warns.append({"code": "NON_OVERRIDABLE_STRIP_WARNING", "kind": "required_policy_doc_weakened", "id": did})
-
-
 def _collect_route_ids(routes: list[dict[str, Any]], field: str) -> set[str]:
     return {x for r in routes for x in (r.get(field) or []) if isinstance(x, str)}
 def _has_default_route(routes: list[dict[str, Any]]) -> bool:
     return any(isinstance(r.get("when"), dict) and r["when"].get("default") is True for r in routes)
-
-
 def _check_route_strip(current: dict[str, Any], proposed: dict[str, Any], warns: list[dict[str, Any]]) -> None:
     if current.get("mode") == "workflow" and proposed.get("mode") == "skills_only":
         warns.append({"code": "NON_OVERRIDABLE_STRIP_WARNING", "kind": "mode_downgraded_to_skills_only"})
@@ -251,8 +253,6 @@ def _compute_strip_warnings(current: dict[str, Any] | None, proposed: dict[str, 
 
 def _resolve_profile_target(lib_dir: Path, profile_path: Path | None) -> Path:
     return Path(profile_path).resolve() if profile_path is not None else (Path(lib_dir).resolve() / "profile.json")
-
-
 def _read_profile_json(target: Path) -> tuple[bytes | None, dict[str, Any] | None]:
     if not target.is_file():
         return None, None
