@@ -1,19 +1,19 @@
-# AGC Studio — Optional Local Governance Management UI (Track C MVP)
+# AGC Studio — Optional Local Governance Management UI (v1.0)
 
 > **Core Principle:** *One Central Library. One Shared Integration Skill. One AGC Core. One Source of Truth. Optional GUI. Native Permissions Remain Native.*
 
-`AGC Studio` (`agc_studio` / `python3 -m agc_studio`) is an optional, purely local desktop management web application for Agent Governance Core (AGC). It shares the **exact same** `agc_core.resolver` and `agc_core.skills_manager` Python functions, `<library>/catalog.json`, `<library>/skills-lock.json`, and central skill store as the `agc` CLI.
+`AGC Studio` (`agc_studio` / `python3 -m agc_studio`) is an optional, purely local desktop management web application for Agent Governance Core (AGC). It shares the **exact same** `agc_core` Python modules, `<library>/catalog.json`, `<library>/skills-lock.json`, optional `<library>/profile.json`, and central skill store as the `agc` CLI.
 
-Closing AGC Studio **never** interrupts `agc` CLI commands or any AI agent (`Antigravity`, `OMP`, `Codex`). There is no background daemon, no independent SQL database, no separate trust store, and no Agent × Skill copy matrix.
+Closing AGC Studio **never** interrupts `agc` CLI commands or any AI agent (`Antigravity`, `OMP`, `Codex`, `Claude Code`). There is no background daemon, no independent SQL database, no separate trust store, and no Agent × Skill copy matrix.
 
 ---
 
 ## Architecture & Direct Reuse of `agc_core`
 
 - **Runtime:** Python `>= 3.11` standard library only (`http.server.ThreadingHTTPServer`, `secrets`, `hmac`, `json`, `pathlib`, `argparse`, `webbrowser`). Zero third-party Python or Node/npm runtime dependencies (`pyproject.toml` `dependencies = []`).
-- **UI Assets:** Static HTML/CSS/ES5-compatible vanilla JavaScript served from `agc_studio/static/` using DOM helpers (`textContent` + `createElement`, never `innerHTML`) and inline read-only SVG workflow dependency rendering.
-- **Direct Reuse:** `agc_studio.server` imports and invokes `agc_core.resolver` (`load_catalog`, `load_lockfile`, `parse_source_roots`, `resolve_safe_path`) and `agc_core.skills_manager` (`list_skills`, `search_skills`, `inspect_skill`, `install_skill`, `adopt_skill`, `update_skill`, `rollback_skill`, `uninstall_skill`, `verify_skills`) directly inside the same Python process.
-- **Zero Coupling Reverse Direction:** `agc_core/` contains zero references to `agc_studio` and remains completely unmodified in Track C (`git diff origin/main -- agc_core/` is empty).
+- **UI Assets (Modular Vanilla ES2020, Zero Build Step):** Static HTML/CSS/JS served from `agc_studio/static/` via an explicit `STATIC_ASSETS` filename allowlist in `agc_studio/server.py` (`/styles.css`, `/flowchart.js`, `/d3_views.js`, `/ai_views.js`, `/app.js`). All modules use safe DOM builders (`el`, `svgEl`, `textContent`, `createTextNode`, `addEventListener`), with **zero** `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `eval(`, `new Function(`, inline `<script>` bodies, or inline `on*=` HTML event handlers.
+- **Direct Reuse:** `agc_studio.server`, `workflow_api.py`, `d3_api.py`, `ai_api.py`, and `diagnostics.py` call `agc_core` directly in-process.
+- **Zero Coupling Reverse Direction:** `agc_core/` contains zero references to `agc_studio` (`git diff d58c9dc -- agc_core/` is empty).
 
 ### Concurrency & Lock Discipline
 
@@ -31,7 +31,7 @@ Closing AGC Studio **never** interrupts `agc` CLI commands or any AI agent (`Ant
    - Each server process generates a fresh 256-bit `secrets.token_urlsafe(32)` token plus a random `secrets.token_urlsafe(24)` CSRF secret.
    - Visiting `/?token=<session_token>` sets an `HttpOnly; SameSite=Strict` session cookie via `302` redirect to `/`.
    - All `POST /api/...` mutations require authentication (either the `agc_studio_session` cookie or `X-AGC-Token` header), a matching `X-AGC-CSRF` header validated via `hmac.compare_digest` (`403 CSRF_TOKEN_INVALID`), and — whenever an `Origin` header is present — a matching loopback `Origin` (`http://127.0.0.1:<port>` or `http://localhost:<port>`, else `403 FORBIDDEN_ORIGIN`).
-4. **Content Security Policy:** Responses set strict CSP (`default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'`) and `X-Content-Type-Options: nosniff`.
+4. **Content Security Policy & Static Allowlist:** Responses set strict CSP (`default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'`) and `X-Content-Type-Options: nosniff`. Only paths explicitly listed in `STATIC_ASSETS` are served via `resolve_safe_path(STATIC_DIR, filename)` after session authentication (`401` unauthenticated; `404` on traversal or unknown files). Every `POST` request uses `apiPost` sending `X-AGC-CSRF` + `credentials: "same-origin"` (strict loopback `Origin`/`Referer` + CSRF enforcement on `MUTATION_ENDPOINTS` and `AI_STRICT_ORIGIN_ENDPOINTS`).
 5. **Safe Bundle File Inspection:** `/api/skills/<name>/files` and `/api/skills/<name>/file?path=...` resolve files strictly through `agc_core.resolver.resolve_safe_path`, rejecting `..` traversal (`403 PATH_TRAVERSAL_BLOCKED`) and out-of-root symlinks (`403 UNSAFE_SYMLINK`), and cap file previews at 256 KiB.
 6. **Governance & External Protection Preserved:**
    - External skills (`ownership == "external"`) are strictly read-only (`403 EXTERNAL_RESOURCE_PROTECTED` on update/rollback/uninstall).
@@ -42,17 +42,18 @@ Closing AGC Studio **never** interrupts `agc` CLI commands or any AI agent (`Ant
 
 ---
 
-## Views & Capabilities (MVP)
+## Views & Capabilities (v1.0)
 
-| View | Capability | Write Actions |
+| View | Module / Backing API | Write Actions |
 |---|---|---|
-| **Overview** | Library counts, integrity summary, registered source roots, platform note | Global Verify trigger |
-| **Skills Library** | Filter by query/ownership/source root, sort, inspect canonical path/deps/package SHA-256, view `SKILL.md`, `references/`, `scripts/`, `assets/` | Verify, Adopt, Update, Rollback, Uninstall |
-| **Discover & Install** | Search an **explicit** GitHub `owner/repo`, Git URL, or local directory (not a global internet index); inspect commit, license class, and static risk findings (never executing third-party scripts) | Install single skill (with explicit unknown-license opt-in checkbox when applicable) |
-| **Workflows & Graph** | Workflow cards, read-only SVG dependency graph (`required_skills`, `optional_skills`, skill `requires`) with node click highlighting, `SKILL.md` viewer | None (read-only) |
-| **Governance & Settings** | Allow-listed read-only browser for `catalog.json`, `skills-lock.json`, `INSTALL_MANIFEST.json`, `agc-integration/SKILL.md`, native entries, git SHA/dirty state | None (read-only) |
-| **Agents Integration** | Honest per-agent integration diagnostics (`Antigravity`, `OMP`, `Codex`) distinguishing `verified`, `deployed`, `not_configured`, and `unknown_or_unsupported`, plus normal vs. read-only Reviewer differences | None (read-only) |
-| **History & Verify** | Lock revision backup table, quarantined `verified: false` unverified backups (non-promotable diagnostics), full verify output | Rollback to verified revision |
+| **Overview** | `app.js` · `/api/overview` | Global Verify trigger |
+| **Skills Library** | `app.js` · `/api/skills*` | Verify, Adopt, Update, Rollback, Uninstall |
+| **Discover & Install** | `app.js` · `/api/skills/search`, `inspect`, `install` | Install single skill (explicit unknown-license opt-in checkbox when applicable) |
+| **Workflows & Flowchart** | `flowchart.js` + `app.js` · `/api/workflows`, `/api/workflows/<id>/flowchart`, `validate`, `render-diff`, `save` | Default **`Stage Flowchart`** SVG (`start`/`end`/`stage`/`decision`/`review_gate`/`skill_ref`/`sub_workflow` + visual-only synthetic `policy_ref` badges, directed `<marker>` paths incl. curved `loop_back`, `authority_mode`, `STALE_GRAPH`, `undefined_branches`, Node Inspector, live 8-check validation) + **`Dependency Graph`** tab + **Manual Structured Workflow Designer** (`structured_ssot` only; `derived_from_markdown` strictly read-only) |
+| **Governance & Settings** | `app.js` + `d3_views.js` · `/api/governance*`, `/api/profile*`, `/api/onboard/*` | 3 sub-tabs: **`Overview & Docs`** (read-only allowlisted browser), **`Visual Profile Designer`** (matched-set route editor, key-allowlist serializer, `NON_OVERRIDABLE_STRIP_WARNING` confirmation, `expected_before_sha256`), **`Basic Onboarding`** (zero-AI `preserve`/`minimal_adaptation`, 5-point external workflow safety checks, `expected_before_hashes`) |
+| **Agents Integration** | `d3_views.js` · `/api/agents`, `/api/adapters/switch` | All 4 adapters (`Antigravity`, `OMP`, `Codex`, `Claude Code`) with honest `verified`/`unverified` pills; `Preview Diff` (with `precedence_chain`) read-only for all 4; **`One-Click Deploy` strictly disabled unless `one_click_switch_allowed === true`**; `Restore Backup` keyed by `(agent, scope, project_dir)` |
+| **History & Verify** | `app.js` · `/api/history`, `/api/skills/verify`, `rollback` | Rollback to verified revision |
+| **AI-min & Benchmarks** | `ai_views.js` · `/api/ai/plan`, `propose`, `validate-proposal`, `/api/benchmark/compare` | Default-OFF advisory panel (`ai_opt_in` unchecked by default gates `Generate Diff Proposal`; aligned `plan_digest` binding; read-only deterministic proposal validator; never overrides `E`/`M`/`U` or counts as Review `PASS`) + controlled fixed-case A/B benchmark comparator with fail-closed `AB_CONTROL_MISMATCH` / `AB_CASE_SET_MISMATCH` banners |
 
 ---
 
@@ -82,8 +83,9 @@ Because `AGC Studio` stores **zero persistent daemon state**, **zero databases**
 1. Stop the `python3 -m agc_studio` / `agc-studio` process (`Ctrl+C`, Terminal close/`SIGHUP`, or `SIGTERM`).
 2. To revert code or entry points, check out `main` or remove any optional local wrapper/launchers (`rm -f ~/.local/bin/agc-studio ~/.local/share/agc/"AGC Studio.command" && rm -rf ~/Applications/"AGC Studio.app"`) or editable install — `<library>/catalog.json`, `<library>/skills-lock.json`, installed skill packages, `.agc/tasks/*.json`, and native `GEMINI.md` / `AGENTS.md` files continue working with `agc` CLI unchanged.
 
-## Deferred Post-MVP Scope
+## Deferred & Unverified Scope
 
-- Visual workflow graph editing and governance policy editing under explicit Git branch/diff/review workflows.
-- Global cross-ecosystem skill search index (Track C MVP intentionally wraps `agc_core.skills_manager.search_skills` against explicit user-specified repositories/directories).
-- Windows lock backend replacement or native code-signed Electron/Swift wrappers.
+- `product_experience` UI visual review: **`OWNER_DEFERRED (2026-12-25)`** (`chatgpt_codex` 7d exhausted; explicitly deferred by Owner and never substituted with L2 text review).
+- Real host live-session attestation for `OMP` and `Claude Code` adapters (`unverified` until `live_execution` evidence is recorded).
+- Global cross-ecosystem skill search index (Studio intentionally wraps explicit user-specified sources).
+- Windows native lock backend replacement, Option B offline editable install, and native code-signed Electron/Swift wrappers.

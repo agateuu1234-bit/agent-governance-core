@@ -143,6 +143,9 @@ def handle_adapter_switch(cfg: Any, lib_dir: Path, body: dict[str, Any]) -> dict
             ag, scope=scope, project_dir=proj, home_dir=home, env=env_map, lib_dir=lib_dir,
             cli_path=def_cli, skill_path=def_skill, profile_path=cfg.profile_path,
         ))
+        pub["precedence_chain"] = locate_adapter(
+            ag, scope=scope, project_dir=proj, home_dir=home, env=env_map
+        )["precedence_chain"]
         pub["verification_state"] = "verified" if ver["status"] == "currently_verified" else "unverified"
         pub["one_click_switch_allowed"] = _is_verified_and_switchable(ver)
         return pub
@@ -186,18 +189,65 @@ def _onboard_kwargs(lib_dir: Path, body: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _verify_onboarding_harnesses(
+    cfg: Any, lib_dir: Path, kw: dict[str, Any]
+) -> dict[str, dict[str, Any]]:
+    if kw["mode"].strip().lower() != "minimal_adaptation" or not kw["target_harnesses"] or kw["project_dir"] is None:
+        return {}
+    home = cfg.home_dir if cfg.home_dir is not None else Path.home()
+    env_map = dict(os.environ)
+    manifest = load_manifest_summary(cfg.manifest_path)
+    def_cli, def_skill = _resolve_cli_and_skill(lib_dir, home, manifest, cfg.which_fn or (lambda _c: None))
+    out: dict[str, dict[str, Any]] = {}
+    for th in kw["target_harnesses"]:
+        ag = normalize_agent_name(th)
+        out[ag] = verify_adapter(
+            ag, scope="project", project_dir=kw["project_dir"], home_dir=home, env=env_map, lib_dir=lib_dir,
+            manifest=manifest, cli_path=def_cli, skill_path=def_skill,
+            which_fn=cfg.which_fn, version_fn=cfg.version_fn,
+        )
+    return out
+
+
 def handle_onboard_preview(cfg: Any, lib_dir: Path, roots: dict[str, Path], body: dict[str, Any]) -> dict[str, Any]:
-    """Handle read-only `POST /api/onboard/preview`."""
-    return preview_onboarding(lib_dir, roots, home_dir=cfg.home_dir, **_onboard_kwargs(lib_dir, body))
+    """Handle read-only `POST /api/onboard/preview`, surfacing verified-only harness gating."""
+    kw = _onboard_kwargs(lib_dir, body)
+    res = preview_onboarding(lib_dir, roots, home_dir=cfg.home_dir, **kw)
+    vers = _verify_onboarding_harnesses(cfg, lib_dir, kw)
+    if vers:
+        blocking = list(res.get("blocking_issues") or [])
+        for plan in res.get("adapter_plans") or []:
+            ver = vers.get(plan["agent"])
+            if ver is not None:
+                allowed = _is_verified_and_switchable(ver)
+                plan["verification_state"] = "verified" if ver["status"] == "currently_verified" else "unverified"
+                plan["one_click_switch_allowed"] = allowed
+                if not allowed:
+                    blocking.append({
+                        "code": "UNVERIFIED_HARNESS", "agent": plan["agent"], "scope": "project",
+                        "status": ver["status"], "verification_state": "unverified",
+                        "detail": f"Adapter '{plan['agent']}' is not live_execution verified for one-click onboarding deployment.",
+                    })
+        res["blocking_issues"] = blocking
+        res["can_apply"] = not blocking
+    return res
 
 
 def handle_onboard_apply(cfg: Any, lib_dir: Path, roots: dict[str, Path], body: dict[str, Any]) -> dict[str, Any]:
-    """Handle mutating `POST /api/onboard/apply` requiring expected_before_hashes."""
+    """Handle mutating `POST /api/onboard/apply` enforcing expected_before_hashes and verified-only harnesses."""
     if "expected_before_hashes" not in body or not isinstance(body["expected_before_hashes"], dict):
         raise AgcBlockedError("EXPECTED_HASH_REQUIRED", code=2, detail="Field 'expected_before_hashes' object is required.")
+    kw = _onboard_kwargs(lib_dir, body)
+    vers = _verify_onboarding_harnesses(cfg, lib_dir, kw)
+    for ag, ver in vers.items():
+        if not _is_verified_and_switchable(ver):
+            raise AgcBlockedError(
+                "UNVERIFIED_HARNESS", agent=ag, scope="project", status=ver["status"],
+                verification_state="unverified", drift_reasons=ver["drift_reasons"],
+            )
     return apply_onboarding(
         lib_dir, roots, home_dir=cfg.home_dir, confirm=True,
-        expected_before_hashes=body["expected_before_hashes"], **_onboard_kwargs(lib_dir, body),
+        expected_before_hashes=body["expected_before_hashes"], **kw,
     )
 
 

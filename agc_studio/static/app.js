@@ -5,10 +5,11 @@
     overview: "Overview",
     skills: "Skills Library",
     discover: "Discover & Install",
-    workflows: "Workflows & Dependency Graph",
+    workflows: "Workflows & Flowchart",
     governance: "Governance & Settings",
     agents: "Agents Integration Diagnostics",
     history: "History & Integrity Verification",
+    ai: "AI-min & Benchmarks",
   };
 
   const state = {
@@ -26,15 +27,96 @@
     discoverResults: null,
     inspectedSkill: null,
     workflowsData: null,
+    workflowTab: "flowchart",
     selectedWorkflow: null,
     workflowDoc: null,
+    flowchartData: null,
+    selectedFlowNodeId: null,
+    designerOpen: false,
+    designerIsNew: true,
+    designerDraft: null,
+    designerBaseSha: null,
+    designerValidation: null,
+    designerDiff: null,
     graphHighlight: null,
     governanceData: null,
+    governanceTab: "overview",
     selectedGovDoc: null,
+    profileData: null,
+    profileDraft: null,
+    profilePreview: null,
+    profilePreviewKey: null,
+    profilePreviewDraft: null,
+    profileStripAck: false,
+    onboardForm: {
+      mode: "preserve",
+      profile_id: "onboarded-profile",
+      docs: "",
+      workflows: "",
+      classification_field: "",
+      allowed_values: "",
+      project_dir: "",
+      harnesses: { antigravity: false, omp: false, codex: false, claude: false },
+      allow_unlicensed: false,
+    },
+    onboardPreview: null,
+    onboardPreviewKey: null,
+    onboardPreviewPayload: null,
     agentsData: null,
+    adapterScope: "project",
+    adapterProjectDir: "",
+    adapterPreviews: {},
+    adapterBackups: {},
     historyData: null,
     lastVerifyResult: null,
+    aiForm: {
+      task: "extract-workflow",
+      backend: "omp",
+      model: "default",
+      endpoint: "",
+      target: "",
+      inputs: "",
+      report: "",
+      ai_opt_in: false,
+    },
+    aiPlan: null,
+    aiProposalResult: null,
+    aiProposalJson: "",
+    aiValidation: null,
+    abBaselineJson: "",
+    abCandidateJson: "",
+    abCasesJson: "",
+    abResult: null,
+    abError: null,
   };
+
+  function splitCsv(t) { return String(t || "").split(",").map((s) => s.trim()).filter(Boolean); }
+  function splitLines(t) { return String(t || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean); }
+  function bindBtn(label, cls, fn, disabled) {
+    const b = el("button", { className: cls, type: "button", disabled: Boolean(disabled), text: label });
+    if (fn) b.addEventListener("click", fn);
+    return b;
+  }
+  function field(label, ctrl) {
+    return el("label", { className: "field-stack" }, [el("span", { text: label }), ctrl]);
+  }
+  function makeInput(val, placeholder, type) {
+    const inp = el("input", { type: type || "text", placeholder: placeholder || "" });
+    inp.value = val === undefined || val === null ? "" : String(val);
+    return inp;
+  }
+  function makeSelect(options, val) {
+    const s = el("select", null, options.map((o) => el("option", { value: o, text: o })));
+    s.value = val || options[0] || "";
+    return s;
+  }
+  function moduleCtx() {
+    return {
+      el, clear, svgEl, pill, apiGet, apiPost, openModal, closeModal,
+      showAlert, handleError, state, rerender: renderCurrentView, refreshAll, selectWorkflow,
+      ui: { splitCsv, splitLines, bindBtn, field, makeInput, makeSelect },
+    };
+  }
 
   function csrfToken() {
     const meta = document.querySelector('meta[name="agc-csrf"]');
@@ -126,8 +208,10 @@
     return data;
   }
 
-  function openModal(title, bodyNode, actions) {
+  function openModal(title, bodyNode, actions, wide) {
     const backdrop = document.getElementById("modal-backdrop");
+    const card = backdrop.querySelector(".modal-card");
+    if (card) card.classList.toggle("modal-wide", Boolean(wide));
     document.getElementById("modal-title").textContent = title;
     const body = document.getElementById("modal-body");
     const act = document.getElementById("modal-actions");
@@ -203,7 +287,21 @@
             return;
           }
         } else if (view === "governance") {
-          state.governanceData = await apiGet("/api/governance");
+          const [govResp, profResp, agResp] = await Promise.all([
+            apiGet("/api/governance"),
+            apiGet("/api/profile").catch(() => null),
+            apiGet("/api/agents").catch(() => null),
+          ]);
+          state.governanceData = govResp;
+          if (agResp) state.agentsData = agResp;
+          if (profResp) {
+            state.profileData = profResp;
+            state.profileDraft = null;
+            state.profilePreview = null;
+            state.profilePreviewKey = null;
+            state.profilePreviewDraft = null;
+            state.profileStripAck = false;
+          }
           const docs = state.governanceData.documents || [];
           const firstDoc = docs.find((d) => d.exists);
           if (!state.selectedGovDoc && firstDoc) {
@@ -214,6 +312,9 @@
           state.agentsData = await apiGet("/api/agents");
         } else if (view === "history") {
           state.historyData = await apiGet("/api/history");
+        } else if (view === "ai") {
+          renderAi();
+          return;
         }
       }
       renderCurrentView();
@@ -246,6 +347,7 @@
     else if (state.view === "governance") renderGovernance();
     else if (state.view === "agents") renderAgents();
     else if (state.view === "history") renderHistory();
+    else if (state.view === "ai") renderAi();
   }
 
   function renderOverview() {
@@ -722,8 +824,18 @@
 
   async function selectWorkflow(name) {
     state.selectedWorkflow = name;
+    state.selectedFlowNodeId = null;
+    state.designerOpen = false;
     try {
-      state.workflowDoc = await apiGet("/api/workflows/" + encodeURIComponent(name) + "/doc");
+      const [docResp, fcResp] = await Promise.all([
+        apiGet("/api/workflows/" + encodeURIComponent(name) + "/doc"),
+        apiGet("/api/workflows/" + encodeURIComponent(name) + "/flowchart").catch((err) => {
+          handleError("Failed to load workflow flowchart", err);
+          return null;
+        }),
+      ]);
+      state.workflowDoc = docResp;
+      state.flowchartData = fcResp;
       renderWorkflows();
     } catch (err) { handleError("Failed to read workflow doc", err); }
   }
@@ -790,16 +902,20 @@
     const data = state.workflowsData;
     if (!data) return;
 
-    root.appendChild(el("div", { className: "banner banner-info small" }, [
-      el("strong", { text: "Read-Only Governance Visualization: " }),
-      (data.mode_note || ((data.graph && data.graph.note) + " Solid blue = required_skills; dashed gray = optional_skills; dotted amber = skill requires.")),
-    ]));
+    const tabs = el("div", { className: "subtabs" }, [
+      el("button", { className: "subtab-btn" + (state.workflowTab === "flowchart" ? " active" : ""), type: "button", text: "Stage Flowchart", onClick: () => { state.workflowTab = "flowchart"; renderWorkflows(); } }),
+      el("button", { className: "subtab-btn" + (state.workflowTab === "graph" ? " active" : ""), type: "button", text: "Dependency Graph", onClick: () => { state.workflowTab = "graph"; renderWorkflows(); } }),
+    ]);
+    root.appendChild(tabs);
 
     if (data.governance_mode === "skills_only" && (!data.workflows || data.workflows.length === 0)) {
       root.appendChild(el("div", { className: "card" }, [
         el("h2", { text: "MD & Skills Only Mode" }),
-        el("p", { className: "small muted", text: "Workflow routing is disabled in the active profile. Central skills, lockfile verification, and whitelisted policy docs remain active." }),
+        el("p", { className: "small muted", text: "Workflow routing is disabled in the active profile. Central skills, lockfile verification, and whitelisted policy docs remain active. You may still author a structured_ssot workflow below." }),
       ]));
+      if (window.AGCStudioFlowchart) {
+        window.AGCStudioFlowchart.renderStructuredDesigner(moduleCtx(), root);
+      }
       return;
     }
 
@@ -817,12 +933,18 @@
           el("div", { className: "kv-key", text: "Optional Skills" }), el("span", { text: (wf.optional_skills || []).join(", ") || "None" }),
           el("div", { className: "kv-key", text: "Source Root" }), el("code", { text: wf.source_root + ":" + wf.rel_path }),
         ]),
-        el("button", { className: "btn btn-sm btn-primary", text: "Inspect Workflow SKILL.md", onClick: () => selectWorkflow(wf.name) }),
+        el("button", { className: "btn btn-sm btn-primary", text: sel ? "Selected (Reload)" : "Select Workflow", onClick: () => selectWorkflow(wf.name) }),
       ]);
     }));
     root.appendChild(cards);
 
-    if (data.graph) {
+    if (state.workflowTab === "flowchart" && window.AGCStudioFlowchart) {
+      window.AGCStudioFlowchart.renderFlowchartView(moduleCtx(), root);
+    } else if (data.graph) {
+      root.appendChild(el("div", { className: "banner banner-info small" }, [
+        el("strong", { text: "Read-Only Dependency Graph: " }),
+        (data.mode_note || ((data.graph && data.graph.note) + " Solid blue = required_skills; dashed gray = optional_skills; dotted amber = skill requires.")),
+      ]));
       root.appendChild(el("div", { className: "card" }, [
         el("div", { className: "row-wrap", style: "justify-content:space-between;margin-bottom:8px;" }, [
           el("h2", { text: "Workflow -> Skill Dependency Graph (Click a node to highlight edges)" }),
@@ -851,6 +973,22 @@
   function renderGovernance() {
     const root = document.getElementById("view-governance");
     clear(root);
+
+    root.appendChild(el("div", { className: "subtabs" }, [
+      el("button", { className: "subtab-btn" + (state.governanceTab === "overview" ? " active" : ""), type: "button", text: "Overview & Docs", onClick: () => { state.governanceTab = "overview"; renderGovernance(); } }),
+      el("button", { className: "subtab-btn" + (state.governanceTab === "profile" ? " active" : ""), type: "button", text: "Visual Profile Designer", onClick: () => { state.governanceTab = "profile"; renderGovernance(); } }),
+      el("button", { className: "subtab-btn" + (state.governanceTab === "onboarding" ? " active" : ""), type: "button", text: "Basic Onboarding", onClick: () => { state.governanceTab = "onboarding"; renderGovernance(); } }),
+    ]));
+
+    if (state.governanceTab === "profile" && window.AGCStudioD3) {
+      window.AGCStudioD3.renderProfileDesigner(moduleCtx(), root);
+      return;
+    }
+    if (state.governanceTab === "onboarding" && window.AGCStudioD3) {
+      window.AGCStudioD3.renderOnboardingWizard(moduleCtx(), root);
+      return;
+    }
+
     const data = state.governanceData;
     if (!data) return;
 
@@ -894,70 +1032,20 @@
     root.appendChild(split);
   }
 
-  function agentStatusTone(st) {
-    if (st === "currently_verified") return "ok";
-    if (st === "wiring_verified" || st === "historically_verified" || st === "configured") return "accent";
-    if (st === "detected" || st === "drifted") return "warn";
-    if (st === "incompatible_or_unknown") return "err";
-    return "neutral";
-  }
-
-  function agentStatusLabel(st) {
-    if (st === "currently_verified") return "LIVE VERIFIED";
-    if (st === "wiring_verified") return "WIRING VERIFIED (STATIC)";
-    return String(st || "unknown").toUpperCase();
-  }
-
-  function verificationLevelLabel(ag) {
-    if (ag.status === "currently_verified") return "Live execution attested (advisory)";
-    if (ag.status === "wiring_verified") return "Static wiring only — no live run evidence";
-    if (ag.status === "historically_verified") return "Historical attestation (stale)";
-    return "Unverified";
-  }
-
   function renderAgents() {
     const root = document.getElementById("view-agents");
     clear(root);
-    const data = state.agentsData;
-    if (!data) return;
+    if (window.AGCStudioD3) {
+      window.AGCStudioD3.renderAgentsView(moduleCtx(), root);
+      return;
+    }
+  }
 
-    root.appendChild(el("div", { className: "banner banner-info small", text: "Read-only Agent Integration Diagnostics. Native permissions, Sandbox configs, and Reviewer launch flags are strictly preserved and never mutated by AGC Studio." }));
-
-    const cards = el("div", { className: "grid-cards" }, (data.agents || []).map((ag) => el("div", { className: "card" }, [
-      el("div", { className: "row-wrap", style: "justify-content:space-between;margin-bottom:8px;" }, [
-        el("h2", { text: ag.name }),
-        pill(agentStatusLabel(ag.status), agentStatusTone(ag.status)),
-      ]),
-      el("div", { className: "kv-grid" }, [
-        el("div", { className: "kv-key", text: "Installed / Version" }), el("span", { text: ag.installed ? (ag.version || ag.binary_path) : "Not found on PATH" }),
-        el("div", { className: "kv-key", text: ag.native_entry_label }), el("code", { text: ag.native_entry_path + " [" + ag.native_entry_state.kind + "]" }),
-        el("div", { className: "kv-key", text: "AGC Entry Wired" }), pill(ag.agc_wired ? "Yes" : "No", ag.agc_wired ? "ok" : "warn"),
-        el("div", { className: "kv-key", text: "CLI Path" }), el("code", { text: ag.cli_path + (ag.cli_executable ? " (executable)" : (ag.cli_exists ? " (not executable)" : " (missing)")) }),
-        el("div", { className: "kv-key", text: "Verification Level" }), el("span", { text: verificationLevelLabel(ag) }),
-        el("div", { className: "kv-key", text: "Live Execution Evidence" }), el("code", { text: ag.evidence_ref || "None recorded" }),
-        el("div", { className: "kv-key", text: "Integration Skill" }), el("code", { text: ag.integration_skill_path }),
-        el("div", { className: "kv-key", text: "Central Library" }), el("code", { text: ag.central_library_path }),
-      ]),
-      el("h3", { text: "Reference / Historical Baseline Notes", style: "margin-top:10px;" }),
-      el("ul", { className: "small" }, (ag.verified_capabilities || []).map((x) => el("li", { text: x }))),
-      ...(ag.drift_reasons && ag.drift_reasons.length ? [
-        el("h3", { text: "Drift / Attention Reasons" }),
-        el("ul", { className: "small" }, ag.drift_reasons.map((x) => el("li", { text: x }))),
-      ] : []),
-      ...(ag.conflicts && ag.conflicts.length ? [
-        el("h3", { text: "Native Conflicts" }),
-        el("ul", { className: "small" }, ag.conflicts.map((c) => el("li", { text: (c.code || "CONFLICT") + ": " + (c.detail || c.path || "") }))),
-      ] : []),
-      el("h3", { text: "Unverified / Pending" }),
-      el("ul", { className: "small muted" }, (ag.unverified_capabilities || []).map((x) => el("li", { text: x }))),
-      el("h3", { text: "Normal Agent vs. Read-Only Reviewer" }),
-      el("div", { className: "small" }, [
-        el("div", null, [el("strong", { text: "Normal: " }), ag.normal_vs_reviewer.normal_agent]),
-        el("div", null, [el("strong", { text: "Reviewer: " }), ag.normal_vs_reviewer.reviewer]),
-      ]),
-      el("p", { className: "small muted", style: "margin-top:8px;border-top:1px solid var(--border);padding-top:8px;", text: ag.permission_guidance }),
-    ])));
-    root.appendChild(cards);
+  function renderAi() {
+    const root = document.getElementById("view-ai");
+    if (window.AGCStudioAI) {
+      window.AGCStudioAI.renderAiView(moduleCtx(), root);
+    }
   }
 
   function renderHistory() {
