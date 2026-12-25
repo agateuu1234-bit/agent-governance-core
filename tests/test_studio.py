@@ -816,6 +816,358 @@ class StudioAcceptanceTests(unittest.TestCase):
         finally:
             shutil.rmtree(ext_sneaky)
 
+    def test_07_static_assets_csp_path_traversal_and_xss_audit(self) -> None:
+        from agc_studio.server import CSP_HEADER
+
+        expected_assets = {
+            "/": "text/html",
+            "/styles.css": "text/css",
+            "/app.js": "application/javascript",
+            "/flowchart.js": "application/javascript",
+            "/d3_views.js": "application/javascript",
+            "/ai_views.js": "application/javascript",
+        }
+        for path, mime_prefix in expected_assets.items():
+            st, hdrs, body = self._raw_request("GET", path, headers={"Cookie": self.cookie})
+            self.assertEqual(st, 200, msg=path)
+            self.assertTrue((hdrs.get("Content-Type") or "").startswith(mime_prefix), msg=f"{path}: {hdrs.get('Content-Type')}")
+            self.assertEqual(hdrs.get("Content-Security-Policy"), CSP_HEADER, msg=path)
+            self.assertEqual(hdrs.get("X-Content-Type-Options"), "nosniff", msg=path)
+            self.assertGreater(len(body), 0, msg=path)
+
+        for new_js in ("/flowchart.js", "/d3_views.js", "/ai_views.js"):
+            st_unauth, _, _ = self._raw_request("GET", new_js)
+            self.assertEqual(st_unauth, 401, msg=new_js)
+
+        for bad_path in ("/../server.py", "/%2e%2e/server.py", "/server.py", "/unknown.js"):
+            st_bad, _, _ = self._raw_request("GET", bad_path, headers={"Cookie": self.cookie})
+            self.assertEqual(st_bad, 404, msg=bad_path)
+
+        static_dir = REPO_ROOT / "agc_studio" / "static"
+        html = (static_dir / "index.html").read_text(encoding="utf-8")
+        self.assertIn('data-view="ai"', html)
+        self.assertIn('id="view-ai"', html)
+        idx_fc = html.index('src="/flowchart.js"')
+        idx_d3 = html.index('src="/d3_views.js"')
+        idx_ai = html.index('src="/ai_views.js"')
+        idx_app = html.index('src="/app.js"')
+        self.assertTrue(idx_fc < idx_app and idx_d3 < idx_app and idx_ai < idx_app)
+
+        # Static XSS / CSP safety audit across every static file.
+        forbidden_tokens = ("innerHTML", "outerHTML", "insertAdjacentHTML", "eval(", "new Function(")
+        for fp in sorted(static_dir.iterdir()):
+            if not fp.is_file():
+                continue
+            txt = fp.read_text(encoding="utf-8")
+            for tok in forbidden_tokens:
+                self.assertNotIn(tok, txt, msg=f"Forbidden token {tok!r} in {fp.name}")
+            if fp.suffix == ".html":
+                inline_scripts = re.findall(r"<script\b[^>]*>(.*?)</script>", txt, flags=re.I | re.S)
+                for body_txt in inline_scripts:
+                    self.assertEqual(body_txt.strip(), "", msg=f"Inline <script> body found in {fp.name}")
+                self.assertIsNone(re.search(r"<[^>]+\bon[a-z]+\s*=", txt, flags=re.I), msg=f"Inline on*= handler in {fp.name}")
+
+        # Modularity line budget for new static JS files.
+        for name in ("flowchart.js", "d3_views.js", "ai_views.js"):
+            line_count = len((static_dir / name).read_text(encoding="utf-8").splitlines())
+            self.assertLessEqual(line_count, 350, msg=f"{name} has {line_count} lines (> 350)")
+
+    def test_08_studio_v1_ui_backing_endpoints_e2e(self) -> None:
+        # 1. Workflows flowchart + validate + render-diff + save (+ read-only derived guard).
+        _, wfs = self._api("GET", "/api/workflows")
+        derived_name = wfs["workflows"][0]["name"]
+        st_fc, fc = self._api("GET", f"/api/workflows/{derived_name}/flowchart")
+        self.assertEqual(st_fc, 200, fc)
+        self.assertEqual(fc["authority_mode"], "derived_from_markdown")
+        self.assertIn("validation", fc)
+
+        candidate_graph = {
+            "schema": "agc-workflow-graph/v1",
+            "workflow_id": "studio-e2e-wf",
+            "name": "Studio E2E Workflow",
+            "description": "End-to-end structured workflow",
+            "version": "0.1.0",
+            "kind": "domain-workflow",
+            "domains": ["general"],
+            "work_classes": ["development"],
+            "authority_mode": "structured_ssot",
+            "lossless_editable": True,
+            "non_overridable": False,
+            "required_gates": [],
+            "required_harnesses": [],
+            "required_tools": [],
+            "policy_refs": [],
+            "nodes": [
+                {"id": "start", "type": "start", "role": "execution", "label": "Start", "non_overridable": False, "policy_refs": [], "required_tools": [], "required_harnesses": [], "provenance": "explicit"},
+                {"id": "done", "type": "end", "role": "execution", "label": "Done", "outcome": "complete", "non_overridable": False, "policy_refs": [], "required_tools": [], "required_harnesses": [], "provenance": "explicit"},
+            ],
+            "edges": [{"from": "start", "to": "done", "kind": "sequence", "bounded": False}],
+            "undefined_branches": [],
+            "parse_warnings": [],
+        }
+        st_val, val = self._api("POST", "/api/workflows/validate", {"graph": candidate_graph})
+        self.assertEqual(st_val, 200, val)
+        self.assertTrue(val["validation"]["valid"], val["validation"])
+        st_diff, diff_res = self._api("POST", "/api/workflows/render-diff", {"graph": candidate_graph, "register_in_catalog": True})
+        self.assertEqual(st_diff, 200, diff_res)
+        self.assertIn("rendered_markdown", diff_res)
+        st_save, saved = self._api("POST", "/api/workflows/save", {"graph": candidate_graph, "register_in_catalog": True})
+        self.assertEqual(st_save, 200, saved)
+        self.assertEqual(saved["status"], "SAVED")
+
+        ro_graph = dict(candidate_graph, workflow_id=derived_name)
+        st_ro, ro_err = self._api("POST", "/api/workflows/save", {"graph": ro_graph, "register_in_catalog": True})
+        self.assertEqual(st_ro, 409, ro_err)
+        self.assertEqual(ro_err["reason"], "READ_ONLY_DERIVED_WORKFLOW")
+
+        # 2. Profile GET / preview / apply (+ strip-warning 409 guard) + Onboarding preview.
+        st_pg, pg = self._api("GET", "/api/profile")
+        self.assertEqual(st_pg, 200, pg)
+        (self.lib / "POLICY.md").write_text("# Policy\n", encoding="utf-8")
+        prof_v1 = {
+            "schema": "agc-profile/v1",
+            "profile_id": "studio-e2e",
+            "mode": "workflow",
+            "fail_closed": True,
+            "routes": [{"id": "default", "when": {"default": True}, "workflows": ["studio-e2e-wf"], "required_skills": [], "optional_skills": []}],
+            "policy_docs": [{"id": "pol-1", "label": "Policy", "source_root": "library", "rel_path": "POLICY.md", "required": True}],
+        }
+        st_pp, pp = self._api("POST", "/api/profile/preview", {"profile": prof_v1})
+        self.assertEqual(st_pp, 200, pp)
+        self.assertTrue(pp["can_apply"], pp)
+        st_pa, pa = self._api("POST", "/api/profile/apply", {"profile": prof_v1, "expected_before_sha256": pp["before_sha256"], "confirm_strip_warnings": False})
+        self.assertEqual(st_pa, 200, pa)
+        prof_stripped = dict(prof_v1, policy_docs=[])
+        st_ps, ps = self._api("POST", "/api/profile/preview", {"profile": prof_stripped})
+        self.assertEqual(st_ps, 200, ps)
+        self.assertTrue(ps["requires_strip_confirmation"])
+        st_blk, blk = self._api("POST", "/api/profile/apply", {"profile": prof_stripped, "expected_before_sha256": ps["before_sha256"], "confirm_strip_warnings": False})
+        self.assertEqual(st_blk, 409, blk)
+        self.assertEqual(blk["reason"], "NON_OVERRIDABLE_STRIP_CONFIRMATION_REQUIRED")
+
+        st_onb, onb = self._api("POST", "/api/onboard/preview", {"mode": "preserve", "docs": [str(self.lib / "POLICY.md")]})
+        self.assertEqual(st_onb, 200, onb)
+        self.assertIn("catalog_diff", onb)
+        self.assertIn("before_hashes", onb)
+
+        # 3. Agents + verified-only switch (claude preview includes precedence_chain; deploy blocked).
+        st_ag, ag = self._api("GET", "/api/agents")
+        self.assertEqual(st_ag, 200, ag)
+        self.assertEqual(len(ag["agents"]), 4)
+        proj = self.tmp / "proj"
+        proj.mkdir()
+        st_apv, apv = self._api("POST", "/api/adapters/switch", {"agent": "claude", "action": "preview", "scope": "project", "project_dir": str(proj)})
+        self.assertEqual(st_apv, 200, apv)
+        self.assertIn("precedence_chain", apv)
+        self.assertIsInstance(apv["precedence_chain"], list)
+        self.assertFalse(apv["one_click_switch_allowed"])
+        st_adp, adp = self._api("POST", "/api/adapters/switch", {"agent": "claude", "action": "deploy", "scope": "project", "project_dir": str(proj), "expected_before_sha256": apv["before_sha256"]})
+        self.assertEqual(st_adp, 403, adp)
+        self.assertEqual(adp["reason"], "UNVERIFIED_HARNESS")
+
+        # 4. AI-min plan / opt-in guard / validate-proposal / benchmark compare.
+        st_plan, plan_res = self._api("POST", "/api/ai/plan", {"task": "extract-workflow", "source": str(self.lib / "POLICY.md"), "inputs": [str(self.lib / "POLICY.md")], "backend": "omp", "model": "default", "ai_opt_in": False})
+        self.assertEqual(st_plan, 200, plan_res)
+        self.assertIn("plan_digest", plan_res)
+        st_prop, prop_err = self._api("POST", "/api/ai/propose", {"task": "extract-workflow", "source": str(self.lib / "POLICY.md"), "ai_opt_in": False})
+        self.assertEqual(st_prop, 403, prop_err)
+        self.assertEqual(prop_err["reason"], "AI_OPT_IN_REQUIRED")
+        st_vp, vp = self._api("POST", "/api/ai/validate-proposal", {"proposal": {"target_path": str(self.lib / "POLICY.md"), "expected_before_sha256": None, "proposed_content": "# Updated\n"}})
+        self.assertEqual(st_vp, 200, vp)
+        self.assertFalse(vp["valid"])
+        self.assertEqual(vp["errors"][0]["code"], "STALE_TARGET")
+
+        ctrl = {"harness": "omp", "model": "m1", "effort": "low", "sandbox": "read-only"}
+        case_base = {"case_id": "c1", "prompt": "Check", "input_digest": "d1", "expected_checks": ["t1"]}
+        run_b = {"control_env": ctrl, "cases": [{**case_base, "counts": {"E": 0, "M": 1, "U": 0, "NA": 0, "AU": 0}, "input_tokens": 100, "output_tokens": 20, "total_tokens": 120, "tool_calls": 1, "ai_calls": 1}]}
+        run_c = {"control_env": ctrl, "cases": [{**case_base, "counts": {"E": 1, "M": 0, "U": 0, "NA": 0, "AU": 0}, "input_tokens": 80, "output_tokens": 15, "total_tokens": 95, "tool_calls": 1, "ai_calls": 1}]}
+        st_ab, ab = self._api("POST", "/api/benchmark/compare", {"baseline": run_b, "candidate": run_c})
+        self.assertEqual(st_ab, 200, ab)
+        self.assertEqual(ab["status_deltas"]["E"], 1)
+        run_bad = {"control_env": {**ctrl, "model": "m2"}, "cases": run_c["cases"]}
+        st_ab_err, ab_err = self._api("POST", "/api/benchmark/compare", {"baseline": run_b, "candidate": run_bad})
+        self.assertEqual(st_ab_err, 422, ab_err)
+        self.assertEqual(ab_err["reason"], "AB_CONTROL_MISMATCH")
+
+    def test_09_frontend_js_dom_shim_smoke(self) -> None:
+        node_bin = shutil.which("node")
+        self.assertIsNotNone(node_bin, "node is required for frontend DOM-shim smoke tests")
+        static_dir = REPO_ROOT / "agc_studio" / "static"
+        script = r"""
+const assert = require("assert");
+const fs = require("fs");
+const path = require("path");
+const vm = require("vm");
+const staticDir = process.argv[1];
+
+class FakeNode {
+  constructor(tag, ns) {
+    this.tagName = tag; this.ns = ns || null; this.attrs = {}; this.children = [];
+    this.listeners = {}; this.className = ""; this.textContent = ""; this.value = "";
+    this.checked = false; this.disabled = false; this.style = {};
+  }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return this.attrs[k] || null; }
+  appendChild(c) { if (c) this.children.push(c); return c; }
+  removeChild(c) { this.children = this.children.filter((x) => x !== c); }
+  get firstChild() { return this.children[0] || null; }
+  addEventListener(t, fn) { (this.listeners[t] = this.listeners[t] || []).push(fn); }
+  dispatch(t) { return Promise.all((this.listeners[t] || []).map((fn) => fn({ target: this }))); }
+}
+function findAll(node, pred, out = []) {
+  if (!node || typeof node !== "object") return out;
+  if (pred(node)) out.push(node);
+  (node.children || []).forEach((c) => findAll(c, pred, out));
+  return out;
+}
+function createEl(tag, attrs, children) {
+  const n = new FakeNode(tag);
+  if (attrs) Object.keys(attrs).forEach((k) => {
+    const v = attrs[k]; if (v === undefined || v === null) return;
+    if (k === "className") n.className = v;
+    else if (k === "text") n.textContent = String(v);
+    else if (k === "disabled" || k === "checked") n[k] = Boolean(v);
+    else if (k.startsWith("on") && typeof v === "function") n.addEventListener(k.slice(2).toLowerCase(), v);
+    else n.setAttribute(k, String(v));
+  });
+  if (children !== undefined) (Array.isArray(children) ? children : [children]).forEach((c) => {
+    if (c === undefined || c === null) return;
+    if (typeof c === "string" || typeof c === "number") n.appendChild(Object.assign(new FakeNode("#text"), { textContent: String(c) }));
+    else n.appendChild(c);
+  });
+  return n;
+}
+const svgEl = (tag, attrs) => { const n = new FakeNode(tag, "svg"); if (attrs) Object.keys(attrs).forEach((k) => n.setAttribute(k, String(attrs[k]))); return n; };
+const windowObj = {};
+const ctxVm = vm.createContext({ window: windowObj, document: { createElement: (t) => new FakeNode(t), createElementNS: (ns, t) => new FakeNode(t, ns), createTextNode: (t) => Object.assign(new FakeNode("#text"), { textContent: String(t) }) }, console });
+for (const file of ["flowchart.js", "d3_views.js", "ai_views.js"]) {
+  vm.runInContext(fs.readFileSync(path.join(staticDir, file), "utf8"), ctxVm, { filename: file });
+}
+const calls = [];
+let modalActions = [];
+const state = {
+  workflowTab: "flowchart", flowchartData: null, selectedFlowNodeId: null,
+  designerOpen: false, designerIsNew: true, designerDraft: null, designerBaseSha: null, designerValidation: null, designerDiff: null,
+  profileData: null, profileDraft: null, profilePreview: null, profileStripAck: false,
+  onboardForm: { mode: "preserve", profile_id: "p1", docs: "/lib/POLICY.md", workflows: "", classification_field: "", allowed_values: "", project_dir: "", harnesses: { antigravity: false, omp: false, codex: false, claude: false }, allow_unlicensed: false },
+  onboardPreview: null, agentsData: null, adapterScope: "project", adapterProjectDir: "/proj", adapterPreviews: {}, adapterBackups: {},
+  aiForm: { task: "extract-workflow", backend: "omp", model: "default", endpoint: "", target: "", inputs: "/lib/POLICY.md", report: "", ai_opt_in: false },
+  aiPlan: null, aiProposalResult: null, aiProposalJson: "", aiValidation: null,
+  abBaselineJson: "", abCandidateJson: "", abCasesJson: "", abResult: null, abError: null,
+};
+const ui = {
+  splitCsv: (t) => String(t || "").split(",").map((s) => s.trim()).filter(Boolean),
+  splitLines: (t) => String(t || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean),
+  bindBtn: (label, cls, fn, disabled) => { const b = createEl("button", { className: cls, text: label, disabled: Boolean(disabled) }); if (fn) b.addEventListener("click", fn); return b; },
+  field: (label, ctrl) => createEl("label", { className: "field-stack" }, [createEl("span", { text: label }), ctrl]),
+  makeInput: (val, ph, type) => { const i = createEl("input", { type: type || "text", placeholder: ph || "" }); i.value = val == null ? "" : String(val); return i; },
+  makeSelect: (opts, val) => { const s = createEl("select", null, opts.map((o) => createEl("option", { value: o, text: o }))); s.value = val || opts[0]; return s; },
+};
+let nextPost = async (url, body) => ({ status: "OK" });
+const ctx = {
+  el: createEl, clear: (n) => { n.children = []; }, svgEl, pill: (t, tone) => createEl("span", { className: "pill pill-" + tone, text: t }),
+  apiGet: async (u) => { calls.push(["GET", u]); return { workflows: [], agents: [], documents: [] }; },
+  apiPost: async (u, b) => { calls.push(["POST", u, b]); return nextPost(u, b); },
+  openModal: (t, b, actions) => { modalActions = actions; }, closeModal: () => {},
+  showAlert: () => {}, handleError: () => {}, state, rerender: () => {}, refreshAll: async () => {}, selectWorkflow: async () => {}, ui,
+};
+
+(async () => {
+  // (a) Flowchart SVG synthetic policy_ref badge + exclusion from serialized graph + save freshness.
+  const fcGraph = {
+    schema: "agc-workflow-graph/v1", workflow_id: "wf-a", authority_mode: "structured_ssot", lossless_editable: true,
+    source_path: "/lib/workflows/wf-a/workflow.graph.json", source_sha256: "abc123",
+    nodes: [
+      { id: "s1", type: "stage", role: "execution", label: "Build", policy_refs: ["pol-sec"], non_overridable: false, required_tools: [], required_harnesses: [], provenance: "explicit" },
+      { id: "g1", type: "review_gate", role: "execution", label: "Review", max_rounds: 3, non_overridable: true, policy_refs: [], required_tools: [], required_harnesses: [], provenance: "explicit" },
+    ],
+    edges: [{ from: "s1", to: "g1", kind: "sequence", bounded: false }], undefined_branches: [], parse_warnings: [],
+  };
+  const ser = windowObj.AGCStudioFlowchart.serializeWorkflowDraft({ ...fcGraph, nodes: [...fcGraph.nodes, { id: "bad", type: "policy_ref", label: "Bad" }] });
+  assert(!ser.nodes.some((n) => n.type === "policy_ref"), "synthetic policy_ref leaked into serialized graph");
+  state.flowchartData = { workflow_id: "wf-a", authority_mode: "structured_ssot", lossless_editable: true, stale: false, flowchart: fcGraph, validation: { status: "VALID", valid: true, checks_run: ["A"], checks_skipped: [], errors: [], warnings: [] } };
+  const fcRoot = new FakeNode("section");
+  windowObj.AGCStudioFlowchart.renderFlowchartView(ctx, fcRoot);
+  assert(findAll(fcRoot, (n) => n.tagName === "text" && n.textContent.includes("Policy: pol-sec")).length === 1);
+  await findAll(fcRoot, (n) => n.tagName === "button" && n.textContent === "Edit Selected Workflow")[0].dispatch("click");
+  const fcEditRoot = new FakeNode("section");
+  windowObj.AGCStudioFlowchart.renderFlowchartView(ctx, fcEditRoot);
+  nextPost = async () => ({ status: "SAVED", workflow_id: "wf-a", source_sha256: "def456", paths: {} });
+  await findAll(fcEditRoot, (n) => n.tagName === "button" && n.textContent === "Confirm & Save")[0].dispatch("click");
+  await modalActions.find((b) => b.textContent === "Save Workflow").dispatch("click");
+  const saveCall = calls.find((c) => c[1] === "/api/workflows/save");
+  assert(saveCall && saveCall[2].register_in_catalog === true && saveCall[2].expected_source_sha256 === "abc123", "save freshness mismatch");
+
+  // (b) Profile serializer omits disallowed empty keys & strip confirmation gates apply.
+  const profSer = windowObj.AGCStudioD3.serializeProfileDraft({ profile_id: "p", mode: "skills_only", classification: { field: "", allowed_values: [] }, routes: [], policy_docs: [] });
+  assert(!("classification" in profSer) && !("routes" in profSer) && !("policy_docs" in profSer));
+  state.profileData = { exists: true, sha256: "p0", profile: { schema: "agc-profile/v1", profile_id: "p", mode: "workflow", routes: [{ id: "d", when: { default: true }, workflows: ["wf-a"], required_skills: [], optional_skills: [] }], policy_docs: [] }, catalog_workflows: ["wf-a"], catalog_skills: [] };
+  state.profilePreview = { can_apply: true, requires_strip_confirmation: true, strip_warnings: [{ kind: "bound_workflow_removed", id: "wf-a" }], before_sha256: "p0", unified_diff: "--- a\n+++ b\n" };
+  state.profileStripAck = false;
+  const pRoot1 = new FakeNode("section");
+  windowObj.AGCStudioD3.renderProfileDesigner(ctx, pRoot1);
+  assert(findAll(pRoot1, (n) => n.tagName === "button" && n.textContent === "Confirm & Apply")[0].disabled === true);
+  state.profileStripAck = true;
+  const pRoot2 = new FakeNode("section");
+  windowObj.AGCStudioD3.renderProfileDesigner(ctx, pRoot2);
+  assert(findAll(pRoot2, (n) => n.tagName === "button" && n.textContent === "Confirm & Apply")[0].disabled === false);
+
+  // (c) Onboarding apply binds expected_before_hashes.
+  state.onboardPreview = { mode: "preserve", can_apply: true, before_hashes: { "catalog.json": "h1" }, blocking_issues: [], workflow_checks: [] };
+  const oRoot = new FakeNode("section");
+  windowObj.AGCStudioD3.renderOnboardingWizard(ctx, oRoot);
+  nextPost = async () => ({ status: "APPLIED", mode: "preserve", backup_id: "b1" });
+  await findAll(oRoot, (n) => n.tagName === "button" && n.textContent === "Confirm & Apply")[0].dispatch("click");
+  const onbCall = calls.find((c) => c[1] === "/api/onboard/apply");
+  assert(onbCall && onbCall[2].expected_before_hashes["catalog.json"] === "h1");
+
+  // (d) Adapter deploy disabled when unverified + backupKey scoping + deploy hash/first_takeover + precedence_chain render.
+  assert(windowObj.AGCStudioD3.backupKey("codex", "project", "/a") !== windowObj.AGCStudioD3.backupKey("codex", "project", "/b"));
+  assert(windowObj.AGCStudioD3.backupKey("codex", "global", "/a") === "codex::global::");
+  state.agentsData = { agents: [
+    { id: "claude", name: "Claude Code", installed: true, status: "configured", verification_state: "unverified", one_click_switch_allowed: false, native_entry_label: "CLAUDE.md", native_entry_path: "/p/CLAUDE.md", conflicts: [], drift_reasons: [] },
+    { id: "codex", name: "Codex CLI", installed: true, status: "currently_verified", verification_state: "verified", one_click_switch_allowed: true, native_entry_label: "AGENTS.md", native_entry_path: "/p/AGENTS.md", conflicts: [], drift_reasons: [] },
+  ] };
+  state.adapterPreviews[windowObj.AGCStudioD3.backupKey("codex", "project", "/proj")] = { projected_bytes: 100, byte_limit: 4096, is_first_takeover: true, before_sha256: "cx0", precedence_chain: ["project", "global"], unified_diff: "+line" };
+  const aRoot = new FakeNode("section");
+  windowObj.AGCStudioD3.renderAgentsView(ctx, aRoot);
+  const deployBtns = findAll(aRoot, (n) => n.tagName === "button" && n.textContent === "One-Click Deploy");
+  assert(deployBtns[0].disabled === true && deployBtns[1].disabled === false);
+  assert(findAll(aRoot, (n) => n.textContent.includes("project > global")).length === 1);
+  nextPost = async (u, b) => (b.action === "preview" ? { target_path: "/p/AGENTS.md", before_sha256: "cx0", is_first_takeover: true, unified_diff: "+x", precedence_chain: ["project"] } : { status: "DEPLOYED", backup_id: "bk1", target_path: "/p/AGENTS.md" });
+  await deployBtns[1].dispatch("click");
+  await modalActions.find((b) => b.textContent === "Confirm Deploy").dispatch("click");
+  const depCall = calls.find((c) => c[1] === "/api/adapters/switch" && c[2].action === "deploy");
+  assert(depCall && depCall[2].expected_before_sha256 === "cx0" && "confirm_first_takeover" in depCall[2]);
+
+  // (e) AI opt-in default OFF gating, aligned plan->propose digest binding, benchmark error banner.
+  const built = windowObj.AGCStudioAI.buildAiPayloads({ task: "extract-workflow", backend: "omp", model: "default", inputs: "/lib/a.md", ai_opt_in: false });
+  assert(built.plan.source === "/lib/a.md" && built.propose.source === "/lib/a.md" && built.plan.ai_opt_in === false && built.propose.ai_opt_in === true);
+  const aiRoot1 = new FakeNode("section");
+  windowObj.AGCStudioAI.renderAiView(ctx, aiRoot1);
+  assert(findAll(aiRoot1, (n) => n.tagName === "button" && n.textContent === "Generate Diff Proposal")[0].disabled === true);
+  state.aiForm.ai_opt_in = true;
+  state.aiPlan = { plan_digest: "pd-999", input_files: ["/lib/a.md"], total_bytes: 10, prompt_bytes: 20, estimated_input_tokens: 5, quota_impact: "unknown", cache_hit: false, ai_calls_needed: 1, cache_key: "ck1" };
+  const fx = windowObj.AGCStudioAI.sampleAbFixture();
+  state.abBaselineJson = JSON.stringify(fx.baseline);
+  state.abCandidateJson = JSON.stringify({ ...fx.candidate, control_env: { ...fx.candidate.control_env, model: "other" } });
+  const aiRoot2 = new FakeNode("section");
+  windowObj.AGCStudioAI.renderAiView(ctx, aiRoot2);
+  nextPost = async (u) => { if (u === "/api/benchmark/compare") throw { status: "BLOCKED", reason: "AB_CONTROL_MISMATCH" }; return { status: "OK" }; };
+  await findAll(aiRoot2, (n) => n.tagName === "button" && n.textContent === "Generate Diff Proposal")[0].dispatch("click");
+  const propCall = calls.find((c) => c[1] === "/api/ai/propose");
+  assert(propCall && propCall[2].ai_opt_in === true && propCall[2].expected_plan_digest === "pd-999");
+  await findAll(aiRoot2, (n) => n.tagName === "button" && n.textContent === "Compare A/B")[0].dispatch("click");
+  const aiRoot3 = new FakeNode("section");
+  windowObj.AGCStudioAI.renderAiView(ctx, aiRoot3);
+  assert(findAll(aiRoot3, (n) => n.textContent.includes("AB_CONTROL_MISMATCH")).length >= 1);
+  console.log("FRONTEND_SMOKE_OK");
+})().catch((err) => { console.error(err); process.exit(1); });
+"""
+        proc = subprocess.run([node_bin, "-e", script, str(static_dir)], capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, msg=f"stdout={proc.stdout}\nstderr={proc.stderr}")
+        self.assertIn("FRONTEND_SMOKE_OK", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

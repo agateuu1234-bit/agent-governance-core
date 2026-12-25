@@ -143,6 +143,9 @@ def handle_adapter_switch(cfg: Any, lib_dir: Path, body: dict[str, Any]) -> dict
             ag, scope=scope, project_dir=proj, home_dir=home, env=env_map, lib_dir=lib_dir,
             cli_path=def_cli, skill_path=def_skill, profile_path=cfg.profile_path,
         ))
+        pub["precedence_chain"] = locate_adapter(
+            ag, scope=scope, project_dir=proj, home_dir=home, env=env_map
+        )["precedence_chain"]
         pub["verification_state"] = "verified" if ver["status"] == "currently_verified" else "unverified"
         pub["one_click_switch_allowed"] = _is_verified_and_switchable(ver)
         return pub

@@ -65,6 +65,13 @@ from .workflow_api import (
 )
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+STATIC_ASSETS: dict[str, tuple[str, str]] = {
+    "/styles.css": ("styles.css", "text/css; charset=utf-8"),
+    "/app.js": ("app.js", "application/javascript; charset=utf-8"),
+    "/flowchart.js": ("flowchart.js", "application/javascript; charset=utf-8"),
+    "/d3_views.js": ("d3_views.js", "application/javascript; charset=utf-8"),
+    "/ai_views.js": ("ai_views.js", "application/javascript; charset=utf-8"),
+}
 MAX_BODY_BYTES = 64 * 1024
 ALLOWED_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost"})
 MUTATION_ENDPOINTS = frozenset({
@@ -868,11 +875,9 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             if parsed.path in {"/", "/index.html"}:
                 self._serve_index_or_auth(query)
                 return
-            if parsed.path == "/styles.css":
-                self._serve_static("styles.css", "text/css; charset=utf-8")
-                return
-            if parsed.path == "/app.js":
-                self._serve_static("app.js", "application/javascript; charset=utf-8")
+            if parsed.path in STATIC_ASSETS:
+                fname, ctype = STATIC_ASSETS[parsed.path]
+                self._serve_static(fname, ctype)
                 return
             if parsed.path.startswith("/api/"):
                 if not self._is_authenticated(allow_header=True):
