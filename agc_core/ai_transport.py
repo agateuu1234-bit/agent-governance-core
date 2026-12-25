@@ -154,7 +154,11 @@ def audit_jsonl_tool_events(stdout_text: str, *, allowed_tools: frozenset[str], 
             _check_single_tool_event(ev, allowed_tools, roots)
 
 
-def _cleanup_proc(proc: subprocess.Popen[bytes], threads: list[threading.Thread]) -> None:
+def _cleanup_proc(proc: subprocess.Popen[bytes], threads: list[threading.Thread], *, drain_first: bool = False) -> None:
+    if drain_first:
+        # On normal exit, join drain threads through EOF before closing pipes so unread bytes are never dropped.
+        for thr in threads:
+            thr.join(timeout=2)
     if proc.poll() is None:
         proc.kill()
     try:
@@ -167,8 +171,9 @@ def _cleanup_proc(proc: subprocess.Popen[bytes], threads: list[threading.Thread]
                 pipe.close()
             except OSError:
                 pass
-    for thr in threads:
-        thr.join(timeout=2)
+    if not drain_first:
+        for thr in threads:
+            thr.join(timeout=2)
 
 
 def run_subprocess_bounded(argv: list[str], prompt: str, timeout_seconds: float) -> str:
@@ -216,7 +221,7 @@ def run_subprocess_bounded(argv: list[str], prompt: str, timeout_seconds: float)
     except subprocess.TimeoutExpired as exc:
         _cleanup_proc(proc, threads)
         raise AgcBlockedError("AI_OUTPUT_TOO_LARGE", code=1, detail="AI subprocess timed out.") from exc
-    _cleanup_proc(proc, threads)
+    _cleanup_proc(proc, threads, drain_first=not overflow.is_set())
     if overflow.is_set():
         raise AgcBlockedError("AI_OUTPUT_TOO_LARGE", code=1, detail="AI subprocess output exceeded 2 MiB cap.")
     if rc != 0:

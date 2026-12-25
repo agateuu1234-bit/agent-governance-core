@@ -263,6 +263,9 @@ class TestAiMinAdapter(unittest.TestCase):
         with self.assertRaises(AgcBlockedError) as cm_of:
             run_subprocess_bounded([sys.executable, "-c", "import sys; sys.stdout.write('x' * (3 * 1024 * 1024))"], "hi", 5.0)
         self.assertEqual(cm_of.exception.reason, "AI_OUTPUT_TOO_LARGE")
+        # Normal fast exit with ~512 KiB stdout must not truncate unread pipe data.
+        exact_out = run_subprocess_bounded([sys.executable, "-c", "import sys; sys.stdout.write('z' * (512 * 1024))"], "hi", 5.0)
+        self.assertEqual(len(exact_out), 512 * 1024)
 
     def test_prompt_injection_and_bounded_json_parser(self) -> None:
         hostile_doc = {
