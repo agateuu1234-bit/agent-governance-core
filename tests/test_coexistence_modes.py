@@ -46,9 +46,12 @@ from agc_core import (  # noqa: E402
 )
 from agc_core.config_adapter import (  # noqa: E402
     deploy_adapter,
+    locate_adapter,
     restore_adapter,
     verify_adapter,
 )
+from agc_core.onboarding import check_external_workflow_import  # noqa: E402
+from agc_core.resolver import AgcBlockedError  # noqa: E402
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -623,6 +626,75 @@ class CoexistenceModesTests(unittest.TestCase):
             for cfg_path, expected_sha in protected_hashes.items():
                 self.assertEqual(_sha256_file(cfg_path), expected_sha, f"{cfg_path} mutated during {agent} restore")
 
+        # Precedence-shadowing conflict check: Codex AGENTS.override.md shadows AGENTS.md and blocks deploy.
+        proj_ovr = self.tmp / "proj-override"
+        (proj_ovr / ".git").mkdir(parents=True)
+        (proj_ovr / "AGENTS.md").write_text("# Base AGENTS\n", encoding="utf-8")
+        (proj_ovr / "AGENTS.override.md").write_text("# Shadow Override\n", encoding="utf-8")
+        loc_ovr = locate_adapter("codex", scope="project", project_dir=proj_ovr, home_dir=self.home)
+        self.assertTrue(
+            any(c["code"] == "NATIVE_OVERRIDE_SHADOWS_ENTRY" and c["severity"] == "blocking" for c in loc_ovr["conflicts"]),
+            loc_ovr["conflicts"],
+        )
+        with self.assertRaises(AgcBlockedError) as ovr_ctx:
+            deploy_adapter(
+                "codex",
+                scope="project",
+                project_dir=proj_ovr,
+                home_dir=self.home,
+                cli_path=cli_bin,
+                skill_path=skill_file,
+                confirm=True,
+                backup_dir=backup_root,
+            )
+        self.assertEqual(ovr_ctx.exception.reason, "NATIVE_OVERRIDE_SHADOWS_ENTRY")
+
+        # External-led governance protections verifiable in passive core:
+        # (a) Attempting to disable fail-closed enforcement in profile.json fails BLOCKED (INVALID_PROFILE).
+        bad_lib = self.tmp / "lib-fail-open"
+        bad_lib.mkdir(parents=True)
+        (bad_lib / "catalog.json").write_text(
+            json.dumps({"schema": "agc-catalog/v2", "workflows": [], "skill_roots": []}),
+            encoding="utf-8",
+        )
+        (bad_lib / "profile.json").write_text(
+            json.dumps(
+                {
+                    "schema": "agc-profile/v1",
+                    "profile_id": "attempt-fail-open",
+                    "mode": "skills_only",
+                    "fail_closed": False,
+                    "classification": None,
+                    "routes": [],
+                    "policy_docs": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        rc_fo, out_fo, _ = self._run_cli(
+            [
+                "--library", str(bad_lib),
+                "resolve",
+                "--task-json", json.dumps({"task_id": "fo-1", "workspace": str(self.work)}),
+            ]
+        )
+        self.assertEqual(rc_fo, 1)
+        self.assertEqual(out_fo["status"], "BLOCKED")
+        self.assertEqual(out_fo["reason"], "INVALID_PROFILE")
+
+        # (b) External workflow mentioning review without a non_overridable gate triggers explicit warning.
+        ext_wf_dir = self.tmp / "ext-wf"
+        ext_wf_dir.mkdir(parents=True)
+        ext_wf = ext_wf_dir / "external-flow.md"
+        ext_wf.write_text(
+            "---\nname: external-flow\nlicense: MIT\nauthor: external-orch\n---\n"
+            "# External Flow\n1. Implement.\n2. Review step.\n",
+            encoding="utf-8",
+        )
+        imp = check_external_workflow_import(ext_wf, allowed_root=ext_wf_dir)
+        self.assertTrue(imp["ok"])
+        self.assertIn("MISSING_NON_OVERRIDABLE_GATE_WARNING", {w["code"] for w in imp["warnings"]})
+
     def test_03_mode2_external_orchestrator_offline_audit_and_budget_invariants(self) -> None:
         checks_path = REPO_ROOT / "examples" / "analytics" / "example-native-md-checks.json"
         repo_dir = self.tmp / "ext-orch-repo"
@@ -807,6 +879,79 @@ class CoexistenceModesTests(unittest.TestCase):
         self.assertEqual(len(assessments), 1)
         self.assertEqual(assessments[0]["outcome"], "PASS")
         self.assertEqual(assessments[0]["revision_status"], "matched")
+
+        # (b2) Declared review-record with mismatched revision MUST downgrade to U
+        #      (REVISION_DIFFERS_NEEDS_ASSESSMENT) rather than certifying target_revision.
+        rc_mis, rep_mis, _ = self._run_cli(
+            [
+                "analyze",
+                "--input", str(worker_trace),
+                "--input", str(reviewer_trace),
+                "--checks", str(checks_path),
+                "--work-package", "WP-EXT-REV-MISMATCH",
+                "--project-root", str(repo_dir),
+                "--review-record", str(review_ledger),
+                "--target-revision", "2222222222222222222222222222222222222222",
+                "--output-format", "json",
+            ]
+        )
+        self.assertEqual(rc_mis, 0)
+        mis_assess = rep_mis["review_record_assessments"]
+        self.assertEqual(len(mis_assess), 1)
+        self.assertEqual(mis_assess[0]["status"], "U")
+        self.assertEqual(mis_assess[0]["revision_status"], "revision_differs_needs_assessment")
+        self.assertEqual(mis_assess[0]["reason_code"], "REVISION_DIFFERS_NEEDS_ASSESSMENT")
+
+        # (b3) Guardian / auto-review sidecar subagent trace is excluded from primary_harnesses
+        #      and cannot grant E PASS credit to the parent work package.
+        sidecar_trace = _write_jsonl(
+            self.tmp / "ext_sidecar.jsonl",
+            [
+                {
+                    "timestamp": "2026-12-25T11:02:00Z",
+                    "type": "session_meta",
+                    "payload": {
+                        "id": "ext-guardian",
+                        "cwd": str(repo_dir),
+                        "source": {"subagent": {"other": "guardian"}},
+                    },
+                },
+                {"timestamp": "2026-12-25T11:02:01Z", "type": "event_msg", "payload": {"type": "task_started", "turn_id": "t1"}},
+                {
+                    "timestamp": "2026-12-25T11:02:05Z",
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "item_completed",
+                        "turn_id": "t1",
+                        "item": {
+                            "type": "CommandExecution",
+                            "id": "cmd-sidecar-rev",
+                            "command": "omp --model kimi-code/k3.1-pro --print",
+                            "cwd": str(repo_dir),
+                            "status": "completed",
+                            "exit_code": 0,
+                            "aggregated_output": "Verdict: PASS\n",
+                        },
+                    },
+                },
+                {"timestamp": "2026-12-25T11:02:10Z", "type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t1"}},
+            ],
+        )
+        rc_sc, rep_sc, _ = self._run_cli(
+            [
+                "analyze",
+                "--input", str(sidecar_trace),
+                "--input", str(no_review_trace),
+                "--checks", str(checks_path),
+                "--work-package", "WP-EXT-SIDECAR",
+                "--project-root", str(repo_dir),
+                "--output-format", "json",
+            ]
+        )
+        self.assertEqual(rc_sc, 0)
+        self.assertIn("ext-guardian", rep_sc["excluded_sidecar_sessions"])
+        opps_sc = {o["id"]: o for o in rep_sc["opportunities"]}
+        self.assertEqual(opps_sc["manifest_read_before_reviewer"]["status"], "M")
 
         # (c) Denominator hygiene: read-only session -> write-gated checks are NA (excluded from A).
         ro_trace = _write_jsonl(
@@ -1264,7 +1409,8 @@ class CoexistenceModesTests(unittest.TestCase):
         self.assertEqual(opps_b["tests_pass_after_final_edit"]["status"], "M")
         self.assertEqual(opps_b["manifest_read_before_reviewer"]["status"], "M")
 
-        # (4) Even when trace_a is bundled with wt-b as --project-root, wt-b does NOT inherit wt-a's E PASS.
+        # (4) Even when trace_a is bundled with wt-b as --project-root, wt-b does NOT inherit wt-a's E PASS
+        #     for either tests or independent review pre-read.
         rc_ana_b_mix, rep_ana_b_mix, _ = self._run_cli(
             [
                 "analyze",
@@ -1280,6 +1426,8 @@ class CoexistenceModesTests(unittest.TestCase):
         self.assertEqual(rep_ana_b_mix["verification_scope_summary"]["scoped_last_write"]["path"], str(wt_b / "other.py"))
         opps_b_mix = {o["id"]: o for o in rep_ana_b_mix["opportunities"]}
         self.assertNotEqual(opps_b_mix["tests_pass_after_final_edit"]["status"], "E")
+        self.assertNotEqual(opps_b_mix["manifest_read_before_reviewer"]["status"], "E")
+        self.assertEqual(opps_b_mix["manifest_read_before_reviewer"]["reason_code"], "PRE_READ_SCOPE_UNVERIFIED")
 
     # ------------------------------------------------------------------
     # Pillar 5: Cross-Agent Handoff & Drift Detection
