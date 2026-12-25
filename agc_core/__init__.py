@@ -89,6 +89,22 @@ from .trace_adapter import (
     load_trace,
     write_trace,
 )
+from .workflow_checks import ALL_CHECK_CODES, VALIDATION_SCHEMA, validate_workflow_graph
+from .workflow_compiler import preview_structured_workflow_save, save_structured_workflow
+from .workflow_graph import (
+    AUTHORITY_MODES,
+    EDGE_KINDS,
+    NODE_ROLES,
+    NODE_TYPES,
+    WORKFLOW_GRAPH_SCHEMA,
+    canonical_graph_sha256,
+    load_workflow_context,
+    normalize_workflow_graph,
+    resolve_trusted_file,
+    validate_workflow_id,
+)
+from .workflow_parser import load_workflow_flowchart, parse_markdown_workflow
+from .workflow_render import render_workflow_markdown
 from .skills_manager import (
     adopt_skill,
     inspect_skill,
@@ -183,5 +199,23 @@ __all__ = [
     "update_skill",
     "verify_adapter",
     "verify_skills",
+    "ALL_CHECK_CODES",
+    "AUTHORITY_MODES",
+    "EDGE_KINDS",
+    "NODE_ROLES",
+    "NODE_TYPES",
+    "VALIDATION_SCHEMA",
+    "WORKFLOW_GRAPH_SCHEMA",
+    "canonical_graph_sha256",
+    "load_workflow_context",
+    "load_workflow_flowchart",
+    "normalize_workflow_graph",
+    "parse_markdown_workflow",
+    "preview_structured_workflow_save",
+    "render_workflow_markdown",
+    "resolve_trusted_file",
+    "save_structured_workflow",
+    "validate_workflow_graph",
+    "validate_workflow_id",
     "write_trace",
 ]

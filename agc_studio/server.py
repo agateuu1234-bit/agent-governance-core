@@ -43,6 +43,12 @@ from .diagnostics import (
     read_safe_bundle_file,
     read_whitelisted_gov_file,
 )
+from .workflow_api import (
+    handle_get_workflow_flowchart,
+    handle_post_workflow_render_diff,
+    handle_post_workflow_save,
+    handle_post_workflow_validate,
+)
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 MAX_BODY_BYTES = 64 * 1024
@@ -53,6 +59,7 @@ MUTATION_ENDPOINTS = frozenset({
     "/api/skills/update",
     "/api/skills/rollback",
     "/api/skills/uninstall",
+    "/api/workflows/save",
 })
 CSP_HEADER = (
     "default-src 'self'; script-src 'self'; style-src 'self'; "
@@ -118,6 +125,11 @@ STATUS_MAP: dict[str, int] = {
     "NO_MATCHING_ROUTE": 422,
     "MISSING_REQUIRED_POLICY_DOC": 422,
     "CATALOG_PROFILE_SCHEMA_MISMATCH": 409,
+    "READ_ONLY_DERIVED_WORKFLOW": 409,
+    "STALE_GRAPH": 409,
+    "WORKFLOW_VALIDATION_FAILED": 422,
+    "INVALID_WORKFLOW_GRAPH": 422,
+    "INVALID_WORKFLOW_ID": 422,
 }
 
 
@@ -516,6 +528,14 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             })
             return
 
+        if path.startswith("/api/workflows/") and path.endswith("/flowchart"):
+            name = unquote(path[len("/api/workflows/"):-len("/flowchart")]).strip("/")
+            self._send_json(
+                200,
+                handle_get_workflow_flowchart(lib_dir, roots, name, profile_path=cfg.profile_path, query=query),
+            )
+            return
+
         if path.startswith("/api/workflows/") and path.endswith("/doc"):
             name = unquote(path[len("/api/workflows/"):-len("/doc")]).strip("/")
             workflows = load_governance_bundle(lib_dir, roots, profile_path=cfg.profile_path)["workflows"]
@@ -626,6 +646,13 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if path == "/api/workflows/save":
+            self._send_json(
+                200,
+                handle_post_workflow_save(lib_dir, roots, body, profile_path=self.server.config.profile_path),
+            )
+            return
+
     def _handle_post_api(self, path: str) -> None:
         cfg = self.server.config
         lib_dir, roots = resolve_runtime_roots(cfg)
@@ -658,6 +685,20 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/skills/verify":
             code, payload = verify_skills(lib_dir, roots, self._opt_str(body, "skill"))
             self._send_json(200, {"exit_code": code, **payload})
+            return
+
+        if path == "/api/workflows/validate":
+            self._send_json(
+                200,
+                handle_post_workflow_validate(lib_dir, roots, body, profile_path=cfg.profile_path),
+            )
+            return
+
+        if path == "/api/workflows/render-diff":
+            self._send_json(
+                200,
+                handle_post_workflow_render_diff(lib_dir, roots, body, profile_path=cfg.profile_path),
+            )
             return
 
         self._send_json(404, {"status": "BLOCKED", "reason": "UNKNOWN_ENDPOINT", "is_authorization_or_pass": False})
