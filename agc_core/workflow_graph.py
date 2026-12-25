@@ -9,7 +9,7 @@ import re
 import stat
 from typing import Any
 
-from .resolver import AgcBlockedError, load_governance_bundle, resolve_safe_path
+from .resolver import ALL_WF_KINDS, AgcBlockedError, load_governance_bundle, resolve_safe_path
 
 WORKFLOW_GRAPH_SCHEMA = "agc-workflow-graph/v1"
 AUTHORITY_MODES = frozenset({"derived_from_markdown", "structured_ssot"})
@@ -159,7 +159,7 @@ def normalize_workflow_graph(raw: Any) -> dict[str, Any]:
         "name": str(raw.get("name") or wf_id).strip(),
         "description": str(raw.get("description") or "").strip(),
         "version": str(raw.get("version") or "0.1.0").strip(),
-        "kind": str(raw.get("kind") or "workflow").strip(),
+        "kind": _require_enum(str(raw.get("kind") or "workflow").strip(), ALL_WF_KINDS, "workflow kind"),
         "domains": _str_list(raw.get("domains"), "domains"),
         "work_classes": _str_list(raw.get("work_classes"), "work_classes"),
         "authority_mode": auth,

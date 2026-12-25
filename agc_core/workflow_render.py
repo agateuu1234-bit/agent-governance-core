@@ -3,35 +3,38 @@ from __future__ import annotations
 
 from typing import Any
 
+from .resolver import AgcBlockedError
 from .workflow_graph import canonical_graph_sha256, normalize_workflow_graph
 
 
-def _yaml_list(items: list[str]) -> str:
-    return "[" + ", ".join(items) + "]"
+def _yaml_list(items: list[str], field: str = "frontmatter list") -> str:
+    clean: list[str] = []
+    for raw in items:
+        s = str(raw).strip()
+        if any(ch in s for ch in (",", "[", "]", "\n", "\r", "\x00")) or (len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"')):
+            raise AgcBlockedError("INVALID_WORKFLOW_GRAPH", code=2, detail=f"Unsupported list value in '{field}': {s!r}")
+        if s:
+            clean.append(s)
+    return "[" + ", ".join(clean) + "]"
 
 
 def _yaml_scalar(value: str) -> str:
-    clean = value.replace("\n", " ").strip()
-    if any(ch in clean for ch in (":", "#", "[", "]", "{", "}", ",")):
-        escaped = clean.replace('"', '\\"')
-        return f'"{escaped}"'
+    clean = value.replace("\r", " ").replace("\n", " ").replace("\x00", "").strip()
+    if clean in {">", "|", ">-", "|-"} or any(ch in clean for ch in (":", "#", "[", "]", "{", "}", ",")):
+        return '"' + clean.replace('"', '\\"') + '"'
     return clean
 
 
 def _render_frontmatter(graph: dict[str, Any]) -> list[str]:
-    req_skills = list(dict.fromkeys(
-        n["ref_id"] for n in graph["nodes"] if n["type"] == "skill_ref" and n.get("ref_id")
-    ))
-    domains = graph.get("domains") or ["general"]
-    work_classes = graph.get("work_classes") or ["development", "mixed"]
+    req_skills = list(dict.fromkeys(n["ref_id"] for n in graph["nodes"] if n["type"] == "skill_ref" and n.get("ref_id")))
     lines = [
         "---",
         f"name: {_yaml_scalar(graph['workflow_id'])}",
         f"version: {_yaml_scalar(graph['version'])}",
         f"kind: {_yaml_scalar(graph['kind'])}",
-        f"domains: {_yaml_list(domains)}",
-        f"work_classes: {_yaml_list(work_classes)}",
-        f"required_skills: {_yaml_list(req_skills)}",
+        f"domains: {_yaml_list(graph.get('domains') or ['general'], 'domains')}",
+        f"work_classes: {_yaml_list(graph.get('work_classes') or ['development', 'mixed'], 'work_classes')}",
+        f"required_skills: {_yaml_list(req_skills, 'required_skills')}",
     ]
     if graph.get("description"):
         lines.append(f"description: {_yaml_scalar(graph['description'])}")

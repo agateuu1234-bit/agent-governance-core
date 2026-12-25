@@ -106,17 +106,17 @@ def check_missing_refs(
     for edge in graph["edges"]:
         if edge["from"] not in node_ids or edge["to"] not in node_ids:
             errors.append(issue("MISSING_REF", f"Dangling edge '{edge['from']}' -> '{edge['to']}'.", edge=edge))
+    if profile is None:
+        skipped.append("MISSING_REF_POLICY")
+    else:
+        pol_ids = {d["id"] for d in profile.get("policy_docs", []) if isinstance(d, dict) and d.get("id")}
+        _check_policy_refs(graph.get("policy_refs", []), pol_ids, f"workflow '{graph['workflow_id']}'", errors)
+        for node in graph["nodes"]:
+            _check_policy_refs(node.get("policy_refs", []), pol_ids, f"node '{node['id']}'", errors)
     if catalog is None:
         skipped.append("MISSING_REF_CATALOG")
         return
-    if profile is None:
-        skipped.append("MISSING_REF_POLICY")
-    pol_ids = {d["id"] for d in (profile or {}).get("policy_docs", []) if isinstance(d, dict) and d.get("id")}
-    if profile is not None:
-        _check_policy_refs(graph.get("policy_refs", []), pol_ids, f"workflow '{graph['workflow_id']}'", errors)
     for node in graph["nodes"]:
-        if profile is not None:
-            _check_policy_refs(node.get("policy_refs", []), pol_ids, f"node '{node['id']}'", errors)
         if node["type"] == "skill_ref":
             _check_asset_node(node, catalog.get("skills", {}), "skill", trusted_roots, errors)
         elif node["type"] == "sub_workflow":

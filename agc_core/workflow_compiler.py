@@ -43,8 +43,8 @@ def _unified_diff(old_text: str, new_text: str, label: str) -> str:
 def _validate_candidate_paths(graph: dict[str, Any], roots: dict[str, Path]) -> None:
     if graph.get("source_path"):
         resolve_trusted_file(str(graph["source_path"]), roots)
-    for node in graph["nodes"]:
-        sref = node.get("source_ref")
+    for item in (*graph["nodes"], *graph["edges"]):
+        sref = item.get("source_ref")
         if isinstance(sref, dict) and sref.get("file"):
             resolve_trusted_file(str(sref["file"]), roots)
 
@@ -233,39 +233,51 @@ def preview_structured_workflow_save(
     }
 
 
+def _rollback_applied(
+    applied: list[tuple[Path, Path | None]],
+    staged: list[tuple[Path, Path, Path | None]],
+    current_tmp: Path | None,
+) -> list[str]:
+    rollback_errors: list[str] = []
+    for target, bak_path in reversed(applied):
+        try:
+            if bak_path is not None and bak_path.is_file():
+                shutil.copy2(bak_path, target)
+            elif target.exists():
+                target.unlink()
+        except OSError as r_exc:
+            rollback_errors.append(f"{target}: {r_exc}")
+    if current_tmp is not None and current_tmp.exists():
+        current_tmp.unlink(missing_ok=True)
+    for _, tmp, _ in staged:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+    return rollback_errors
+
+
 def _apply_atomic_bundle(
     writes: list[tuple[Path, str, bool]], backup_dir: Path | None
 ) -> None:
     staged: list[tuple[Path, Path, Path | None]] = []
-    for target, content, existed in writes:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.parent / f".{target.name}.{uuid.uuid4().hex}.tmp"
-        tmp.write_text(content, encoding="utf-8")
-        bak_path: Path | None = None
-        if existed and backup_dir is not None:
-            backup_dir.mkdir(parents=True, exist_ok=True)
-            bak_path = backup_dir / target.name
-            shutil.copy2(target, bak_path)
-        staged.append((target, tmp, bak_path))
-
     applied: list[tuple[Path, Path | None]] = []
+    current_tmp: Path | None = None
     try:
+        for target, content, existed in writes:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            current_tmp = target.parent / f".{target.name}.{uuid.uuid4().hex}.tmp"
+            current_tmp.write_text(content, encoding="utf-8")
+            bak_path: Path | None = None
+            if existed and backup_dir is not None:
+                backup_dir.mkdir(parents=True, exist_ok=True)
+                bak_path = backup_dir / target.name
+                shutil.copy2(target, bak_path)
+            staged.append((target, current_tmp, bak_path))
+            current_tmp = None
         for target, tmp, bak_path in staged:
             os.replace(tmp, target)
             applied.append((target, bak_path))
     except OSError as exc:
-        rollback_errors: list[str] = []
-        for target, bak_path in reversed(applied):
-            try:
-                if bak_path is not None and bak_path.is_file():
-                    shutil.copy2(bak_path, target)
-                elif target.exists():
-                    target.unlink()
-            except OSError as r_exc:
-                rollback_errors.append(f"{target}: {r_exc}")
-        for _, tmp, _ in staged:
-            if tmp.exists():
-                tmp.unlink(missing_ok=True)
+        rollback_errors = _rollback_applied(applied, staged, current_tmp)
         raise AgcBlockedError(
             "STATE_IO_ERROR",
             code=1,

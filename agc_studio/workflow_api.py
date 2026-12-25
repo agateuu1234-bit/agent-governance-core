@@ -48,8 +48,8 @@ def _req_graph(body: dict[str, Any]) -> dict[str, Any]:
 def _confine_candidate_paths(graph: dict[str, Any], roots: dict[str, Path]) -> None:
     if graph.get("source_path"):
         resolve_trusted_file(str(graph["source_path"]), roots)
-    for node in graph["nodes"]:
-        sref = node.get("source_ref")
+    for item in (*graph["nodes"], *graph["edges"]):
+        sref = item.get("source_ref")
         if isinstance(sref, dict) and sref.get("file"):
             resolve_trusted_file(str(sref["file"]), roots)
 

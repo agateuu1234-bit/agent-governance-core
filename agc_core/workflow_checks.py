@@ -71,12 +71,35 @@ def _can_bypass_gate(
 
 
 def _required_gates(
-    cat_wf: dict[str, Any], prof: dict[str, Any], baseline: dict[str, Any] | None
+    graph: dict[str, Any], cat_wf: dict[str, Any], prof: dict[str, Any], baseline: dict[str, Any] | None
 ) -> set[str]:
-    gates = set(cat_wf.get("required_gates", [])) | set(prof.get("required_gates", [])) | set(prof.get("non_overridable_gates", []))
+    gates = (
+        set(graph.get("required_gates", []))
+        | set(cat_wf.get("required_gates", []))
+        | set(prof.get("required_gates", []))
+        | set(prof.get("non_overridable_gates", []))
+    )
     if baseline:
         gates |= {n["id"] for n in baseline["nodes"] if n["type"] == "review_gate" and n.get("non_overridable")}
     return gates
+
+
+def _check_required_gate_integrity(
+    node_map: dict[str, dict[str, Any]], req_gates: set[str], baseline: dict[str, Any] | None,
+    errors: list[dict[str, Any]],
+) -> None:
+    base_protected = {
+        n["id"] for n in (baseline["nodes"] if baseline else [])
+        if n["type"] == "review_gate" and n.get("non_overridable")
+    }
+    for gid in sorted(req_gates):
+        node = node_map.get(gid)
+        if node is None:
+            errors.append(issue("NON_OVERRIDABLE_CONFLICT", f"Required non_overridable gate '{gid}' is missing.", gate_id=gid))
+        elif node["type"] != "review_gate":
+            errors.append(issue("NON_OVERRIDABLE_CONFLICT", f"Protected gate '{gid}' downgraded from review_gate to '{node['type']}'.", gate_id=gid))
+        elif gid in base_protected and not node.get("non_overridable"):
+            errors.append(issue("NON_OVERRIDABLE_CONFLICT", f"Cannot clear non_overridable flag on protected gate '{gid}'.", gate_id=gid))
 
 
 def _check_gate_bypasses(graph: dict[str, Any], req_gates: set[str], errors: list[dict[str, Any]]) -> None:
@@ -105,11 +128,10 @@ def _check_non_overridable(
     prof = profile or {}
     if _is_protected_workflow(cat_wf, prof, baseline) and not graph.get("non_overridable"):
         errors.append(issue("NON_OVERRIDABLE_CONFLICT", "Cannot disable non_overridable on a protected workflow."))
-    node_ids = {n["id"] for n in graph["nodes"]}
+    node_map = {n["id"]: n for n in graph["nodes"]}
     ref_skills = {n["ref_id"] for n in graph["nodes"] if n["type"] == "skill_ref" and n.get("ref_id")}
-    req_gates = _required_gates(cat_wf, prof, baseline)
-    for gid in sorted(req_gates - node_ids):
-        errors.append(issue("NON_OVERRIDABLE_CONFLICT", f"Required non_overridable gate '{gid}' is missing.", gate_id=gid))
+    req_gates = _required_gates(graph, cat_wf, prof, baseline)
+    _check_required_gate_integrity(node_map, req_gates, baseline, errors)
     for sk in sorted(set(prof.get("required_skills", [])) - ref_skills):
         errors.append(issue("NON_OVERRIDABLE_CONFLICT", f"Profile-required skill '{sk}' is missing.", skill=sk))
     _check_gate_bypasses(graph, req_gates, errors)
@@ -157,8 +179,11 @@ def _check_capabilities(
         _check_node_caps(node, norm_h, wf_h, tools_set, skills, errors)
 
 
-def _check_compiled_md(graph: dict[str, Any], src_path: Path, errors: list[dict[str, Any]]) -> None:
-    md_path = src_path.parent / "SKILL.md"
+def _check_compiled_md(
+    graph: dict[str, Any], src_path: Path, trusted_roots: dict[str, Path] | None, errors: list[dict[str, Any]]
+) -> None:
+    raw_md = src_path.parent / "SKILL.md"
+    md_path = resolve_trusted_file(str(raw_md), trusted_roots) if trusted_roots else raw_md
     if not md_path.is_file():
         return
     md_bytes = md_path.read_bytes()
@@ -170,11 +195,16 @@ def _check_compiled_md(graph: dict[str, Any], src_path: Path, errors: list[dict[
         errors.append(issue("STALE_GRAPH", "Compiled SKILL.md content differs from deterministic render."))
 
 
-def _check_node_srefs(nodes: list[dict[str, Any]], src_path: Path, live_sha: str, errors: list[dict[str, Any]]) -> None:
-    for node in nodes:
+def _check_source_refs(graph: dict[str, Any], src_path: Path, live_sha: str, errors: list[dict[str, Any]]) -> None:
+    src_str = str(src_path)
+    for node in graph["nodes"]:
         sref = node.get("source_ref")
-        if sref and sref.get("sha256") and sref.get("file") == str(src_path) and sref["sha256"] != live_sha:
+        if sref and sref.get("sha256") and sref.get("file") == src_str and sref["sha256"] != live_sha:
             errors.append(issue("STALE_GRAPH", f"Node '{node['id']}' source_ref SHA-256 is stale.", node_id=node["id"]))
+    for edge in graph["edges"]:
+        sref = edge.get("source_ref")
+        if sref and sref.get("sha256") and sref.get("file") == src_str and sref["sha256"] != live_sha:
+            errors.append(issue("STALE_GRAPH", f"Edge '{edge['from']}' -> '{edge['to']}' source_ref SHA-256 is stale."))
 
 
 def _resolve_stale_source(
@@ -206,9 +236,9 @@ def _check_staleness(
         errors.append(issue("STALE_GRAPH", "Source SHA-256 differs from expected_source_sha256.", expected_sha256=expected_sha, actual_sha256=live_sha))
     if graph.get("source_sha256") and graph["source_sha256"] != live_sha:
         errors.append(issue("STALE_GRAPH", "Recorded source_sha256 differs from on-disk source file.", recorded_sha256=graph["source_sha256"], actual_sha256=live_sha))
-    _check_node_srefs(graph["nodes"], src_path, live_sha, errors)
+    _check_source_refs(graph, src_path, live_sha, errors)
     if check_compiled_md and graph["authority_mode"] == "structured_ssot" and src_path.name == "workflow.graph.json":
-        _check_compiled_md(graph, src_path, errors)
+        _check_compiled_md(graph, src_path, trusted_roots, errors)
 
 
 def validate_workflow_graph(

@@ -348,6 +348,21 @@ class WorkflowDesignerCoreTests(unittest.TestCase):
         )
         self.assertIn("NON_OVERRIDABLE_CONFLICT", _codes(val_drop))
 
+        # Protected gate downgrade (review_gate -> stage), clearing non_overridable, & nonexistent graph required_gates.
+        base_g = _base_graph()
+        downgraded = _base_graph()
+        downgraded["nodes"][3]["type"] = "stage"
+        self.assertIn("NON_OVERRIDABLE_CONFLICT", _codes(validate_workflow_graph(downgraded, baseline_graph=base_g)))
+        cleared = _base_graph()
+        cleared["nodes"][3]["non_overridable"] = False
+        self.assertIn("NON_OVERRIDABLE_CONFLICT", _codes(validate_workflow_graph(cleared, baseline_graph=base_g)))
+        self.assertIn("NON_OVERRIDABLE_CONFLICT", _codes(validate_workflow_graph(_base_graph(required_gates=["missing_gate"]))))
+
+        # Profile policy_refs checked even when catalog is None.
+        v_pol = validate_workflow_graph(_base_graph(policy_refs=["unknown-pol"]), catalog=None, profile={"policy_docs": []})
+        self.assertIn("MISSING_REF", _codes(v_pol))
+        self.assertIn("MISSING_REF_CATALOG", v_pol["checks_skipped"])
+
         # CAPABILITY_MISMATCH: expected_harness, available_tools, and skill compatibility.
         g_cap = _base_graph(required_harnesses=["codex"], required_tools=["bash"])
         v_cap = validate_workflow_graph(
@@ -416,7 +431,7 @@ class WorkflowDesignerCoreTests(unittest.TestCase):
         after_rb = json.loads(Path(saved["paths"]["graph"]).read_text(encoding="utf-8"))
         self.assertEqual(after_rb["description"], "v2")
 
-        # v2 catalog save registers kind="workflow".
+        # v2 catalog save registers kind="workflow" and reloads cleanly.
         cat_path = self.lib / "catalog.json"
         cat_v2 = json.loads(cat_path.read_text(encoding="utf-8"))
         cat_v2["schema"] = "agc-catalog/v2"
@@ -427,6 +442,24 @@ class WorkflowDesignerCoreTests(unittest.TestCase):
         cat_after = json.loads(cat_path.read_text(encoding="utf-8"))
         v2_entry = next(w for w in cat_after["workflows"] if w["name"] == "v2-wf")
         self.assertEqual(v2_entry["kind"], "workflow")
+        reloaded_v2 = load_workflow_flowchart(self.lib, self.roots, "v2-wf")
+        self.assertEqual(reloaded_v2["kind"], "workflow")
+
+        # Invalid workflow kind and un-round-trippable frontmatter list values rejected fail-closed.
+        with self.assertRaises(AgcBlockedError) as kind_cm:
+            save_structured_workflow(self.lib, self.roots, _base_graph(wf_id="bad-kind", kind="not-a-kind"))
+        self.assertEqual(kind_cm.exception.reason, "INVALID_WORKFLOW_GRAPH")
+        with self.assertRaises(AgcBlockedError) as fm_cm:
+            render_workflow_markdown(_base_graph(wf_id="bad-fm", domains=["dev]bad"]))
+        self.assertEqual(fm_cm.exception.reason, "INVALID_WORKFLOW_GRAPH")
+
+        # Staging/backup OSError cleans temp files and raises STATE_IO_ERROR.
+        with mock.patch("agc_core.workflow_compiler.shutil.copy2", side_effect=OSError("backup fail")):
+            with self.assertRaises(AgcBlockedError) as bak_cm:
+                save_structured_workflow(self.lib, self.roots, _base_graph(wf_id="v2-wf", kind="workflow", description="v2-b"))
+        self.assertEqual(bak_cm.exception.reason, "STATE_IO_ERROR")
+        leftover_tmps = list((self.lib / "workflows" / "v2-wf").glob("*.tmp"))
+        self.assertEqual(leftover_tmps, [])
 
         # Lock contention raises LIBRARY_LOCK_BUSY.
         lock_path = self.lib / ".agc-lock"
@@ -597,6 +630,21 @@ class StudioWorkflowApiTests(unittest.TestCase):
         # Valid resolve_trusted_file rejects non-regular directory.
         with self.assertRaises(AgcBlockedError):
             resolve_trusted_file(str(self.lib / "workflows"), {"library": self.lib})
+
+        # Sibling compiled SKILL.md symlink escape & edge source_ref escape blocked with 403.
+        esc_wf_dir = self.lib / "workflows" / "sym-compiled"
+        esc_wf_dir.mkdir(parents=True, exist_ok=True)
+        esc_graph_file = esc_wf_dir / "workflow.graph.json"
+        esc_graph = _base_graph(wf_id="sym-compiled")
+        esc_graph["source_path"] = str(esc_graph_file)
+        esc_graph_file.write_text(json.dumps(esc_graph), encoding="utf-8")
+        (esc_wf_dir / "SKILL.md").symlink_to(outside)
+        st_sib, p_sib = self._api("POST", "/api/workflows/validate", {"graph": esc_graph})
+        self.assertEqual(st_sib, 403)
+        self.assertEqual(p_sib["reason"], "PATH_TRAVERSAL_BLOCKED")
+        g_edge_esc = _base_graph()
+        g_edge_esc["edges"][0]["source_ref"] = {"file": str(outside), "line": 1, "end_line": 1, "sha256": "0" * 64}
+        self.assertEqual(self._api("POST", "/api/workflows/validate", {"graph": g_edge_esc})[0], 403)
 
 
 if __name__ == "__main__":
