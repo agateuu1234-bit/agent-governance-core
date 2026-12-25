@@ -72,11 +72,6 @@ MUTATION_ENDPOINTS = frozenset({
     "/api/onboard/apply",
     "/api/profile/apply",
 })
-_D3_STRICT_ORIGIN_ENDPOINTS = frozenset({
-    "/api/adapters/switch",
-    "/api/onboard/apply",
-    "/api/profile/apply",
-})
 CSP_HEADER = (
     "default-src 'self'; script-src 'self'; style-src 'self'; "
     "img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
@@ -389,14 +384,26 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 return True
         return False
 
+    def _origin_from_referer(self) -> str:
+        referer = (self.headers.get("Referer") or "").strip()
+        if not referer:
+            return ""
+        parsed = urlparse(referer)
+        if parsed.scheme != "http" or not parsed.netloc or parsed.username is not None or parsed.password is not None:
+            return ""
+        return f"{parsed.scheme}://{parsed.netloc}"
+
     def _check_post_csrf_and_origin(self, path: str = "") -> bool:
+        allowed = self._allowed_origins()
         origin = (self.headers.get("Origin") or "").strip()
-        if path in _D3_STRICT_ORIGIN_ENDPOINTS and not origin:
+        if origin and origin not in allowed:
             self._send_json(403, {"status": "BLOCKED", "reason": "FORBIDDEN_ORIGIN", "is_authorization_or_pass": False})
             return False
-        if origin and origin not in self._allowed_origins():
-            self._send_json(403, {"status": "BLOCKED", "reason": "FORBIDDEN_ORIGIN", "is_authorization_or_pass": False})
-            return False
+        if path in MUTATION_ENDPOINTS and not origin:
+            ref_origin = self._origin_from_referer()
+            if not ref_origin or ref_origin not in allowed:
+                self._send_json(403, {"status": "BLOCKED", "reason": "FORBIDDEN_ORIGIN", "is_authorization_or_pass": False})
+                return False
         csrf = (self.headers.get("X-AGC-CSRF") or "").strip()
         if not csrf or not hmac.compare_digest(csrf, self.server.csrf_token):
             self._send_json(403, {"status": "BLOCKED", "reason": "CSRF_TOKEN_INVALID", "is_authorization_or_pass": False})
