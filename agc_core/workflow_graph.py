@@ -16,7 +16,7 @@ AUTHORITY_MODES = frozenset({"derived_from_markdown", "structured_ssot"})
 NODE_TYPES = frozenset({"start", "stage", "decision", "skill_ref", "sub_workflow", "review_gate", "end"})
 NODE_ROLES = frozenset({"execution", "annotation"})
 EDGE_KINDS = frozenset({"sequence", "branch", "loop_back", "return", "fallback"})
-PROVENANCE_VALUES = frozenset({"explicit", "inferred"})
+PROVENANCE_VALUES = frozenset({"explicit", "inferred", "ai_inferred"})
 WORKFLOW_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$")
 GENERATED_MARKER_RE = re.compile(
     r"<!--\s*AGC:GENERATED_FROM\s+(?P<src>\S+)\s+sha256=(?P<sha>[0-9a-fA-F]{64})\s*-->"
@@ -127,7 +127,7 @@ def _normalize_edge(raw: Any, idx: int) -> dict[str, Any]:
     src, dst = raw.get("from"), raw.get("to")
     if not isinstance(src, str) or not src.strip() or not isinstance(dst, str) or not dst.strip():
         raise AgcBlockedError("INVALID_WORKFLOW_GRAPH", code=2, detail=f"edges[{idx}] requires 'from' and 'to'.")
-    return {
+    out = {
         "from": src.strip(),
         "to": dst.strip(),
         "kind": _require_enum(raw.get("kind", "sequence"), EDGE_KINDS, "edge kind"),
@@ -138,6 +138,9 @@ def _normalize_edge(raw: Any, idx: int) -> dict[str, Any]:
         "exit_condition": _opt_str(raw.get("exit_condition")),
         "source_ref": _normalize_source_ref(raw.get("source_ref")),
     }
+    if "provenance" in raw and raw["provenance"] is not None:
+        out["provenance"] = _require_enum(raw["provenance"], PROVENANCE_VALUES, "edge provenance")
+    return out
 
 
 def _require_list(raw: dict[str, Any], key: str, default: list[Any] | None = None) -> list[Any]:

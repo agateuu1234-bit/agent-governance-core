@@ -1,6 +1,39 @@
 """AGC Core v0.1 — Lightweight Governance Resolution and Validation Layer."""
 from __future__ import annotations
 
+from .ai_adapter import (
+    AI_BACKENDS,
+    AI_PLAN_SCHEMA,
+    ISOLATION_MODES,
+    MAX_AI_INPUT_BYTES,
+    MAX_AI_OUTPUT_BYTES,
+    audit_jsonl_tool_events,
+    build_delimited_prompt,
+    compute_ai_cache_key,
+    invoke_ai_min,
+    parse_bounded_ai_json,
+    plan_ai_call,
+)
+from .ai_proposal import (
+    MAX_PROPOSAL_BYTES,
+    PROPOSAL_VALIDATION_SCHEMA,
+    TARGET_POLICIES,
+    apply_validated_proposal,
+    validate_ai_diff_proposal,
+)
+from .optimizer_benchmark import (
+    analyze_miss_root_cause,
+    compare_ab_benchmark,
+    propose_prompt_optimization,
+)
+from .semantic_extract import (
+    detect_ai_conflict_hints,
+    extract_nl_workflow_flowchart,
+    load_confined_docs,
+    propose_governance_refactor,
+    reload_derived_workflow_extract,
+    run_semantic_extraction,
+)
 from .adapter_specs import (
     AGENT_ALIASES,
     HARNESS_TOKENS,
@@ -248,4 +281,29 @@ __all__ = [
     "validate_workflow_graph",
     "validate_workflow_id",
     "write_trace",
+    "AI_BACKENDS",
+    "AI_PLAN_SCHEMA",
+    "ISOLATION_MODES",
+    "MAX_AI_INPUT_BYTES",
+    "MAX_AI_OUTPUT_BYTES",
+    "MAX_PROPOSAL_BYTES",
+    "PROPOSAL_VALIDATION_SCHEMA",
+    "TARGET_POLICIES",
+    "analyze_miss_root_cause",
+    "apply_validated_proposal",
+    "audit_jsonl_tool_events",
+    "build_delimited_prompt",
+    "compare_ab_benchmark",
+    "compute_ai_cache_key",
+    "detect_ai_conflict_hints",
+    "extract_nl_workflow_flowchart",
+    "invoke_ai_min",
+    "load_confined_docs",
+    "parse_bounded_ai_json",
+    "plan_ai_call",
+    "propose_governance_refactor",
+    "propose_prompt_optimization",
+    "reload_derived_workflow_extract",
+    "run_semantic_extraction",
+    "validate_ai_diff_proposal",
 ]

@@ -9,6 +9,7 @@ from pathlib import Path
 import sys
 from typing import Any
 
+from .cli_ai import register_ai_benchmark_subcommands, run_ai_cmd, run_benchmark_cmd
 from .analytics import (
     aggregate_reports,
     analyze_trace,
@@ -288,6 +289,7 @@ def _build_parser(*, redact_paths: bool = False) -> argparse.ArgumentParser:
     _add_workflow_subparser(sub, _subparser_factory)
     _register_onboard_parser(sub, _subparser_factory)
     _register_profile_parser(sub, _subparser_factory)
+    register_ai_benchmark_subcommands(sub, _subparser_factory)
     return p
 
 
@@ -702,7 +704,7 @@ def _run_profile_cmd(
 
 
 def _library_required(args: argparse.Namespace) -> bool:
-    if args.cmd in {"adapter", "trace", "analyze"}:
+    if args.cmd in {"adapter", "trace", "analyze", "ai", "benchmark"}:
         return False
     if args.cmd == "workflow":
         return args.workflow_cmd == "graph" or bool(getattr(args, "workflow", None))
@@ -750,6 +752,12 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "analyze":
             _validate_analyze_args(args, parser)
             return _run_analyze_cmd(args, lib_res, roots, args.profile)
+        if args.cmd == "ai":
+            code, payload = run_ai_cmd(args, lib_res, roots, args.profile)
+            return _emit(payload, code)
+        if args.cmd == "benchmark":
+            code, payload = run_benchmark_cmd(args)
+            return _emit(payload, code)
         d3_res = _dispatch_d3_cmd(args, lib_res, roots)
         if d3_res is not None:
             return _emit(d3_res[1], d3_res[0])

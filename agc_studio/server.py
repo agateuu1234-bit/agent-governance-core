@@ -33,6 +33,12 @@ from agc_core.skills_manager import (
     verify_skills,
 )
 
+from .ai_api import (
+    handle_post_ai_plan,
+    handle_post_ai_propose,
+    handle_post_ai_validate_proposal,
+    handle_post_benchmark_compare,
+)
 from .d3_api import (
     handle_adapter_switch,
     handle_onboard_apply,
@@ -71,6 +77,12 @@ MUTATION_ENDPOINTS = frozenset({
     "/api/adapters/switch",
     "/api/onboard/apply",
     "/api/profile/apply",
+})
+AI_STRICT_ORIGIN_ENDPOINTS = frozenset({
+    "/api/ai/plan",
+    "/api/ai/validate-proposal",
+    "/api/benchmark/compare",
+    "/api/ai/propose",
 })
 CSP_HEADER = (
     "default-src 'self'; script-src 'self'; style-src 'self'; "
@@ -173,6 +185,33 @@ STATUS_MAP: dict[str, int] = {
     "INVALID_ONBOARDING_MODE": 400,
     "PROJECT_DIR_REQUIRED": 400,
     "TARGET_PATH_CONFLICT": 409,
+    "AI_OPT_IN_REQUIRED": 403,
+    "AI_REMOTE_ENDPOINT_BLOCKED": 403,
+    "AI_REMOTE_HTTP_INSECURE": 403,
+    "AI_REDIRECT_BLOCKED": 403,
+    "AI_ISOLATION_UNVERIFIED": 403,
+    "AI_ISOLATION_VIOLATION": 403,
+    "FORBIDDEN_TARGET_FILE": 403,
+    "PROSE_MUTATION_BLOCKED": 403,
+    "AI_VERDICT_OVERRIDE_BLOCKED": 403,
+    "CONFIRMATION_DIGEST_REQUIRED": 400,
+    "VALIDATION_CONTEXT_REQUIRED": 400,
+    "AI_PLAN_MISMATCH": 409,
+    "STALE_TARGET": 409,
+    "TARGET_ALREADY_EXISTS": 409,
+    "CONFIRMATION_DIGEST_MISMATCH": 409,
+    "ROLLBACK_CONFLICT": 409,
+    "AI_CACHE_TAMPERED": 409,
+    "AI_INPUT_TOO_LARGE": 422,
+    "AI_OUTPUT_TOO_LARGE": 422,
+    "AI_SCHEMA_VIOLATION": 422,
+    "INVALID_AI_SOURCE_REF": 422,
+    "PARTIAL_WORKFLOW_VALIDATION": 422,
+    "TARGET_IS_DIRECTORY": 422,
+    "AB_CONTROL_MISMATCH": 422,
+    "AB_CASE_SET_MISMATCH": 422,
+    "INVALID_BENCHMARK_BUNDLE": 422,
+    "AI_BACKEND_FAILED": 502,
 }
 
 
@@ -189,6 +228,8 @@ class StudioConfig:
     home_dir: Path | None = None
     which_fn: Callable[[str], str | None] | None = None
     version_fn: Callable[[str], str | None] | None = None
+    ai_backend_fn: Callable[[dict[str, Any]], Any] | None = None
+    ai_cache_dir: Path | None = None
 
 
 def _http_status_for_reason(reason: str) -> int:
@@ -399,7 +440,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         if origin and origin not in allowed:
             self._send_json(403, {"status": "BLOCKED", "reason": "FORBIDDEN_ORIGIN", "is_authorization_or_pass": False})
             return False
-        if path in MUTATION_ENDPOINTS and not origin:
+        if (path in MUTATION_ENDPOINTS or path in AI_STRICT_ORIGIN_ENDPOINTS) and not origin:
             ref_origin = self._origin_from_referer()
             if not ref_origin or ref_origin not in allowed:
                 self._send_json(403, {"status": "BLOCKED", "reason": "FORBIDDEN_ORIGIN", "is_authorization_or_pass": False})
@@ -784,6 +825,22 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/profile/preview":
             self._send_json(200, handle_profile_preview(cfg, lib_dir, roots, body))
+            return
+
+        if path == "/api/ai/plan":
+            self._send_json(200, handle_post_ai_plan(cfg, lib_dir, roots, body))
+            return
+
+        if path == "/api/ai/validate-proposal":
+            self._send_json(200, handle_post_ai_validate_proposal(cfg, lib_dir, roots, body))
+            return
+
+        if path == "/api/benchmark/compare":
+            self._send_json(200, handle_post_benchmark_compare(body))
+            return
+
+        if path == "/api/ai/propose":
+            self._send_json(200, handle_post_ai_propose(cfg, lib_dir, roots, body))
             return
 
         self._send_json(404, {"status": "BLOCKED", "reason": "UNKNOWN_ENDPOINT", "is_authorization_or_pass": False})
