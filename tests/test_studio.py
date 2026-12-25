@@ -950,6 +950,23 @@ class StudioAcceptanceTests(unittest.TestCase):
         self.assertIn("catalog_diff", onb)
         self.assertIn("before_hashes", onb)
 
+        # minimal_adaptation targeting unverified claude MUST be blocked at Studio preview & apply.
+        onb_proj = self.tmp / "onb-proj"
+        onb_proj.mkdir()
+        onb_unv_body = {
+            "mode": "minimal_adaptation",
+            "docs": [str(self.lib / "POLICY.md")],
+            "target_harnesses": ["claude"],
+            "project_dir": str(onb_proj),
+        }
+        st_op, op = self._api("POST", "/api/onboard/preview", onb_unv_body)
+        self.assertEqual(st_op, 200, op)
+        self.assertFalse(op["can_apply"], op)
+        self.assertTrue(any(b.get("code") == "UNVERIFIED_HARNESS" for b in op["blocking_issues"]), op)
+        st_oa, oa = self._api("POST", "/api/onboard/apply", {**onb_unv_body, "expected_before_hashes": op["before_hashes"]})
+        self.assertEqual(st_oa, 403, oa)
+        self.assertEqual(oa["reason"], "UNVERIFIED_HARNESS")
+
         # 3. Agents + verified-only switch (claude preview includes precedence_chain; deploy blocked).
         st_ag, ag = self._api("GET", "/api/agents")
         self.assertEqual(st_ag, 200, ag)
@@ -1098,11 +1115,16 @@ const ctx = {
   const saveCall = calls.find((c) => c[1] === "/api/workflows/save");
   assert(saveCall && saveCall[2].register_in_catalog === true && saveCall[2].expected_source_sha256 === "abc123", "save freshness mismatch");
 
-  // (b) Profile serializer omits disallowed empty keys & strip confirmation gates apply.
+  // (b) Profile serializer omits disallowed empty keys, strip confirmation gates apply, and edits invalidate preview.
   const profSer = windowObj.AGCStudioD3.serializeProfileDraft({ profile_id: "p", mode: "skills_only", classification: { field: "", allowed_values: [] }, routes: [], policy_docs: [] });
   assert(!("classification" in profSer) && !("routes" in profSer) && !("policy_docs" in profSer));
-  state.profileData = { exists: true, sha256: "p0", profile: { schema: "agc-profile/v1", profile_id: "p", mode: "workflow", routes: [{ id: "d", when: { default: true }, workflows: ["wf-a"], required_skills: [], optional_skills: [] }], policy_docs: [] }, catalog_workflows: ["wf-a"], catalog_skills: [] };
+  const pDraftInit = { schema: "agc-profile/v1", profile_id: "p", mode: "workflow", fail_closed: true, routes: [{ id: "d", when: { default: true }, workflows: ["wf-a"], required_skills: [], optional_skills: [] }], policy_docs: [] };
+  state.profileData = { exists: true, sha256: "p0", profile: pDraftInit, catalog_workflows: ["wf-a"], catalog_skills: [] };
+  state.profileDraft = null;
+  const pSnap = windowObj.AGCStudioD3.serializeProfileDraft(pDraftInit);
   state.profilePreview = { can_apply: true, requires_strip_confirmation: true, strip_warnings: [{ kind: "bound_workflow_removed", id: "wf-a" }], before_sha256: "p0", unified_diff: "--- a\n+++ b\n" };
+  state.profilePreviewKey = JSON.stringify(pSnap);
+  state.profilePreviewDraft = pSnap;
   state.profileStripAck = false;
   const pRoot1 = new FakeNode("section");
   windowObj.AGCStudioD3.renderProfileDesigner(ctx, pRoot1);
@@ -1111,34 +1133,69 @@ const ctx = {
   const pRoot2 = new FakeNode("section");
   windowObj.AGCStudioD3.renderProfileDesigner(ctx, pRoot2);
   assert(findAll(pRoot2, (n) => n.tagName === "button" && n.textContent === "Confirm & Apply")[0].disabled === false);
+  // Post-preview edit MUST invalidate preview & strip ack immediately.
+  const pIdIn = findAll(pRoot2, (n) => n.tagName === "input" && n.value === "p")[0];
+  pIdIn.value = "p-edited";
+  await pIdIn.dispatch("input");
+  assert(state.profilePreview === null && state.profileStripAck === false && state.profilePreviewKey === null);
 
-  // (c) Onboarding apply binds expected_before_hashes.
+  // (c) Onboarding apply binds expected_before_hashes & edits invalidate preview.
+  const oInitSnap = { mode: "preserve", profile_id: "p1", docs: ["/lib/POLICY.md"], workflows: [], classification_field: null, allowed_values: [], target_harnesses: [], project_dir: null, allow_unlicensed: false };
   state.onboardPreview = { mode: "preserve", can_apply: true, before_hashes: { "catalog.json": "h1" }, blocking_issues: [], workflow_checks: [] };
+  state.onboardPreviewKey = JSON.stringify(oInitSnap);
+  state.onboardPreviewPayload = oInitSnap;
   const oRoot = new FakeNode("section");
   windowObj.AGCStudioD3.renderOnboardingWizard(ctx, oRoot);
   nextPost = async () => ({ status: "APPLIED", mode: "preserve", backup_id: "b1" });
   await findAll(oRoot, (n) => n.tagName === "button" && n.textContent === "Confirm & Apply")[0].dispatch("click");
   const onbCall = calls.find((c) => c[1] === "/api/onboard/apply");
   assert(onbCall && onbCall[2].expected_before_hashes["catalog.json"] === "h1");
+  state.onboardPreview = { mode: "preserve", can_apply: true, before_hashes: { "catalog.json": "h1" }, blocking_issues: [], workflow_checks: [] };
+  state.onboardPreviewKey = JSON.stringify(oInitSnap);
+  state.onboardPreviewPayload = oInitSnap;
+  const oRoot2 = new FakeNode("section");
+  windowObj.AGCStudioD3.renderOnboardingWizard(ctx, oRoot2);
+  const oIdIn = findAll(oRoot2, (n) => n.tagName === "input" && n.value === "p1")[0];
+  oIdIn.value = "p2";
+  await oIdIn.dispatch("input");
+  assert(state.onboardPreview === null && state.onboardPreviewKey === null);
 
-  // (d) Adapter deploy disabled when unverified + backupKey scoping + deploy hash/first_takeover + precedence_chain render.
+  // (d) Adapter deploy disabled when unverified, backupKey scoping, live project_dir read, and selected-scope preview override.
   assert(windowObj.AGCStudioD3.backupKey("codex", "project", "/a") !== windowObj.AGCStudioD3.backupKey("codex", "project", "/b"));
   assert(windowObj.AGCStudioD3.backupKey("codex", "global", "/a") === "codex::global::");
   state.agentsData = { agents: [
     { id: "claude", name: "Claude Code", installed: true, status: "configured", verification_state: "unverified", one_click_switch_allowed: false, native_entry_label: "CLAUDE.md", native_entry_path: "/p/CLAUDE.md", conflicts: [], drift_reasons: [] },
     { id: "codex", name: "Codex CLI", installed: true, status: "currently_verified", verification_state: "verified", one_click_switch_allowed: true, native_entry_label: "AGENTS.md", native_entry_path: "/p/AGENTS.md", conflicts: [], drift_reasons: [] },
   ] };
-  state.adapterPreviews[windowObj.AGCStudioD3.backupKey("codex", "project", "/proj")] = { projected_bytes: 100, byte_limit: 4096, is_first_takeover: true, before_sha256: "cx0", precedence_chain: ["project", "global"], unified_diff: "+line" };
+  state.adapterPreviews[windowObj.AGCStudioD3.backupKey("codex", "project", "/proj")] = { projected_bytes: 100, byte_limit: 4096, is_first_takeover: true, before_sha256: "cx0", precedence_chain: ["project", "global"], unified_diff: "+line", verification_state: "verified", one_click_switch_allowed: true };
   const aRoot = new FakeNode("section");
   windowObj.AGCStudioD3.renderAgentsView(ctx, aRoot);
   const deployBtns = findAll(aRoot, (n) => n.tagName === "button" && n.textContent === "One-Click Deploy");
   assert(deployBtns[0].disabled === true && deployBtns[1].disabled === false);
   assert(findAll(aRoot, (n) => n.textContent.includes("project > global")).length === 1);
-  nextPost = async (u, b) => (b.action === "preview" ? { target_path: "/p/AGENTS.md", before_sha256: "cx0", is_first_takeover: true, unified_diff: "+x", precedence_chain: ["project"] } : { status: "DEPLOYED", backup_id: "bk1", target_path: "/p/AGENTS.md" });
-  await deployBtns[1].dispatch("click");
+  // Selected-scope preview returning one_click_switch_allowed: false MUST override global true.
+  state.adapterPreviews[windowObj.AGCStudioD3.backupKey("codex", "project", "/proj")] = { projected_bytes: 100, byte_limit: 4096, is_first_takeover: false, before_sha256: "cx0", precedence_chain: ["project"], unified_diff: "+x", verification_state: "unverified", one_click_switch_allowed: false };
+  const aRootBlocked = new FakeNode("section");
+  windowObj.AGCStudioD3.renderAgentsView(ctx, aRootBlocked);
+  assert(findAll(aRootBlocked, (n) => n.tagName === "button" && n.textContent === "One-Click Deploy")[1].disabled === true);
+  // Editing project_dir without re-render MUST send updated project_dir on Preview Diff!
+  const projInp = findAll(aRootBlocked, (n) => n.tagName === "input" && n.value === "/proj")[0];
+  projInp.value = "/proj-b";
+  await projInp.dispatch("input");
+  nextPost = async () => ({ target_path: "/proj-b/AGENTS.md", before_sha256: "cb0", is_first_takeover: true, unified_diff: "+b", precedence_chain: ["project"], verification_state: "verified", one_click_switch_allowed: true });
+  await findAll(aRootBlocked, (n) => n.tagName === "button" && n.textContent === "Preview Diff")[1].dispatch("click");
+  const pvCallB = calls.filter((c) => c[1] === "/api/adapters/switch" && c[2].action === "preview").pop();
+  assert(pvCallB && pvCallB[2].project_dir === "/proj-b", "stale project_dir sent on Preview Diff");
+  // Restore valid verified preview for /proj-b and verify deploy binds /proj-b & first_takeover.
+  const aRootB = new FakeNode("section");
+  windowObj.AGCStudioD3.renderAgentsView(ctx, aRootB);
+  const deployBtnsB = findAll(aRootB, (n) => n.tagName === "button" && n.textContent === "One-Click Deploy");
+  assert(deployBtnsB[1].disabled === false);
+  nextPost = async (u, b) => (b.action === "preview" ? { target_path: "/proj-b/AGENTS.md", before_sha256: "cb0", is_first_takeover: true, unified_diff: "+b", precedence_chain: ["project"], verification_state: "verified", one_click_switch_allowed: true } : { status: "DEPLOYED", backup_id: "bk1", target_path: "/proj-b/AGENTS.md" });
+  await deployBtnsB[1].dispatch("click");
   await modalActions.find((b) => b.textContent === "Confirm Deploy").dispatch("click");
   const depCall = calls.find((c) => c[1] === "/api/adapters/switch" && c[2].action === "deploy");
-  assert(depCall && depCall[2].expected_before_sha256 === "cx0" && "confirm_first_takeover" in depCall[2]);
+  assert(depCall && depCall[2].project_dir === "/proj-b" && depCall[2].expected_before_sha256 === "cb0" && "confirm_first_takeover" in depCall[2]);
 
   // (e) AI opt-in default OFF gating, aligned plan->propose digest binding, benchmark error banner.
   const built = windowObj.AGCStudioAI.buildAiPayloads({ task: "extract-workflow", backend: "omp", model: "default", inputs: "/lib/a.md", ai_opt_in: false });

@@ -45,6 +45,8 @@
     profileData: null,
     profileDraft: null,
     profilePreview: null,
+    profilePreviewKey: null,
+    profilePreviewDraft: null,
     profileStripAck: false,
     onboardForm: {
       mode: "preserve",
@@ -58,6 +60,8 @@
       allow_unlicensed: false,
     },
     onboardPreview: null,
+    onboardPreviewKey: null,
+    onboardPreviewPayload: null,
     agentsData: null,
     adapterScope: "project",
     adapterProjectDir: "",
@@ -283,15 +287,19 @@
             return;
           }
         } else if (view === "governance") {
-          const [govResp, profResp] = await Promise.all([
+          const [govResp, profResp, agResp] = await Promise.all([
             apiGet("/api/governance"),
             apiGet("/api/profile").catch(() => null),
+            apiGet("/api/agents").catch(() => null),
           ]);
           state.governanceData = govResp;
+          if (agResp) state.agentsData = agResp;
           if (profResp) {
             state.profileData = profResp;
             state.profileDraft = null;
             state.profilePreview = null;
+            state.profilePreviewKey = null;
+            state.profilePreviewDraft = null;
             state.profileStripAck = false;
           }
           const docs = state.governanceData.documents || [];
@@ -903,8 +911,11 @@
     if (data.governance_mode === "skills_only" && (!data.workflows || data.workflows.length === 0)) {
       root.appendChild(el("div", { className: "card" }, [
         el("h2", { text: "MD & Skills Only Mode" }),
-        el("p", { className: "small muted", text: "Workflow routing is disabled in the active profile. Central skills, lockfile verification, and whitelisted policy docs remain active." }),
+        el("p", { className: "small muted", text: "Workflow routing is disabled in the active profile. Central skills, lockfile verification, and whitelisted policy docs remain active. You may still author a structured_ssot workflow below." }),
       ]));
+      if (window.AGCStudioFlowchart) {
+        window.AGCStudioFlowchart.renderStructuredDesigner(moduleCtx(), root);
+      }
       return;
     }
 
